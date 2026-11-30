@@ -6,6 +6,7 @@
 #define NOMINMAX
 #endif
 #include "fs_romfs.h"
+#include "wismt_patch.h"
 
 #include <windows.h>
 
@@ -380,7 +381,7 @@ void overlay_dir(Node& dir, const std::filesystem::path& host, ModStats& st,
 // Applies the mods of [fs] mods, if the folder exists. Never fails the build: a broken mod loses its own files, not
 // the game.
 struct TailSlice {
-    enum class Kind : uint8_t { RawFile = 0, StoredXbc1 = 1 };
+    enum class Kind : uint8_t { RawFile = 0, StoredXbc1 = 1, PrefixAndFile = 2 };
     Kind kind = Kind::RawFile;
     std::wstring path;              // <mod>/.ard/append.bin OR loose mod file
     uint64_t offset = 0;            // relative byte offset within the virtual concatenated tail [0, tail_size)
@@ -388,6 +389,8 @@ struct TailSlice {
     uint64_t raw_size = 0;          // StoredXbc1: uncompressed loose file size
     uint32_t adler32 = 1;           // StoredXbc1: zlib Adler-32 trailer
     std::array<uint8_t, 0x30> xbc1_hdr{};   // StoredXbc1: 48-byte xbc1 header
+    std::vector<uint8_t> prefix;    // PrefixAndFile: patched DRSM header + stream[0]
+    uint64_t file_skip = 0;         // PrefixAndFile: offset in `path` where stream[1+] begins
     std::string owner;
 };
 
@@ -529,6 +532,65 @@ bool compute_file_adler32(const std::wstring& path, uint32_t* out_adler, uint8_t
     CloseHandle(h);
     *out_adler = (s2 << 16) | s1;
     return true;
+}
+
+bool read_host_range(const std::wstring& path, uint64_t offset, uint64_t len, std::vector<uint8_t>& out) {
+    out.clear();
+    if (len == 0 || len > 128ull * 1024ull * 1024ull) return false;
+    HANDLE h = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                           nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    LARGE_INTEGER li{};
+    li.QuadPart = static_cast<LONGLONG>(offset);
+    if (!SetFilePointerEx(h, li, nullptr, FILE_BEGIN)) {
+        CloseHandle(h);
+        return false;
+    }
+    out.resize(static_cast<size_t>(len));
+    size_t done = 0;
+    while (done < out.size()) {
+        const DWORD chunk = static_cast<DWORD>(std::min<size_t>(out.size() - done, 1u << 24));
+        DWORD got = 0;
+        if (!ReadFile(h, out.data() + done, chunk, &got, nullptr) || got == 0) {
+            CloseHandle(h);
+            out.clear();
+            return false;
+        }
+        done += got;
+    }
+    CloseHandle(h);
+    return true;
+}
+
+// Detects a Switch 1 (.wismt with flags & 0x30 == 0) loose mod overriding a Switch 2 (3.0.1) stock archive entry
+// and transplants the stock SPCH shader chunk on the fly so native 3.0.1 motion vectors and shader cache are used.
+bool try_upgrade_ns1_wismt(const std::wstring& mod_path, uint64_t mod_size,
+                           const std::wstring& vanilla_ard, const ArhEntryInfo& stock_ent,
+                           svc::WismtTransplantResult& out, std::string* reason = nullptr,
+                           bool strict = true) {
+    if (mod_size < 0x40 || stock_ent.comp < 0x40) return false;
+
+    std::vector<uint8_t> mod_hdr_buf;
+    if (!read_host_range(mod_path, 0, std::min<uint64_t>(mod_size, 65536ull), mod_hdr_buf)) return false;
+    svc::DrsmHeaderInfo mod_hdr{};
+    if (!svc::parse_drsm_header(mod_hdr_buf.data(), mod_hdr_buf.size(), mod_hdr)) return false;
+    if (!svc::is_ns1_drsm_flags(mod_hdr.flags)) return false;  // already Switch 2: no-op
+    if (mod_hdr.prefix_bytes() > mod_size) return false;
+
+    std::vector<uint8_t> stock_hdr_buf;
+    if (!read_host_range(vanilla_ard, stock_ent.offset, std::min<uint64_t>(stock_ent.comp, 65536ull), stock_hdr_buf)) {
+        return false;
+    }
+    svc::DrsmHeaderInfo stock_hdr{};
+    if (!svc::parse_drsm_header(stock_hdr_buf.data(), stock_hdr_buf.size(), stock_hdr)) return false;
+    if (svc::is_ns1_drsm_flags(stock_hdr.flags) || stock_hdr.prefix_bytes() > stock_ent.comp) return false;
+
+    std::vector<uint8_t> mod_prefix, stock_prefix;
+    if (!read_host_range(mod_path, 0, mod_hdr.prefix_bytes(), mod_prefix)) return false;
+    if (!read_host_range(vanilla_ard, stock_ent.offset, stock_hdr.prefix_bytes(), stock_prefix)) return false;
+
+    return svc::transplant_wismt_shaders(mod_prefix.data(), mod_prefix.size(),
+                                         stock_prefix.data(), stock_prefix.size(), out, reason, strict);
 }
 
 std::string normalize_rel_key(std::string rel) {
@@ -906,10 +968,14 @@ bool make_layout(const std::string& host_dir, Layout& L, std::string* err) {
     if (packaged) NXLOG_I("mods", "mods: not applied - the romfs comes from a package");
     else {
         std::wstring vanilla_arh;
+        std::wstring vanilla_ard;
         uint64_t vanilla_ard_size = 0;
         for (const Node& k : root.kids) {
             if (!k.is_dir && k.name == "bf2.arh") vanilla_arh = k.host;
-            if (!k.is_dir && k.name == "bf2.ard") vanilla_ard_size = k.size;
+            if (!k.is_dir && k.name == "bf2.ard") {
+                vanilla_ard = k.host;
+                vanilla_ard_size = k.size;
+            }
         }
         ModsResult mr = apply_mods(root, abs);
         L.ard_recs = std::move(mr.recs);
@@ -1000,10 +1066,45 @@ bool make_layout(const std::string& host_dir, Layout& L, std::string* err) {
                 uint32_t new_comp = 0;
                 uint32_t new_unc = static_cast<uint32_t>(lf.size);
                 const bool raw_entry = (ent.flags == 0) || (std::memcmp(first4, "xbc1", 4) == 0);
+                const char* mode_tag = raw_entry ? "raw" : "xbc1-stored";
                 if (raw_entry) {
-                    sl.kind = TailSlice::Kind::RawFile;
-                    sl.size = lf.size;
-                    new_comp = static_cast<uint32_t>(lf.size);
+                    const bool is_drsm_wismt = (ent.flags == 0) && !vanilla_ard.empty() &&
+                                               kv.first.size() > 6 &&
+                                               kv.first.compare(kv.first.size() - 6, 6, ".wismt") == 0 &&
+                                               std::memcmp(first4, "DRSM", 4) == 0;
+                    // [mods] wismt_strict = 0 (default on) swaps shaders on the shader count alone; on, a .wismt whose
+                    // shader table does not line up name-for-name with the 3.0.1 one keeps its own shaders instead.
+                    static const bool wismt_strict = config_get_bool("mods", "wismt_strict", true);
+                    svc::WismtTransplantResult tr;
+                    std::string tr_reason;
+                    if (is_drsm_wismt &&
+                        try_upgrade_ns1_wismt(lf.path, lf.size, vanilla_ard, ent, tr, &tr_reason, wismt_strict)) {
+                        const uint64_t tail_bytes = lf.size - tr.mod_file_skip;
+                        const uint64_t new_total = tr.prefix.size() + tail_bytes;
+                        if (new_total <= 0xFFFFFFFFull) {
+                            sl.kind = TailSlice::Kind::PrefixAndFile;
+                            sl.prefix = std::move(tr.prefix);
+                            sl.file_skip = tr.mod_file_skip;
+                            sl.size = new_total;
+                            new_comp = static_cast<uint32_t>(new_total);
+                            new_unc = static_cast<uint32_t>(new_total);
+                            mode_tag = "ns1->ns2-spch";
+                            NXLOG_I("mods",
+                                    "mods: %s: upgraded NS1 wismt %s shaders from stock 3.0.1 "
+                                    "(%u shaders, %u names only the 3.0.1 build declares, %u only the mod's)",
+                                    lf.owner.c_str(), kv.first.c_str(), tr.shader_count, tr.iface.stock_only,
+                                    tr.iface.mod_only);
+                        }
+                    } else if (is_drsm_wismt) {
+                        NXLOG_W("mods", "mods: %s: kept the mod's own shaders in %s (%s; %u shaders looked at)",
+                                lf.owner.c_str(), kv.first.c_str(),
+                                tr_reason.empty() ? "not a Switch 1 wismt we can upgrade" : tr_reason.c_str(),
+                                tr.iface.shader_cnt);
+                    }
+                    if (sl.kind == TailSlice::Kind::RawFile) {
+                        sl.size = lf.size;
+                        new_comp = static_cast<uint32_t>(lf.size);
+                    }
                 } else {
                     // Wrap uncompressed loose file as xbc1 + stored-zlib (level 0): zero zlib dependency, zero extra RAM.
                     const uint64_t blocks = (lf.size == 0) ? 1ull : ((lf.size + 65534ull) / 65535ull);
@@ -1041,7 +1142,7 @@ bool make_layout(const std::string& host_dir, Layout& L, std::string* err) {
                     arh_blob_dirty = true;
                     NXLOG_I("mods", "mods: %s: loose romfs/%s -> bf2.ard (+0x%llx, %llu bytes, %s)",
                             lf.owner.c_str(), kv.first.c_str(), static_cast<unsigned long long>(new_off),
-                            static_cast<unsigned long long>(lf.size), raw_entry ? "raw" : "xbc1-stored");
+                            static_cast<unsigned long long>(sl.size), mode_tag);
                 }
             }
         }
@@ -1358,8 +1459,32 @@ struct RomfsImage::Impl {
         return true;
     }
 
+    bool read_prefix_and_file(const TailSlice& sl, uint64_t at, uint8_t* dst, uint64_t len) const {
+        if (at > sl.size || len > sl.size - at) return false;
+        const uint64_t pfx_sz = sl.prefix.size();
+        if (at < pfx_sz) {
+            const uint64_t n = std::min(len, pfx_sz - at);
+            std::memcpy(dst, sl.prefix.data() + at, static_cast<size_t>(n));
+            dst += n;
+            at += n;
+            len -= n;
+        }
+        if (len > 0) {
+            const uint64_t file_at = sl.file_skip + (at - pfx_sz);
+            if (!read_rec(sl.path, file_at, dst, len)) return false;
+        }
+        return true;
+    }
+
     bool read_tail(uint64_t at, uint8_t* dst, uint64_t len) const {
         if (at > ard_tail_size || len > ard_tail_size - at || ard_tails.empty()) return false;
+        // Which mod a tail read belongs to is the first thing you want when an override renders wrong, so the log
+        // names the owner. Capped per process: one model is read in dozens of pieces.
+        static std::atomic<uint32_t> tail_logged{0};
+        const bool note = tail_logged.fetch_add(1, std::memory_order_relaxed) < 64;
+        const uint64_t start_at = at;
+        const uint64_t start_len = len;
+        bool noted = false;
         while (len > 0) {
             auto it = std::upper_bound(ard_tails.begin(), ard_tails.end(), at,
                                        [](uint64_t v, const TailSlice& s) { return v < s.offset; });
@@ -1367,10 +1492,17 @@ struct RomfsImage::Impl {
             --it;
             const uint64_t in_slice = at - it->offset;
             if (in_slice >= it->size) return false;
+            if (note && !noted) {
+                noted = true;
+                NXLOG_I("mods", "mods: ard: tail read at +0x%llx, %llu byte(s) from %s",
+                        static_cast<unsigned long long>(start_at), static_cast<unsigned long long>(start_len),
+                        it->owner.c_str());
+            }
             const uint64_t chunk = std::min(len, it->size - in_slice);
-            const bool ok = (it->kind == TailSlice::Kind::StoredXbc1)
-                ? read_stored_xbc1(*it, in_slice, dst, chunk)
-                : read_rec(it->path, in_slice, dst, chunk);
+            bool ok = false;
+            if (it->kind == TailSlice::Kind::StoredXbc1) ok = read_stored_xbc1(*it, in_slice, dst, chunk);
+            else if (it->kind == TailSlice::Kind::PrefixAndFile) ok = read_prefix_and_file(*it, in_slice, dst, chunk);
+            else ok = read_rec(it->path, in_slice, dst, chunk);
             if (!ok) return false;
             dst += chunk;
             at += chunk;
@@ -1523,10 +1655,6 @@ bool RomfsImage::read(uint64_t offset, void* dst, uint64_t len) const {
                     if (file_off >= p_->ard_real_size) {
                         const uint64_t at = file_off - p_->ard_real_size;
                         if (!p_->read_tail(at, out, n)) return false;
-                        static std::atomic<uint32_t> tail_logged{0};
-                        if (tail_logged.fetch_add(1, std::memory_order_relaxed) < 8)
-                            NXLOG_I("mods", "mods: ard: tail read at +0x%llx, %llu byte(s)", static_cast<unsigned long long>(at),
-                                    static_cast<unsigned long long>(n));
                         break;
                     }
                     if (file_off + n > p_->ard_real_size) {
