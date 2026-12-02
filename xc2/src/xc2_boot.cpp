@@ -24,6 +24,7 @@
 
 #include "nxrt/config.h"
 #include "nxrt/diag.h"
+#include "nxrt/extras.h"
 #include "nxrt/render_quality.h"
 #include "nxrt/dispatch.h"
 #include "nxrt/fiber.h"
@@ -54,6 +55,8 @@
 #include <condition_variable>
 #include <mutex>
 #include <thread>
+#include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include "xc2ns2/xc2ns2_game.h"
@@ -1333,8 +1336,99 @@ static void handle_teardown_tick(uint64_t bank, bool is_820200) {
     }
 }
 
+static void apply_seam_mpf_grass_distance(uint64_t seam_all) {
+    if (!seam_all) return;
+    const auto cfg = nxrt::extras::pbr_lighting_live();
+    static std::mutex s_mu;
+    static std::unordered_map<uint64_t, std::pair<float, float>> s_orig_dist;
+    static bool s_any_modified = false;
+    static bool s_logged_once = false;
+
+    std::lock_guard<std::mutex> lk(s_mu);
+    if (!cfg.lod_enable && !s_any_modified) return;
+    if (s_orig_dist.size() > 4096) s_orig_dist.clear();
+
+    const float gs = cfg.lod_enable ? std::clamp(cfg.grass_dist_scale, 0.5f, 3.0f) : 1.0f;
+    auto rd_u64 = [](uint64_t addr, uint64_t& out) -> bool {
+        if (addr < 0x10000ull || !nxrt::mem::is_mapped(addr, 8)) return false;
+        std::memcpy(&out, reinterpret_cast<const void*>(addr), 8);
+        return true;
+    };
+
+    uint64_t node = 0;
+    if (!rd_u64(seam_all + 1880ULL, node)) return;
+
+    size_t touched = 0;
+    auto scale_cached_dist = [&](uint64_t dist_addr, float max_cap) -> bool {
+        if (!nxrt::mem::is_mapped(dist_addr, 4)) return false;
+        float cur = 0.0f;
+        std::memcpy(&cur, reinterpret_cast<const void*>(dist_addr), 4);
+        if (!std::isfinite(cur) || cur < 1.0f || cur > 800.0f) return false;
+        auto it = s_orig_dist.find(dist_addr);
+        const float orig = (it == s_orig_dist.end() || std::fabs(cur - it->second.second) > 0.05f)
+                               ? cur
+                               : it->second.first;
+        const float target = cfg.lod_enable ? std::clamp(orig * gs, 5.0f, max_cap) : orig;
+        if (std::fabs(cur - target) > 0.01f) {
+            std::memcpy(reinterpret_cast<void*>(dist_addr), &target, 4);
+        }
+        s_orig_dist[dist_addr] = {orig, target};
+        return true;
+    };
+
+    for (int n_iter = 0; node && n_iter < 64; ++n_iter) {
+        uint64_t work = 0, trees = 0, next_node = 0;
+        int16_t tree_cnt = 0;
+        if (!rd_u64(node + 8ULL, next_node)) break;
+        // Hand-placed wildflowers & foliage (DrMdoCtlMpfWork)
+        if (rd_u64(node + 208ULL, work) && work &&
+            node >= 0x10000ull && nxrt::mem::is_mapped(node + 84ULL, 2) &&
+            rd_u64(node + 224ULL, trees) && trees) {
+            std::memcpy(&tree_cnt, reinterpret_cast<const void*>(node + 84ULL), 2);
+            uint64_t types = 0;
+            if (tree_cnt > 0 && tree_cnt <= 64 && rd_u64(work, types) && types) {
+                for (int ti = 0; ti < tree_cnt; ++ti) {
+                    uint64_t tree = 0;
+                    if (!rd_u64(trees + static_cast<uint64_t>(ti) * 8ULL, tree) || !tree) continue;
+                    if (!nxrt::mem::is_mapped(tree + 24ULL, 4)) continue;
+                    int32_t entry_cnt = 0;
+                    std::memcpy(&entry_cnt, reinterpret_cast<const void*>(tree + 24ULL), 4);
+                    if (entry_cnt <= 0 || entry_cnt > 512) continue;
+                    uint64_t entries = 0;
+                    if (!rd_u64(tree + 8ULL, entries) || !entries) continue;
+
+                    for (int ei = 0; ei < entry_cnt; ++ei) {
+                        const uint64_t entry_addr = entries + static_cast<uint64_t>(ei) * 32ULL + 28ULL;
+                        if (!nxrt::mem::is_mapped(entry_addr, 2)) continue;
+                        uint16_t type_idx = 0;
+                        std::memcpy(&type_idx, reinterpret_cast<const void*>(entry_addr), 2);
+                        if (type_idx > 2048u) continue;
+                        const uint64_t dist_addr = types + static_cast<uint64_t>(type_idx) * 24ULL + 12ULL;
+                        if (scale_cached_dist(dist_addr, 350.0f)) ++touched;
+                    }
+                }
+            }
+        }
+        node = next_node;
+    }
+
+    int32_t ring_add = 0;
+    uint64_t drman = 0;
+    if (rd_u64(seam_all + 40ULL, drman) && drman && nxrt::mem::is_mapped(drman + 8080ULL, 4)) {
+        ring_add = cfg.lod_enable ? std::clamp(static_cast<int32_t>(std::lround((gs - 1.0f) * 10.0f)), -4, 16) : 0;
+        std::memcpy(reinterpret_cast<void*>(drman + 8080ULL), &ring_add, 4);
+    }
+
+    if (cfg.lod_enable && (touched > 0 || ring_add != 0) && !s_logged_once) {
+        s_logged_once = true;
+        NXLOG_I("xc2-lod", "MPF grass scaled %.2fx (work=%zu species, ring_add=%d)", gs, touched, ring_add);
+    }
+    s_any_modified = cfg.lod_enable;
+}
+
 static void wrap_teardown_821b40(::Ctx* c) {
-    if (c) handle_teardown_tick(c->x[0], true);
+    if (c && c->x[0]) apply_seam_mpf_grass_distance(c->x[0]);
+    if (c && g_teardown_fps.load(std::memory_order_relaxed) > 60) handle_teardown_tick(c->x[0], true);
     if (g_orig_821b40) g_orig_821b40(c);
 }
 
@@ -1348,13 +1442,21 @@ static void wrap_teardown_822600(::Ctx* c) {
     if (g_orig_822600) g_orig_822600(c);
 }
 
+static void arm_seam_grass_hook_301(uint64_t main_base) {
+    if (g_orig_821b40) return;
+    g_orig_821b40 = nxrt::fn_lookup(main_base + 0x821b40ull);
+    if (g_orig_821b40) {
+        nxrt::fn_register(main_base + 0x821b40ull, wrap_teardown_821b40);
+        NXLOG_I("xc2-lod", "hooked DrMdoCtlSeamAll::update at main+0x821b40 for live MPF grass draw distance");
+    }
+}
+
 static void arm_teardown_cadence_301(uint64_t main_base, int64_t fps) {
     if (fps <= 60) return;
     g_teardown_fps.store(fps, std::memory_order_relaxed);
-    g_orig_821b40 = nxrt::fn_lookup(main_base + 0x821b40ull);
+    arm_seam_grass_hook_301(main_base);
     g_orig_822570 = nxrt::fn_lookup(main_base + 0x822570ull);
     g_orig_822600 = nxrt::fn_lookup(main_base + 0x822600ull);
-    if (g_orig_821b40) nxrt::fn_register(main_base + 0x821b40ull, wrap_teardown_821b40);
     if (g_orig_822570) nxrt::fn_register(main_base + 0x822570ull, wrap_teardown_822570);
     if (g_orig_822600) nxrt::fn_register(main_base + 0x822600ull, wrap_teardown_822600);
     NXLOG_I("xc2", "teardown cadence: wrapped indirect dispatch 821b40=%d 822570=%d 822600=%d for >60 fps safety (target %lld fps, scale %lldx)",
@@ -1489,6 +1591,8 @@ static void arm_frame_rate(uint64_t main_base) {
     float old = 0.0f;
     const bool has_300_slot = nxrt::mem::is_mapped(period_addr, 4) &&
                               (std::memcpy(&old, reinterpret_cast<const void*>(period_addr), 4), std::fabs(old - (1.0f / 60.0f)) <= 1e-4f);
+    if (!has_300_slot) arm_seam_grass_hook_301(main_base);
+    if (fps <= 0) return;
     if (!has_300_slot) {
         arm_manual_exposure_ring_fix_301(main_base);
     }
