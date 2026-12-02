@@ -115,3 +115,16 @@ inline 710089263c      # DrMdoCtlSeamMpf::init before epilogue ldp (repoint node
 inline 7100893d1c      # DrMdoCtlSeamMpf::reqSubTiles after fadd s3,s0,s0 (scale +-60m subtile active box)
 inline 7100893f10      # DrMdoCtlSeamMpf::reqSubTiles before cmp w19,#0; ccmp w20,#9 (raise subtile cap 10 -> 255)
 entryhook 71007fedc0   # DrMdoCtlMpfAuto::invalidatePosCache (evict count==0 placeholder chunks on subtile load)
+
+# Cascaded Shadow Map (CSM) upgrade hooks (3.0.1)
+inline 7100846078      # DrPixlShadowCacheMan::update C0 resolution before cmp w9,w8
+inline 710084609c      # DrPixlShadowCacheMan::update C0 split dist after ldr s0,[x22,#908]
+inline 710084610c      # DrPixlShadowCacheMan::update C0 depth bias before str w8,[x20,#8]
+inline 7100846158      # DrPixlShadowCacheMan::update C1 resolution before cmp w9,w8
+inline 7100846180      # DrPixlShadowCacheMan::update C1 split dist after ldr s0,[x22,#912]
+inline 71008461f8      # DrPixlShadowCacheMan::update C1 depth bias before str w8,[x24,#8]
+inline 7100846244      # DrPixlShadowCacheMan::update C2 resolution before cmp w9,w8
+inline 710084626c      # DrPixlShadowCacheMan::update C2 split dist after ldr s0,[x22,#916]
+inline 71008462cc      # DrPixlShadowCacheMan::update C2 depth bias before str w8,[x20,#8]
+inline 71008422b8      # SunShadowMask pass before gDistAlpha[0..3] upload (sync entry 0 with DIRSHW_FARMAX)
+inline 7100861448      # DrPixlShadowObjDir::update after fmov s3,#100.0f (live RT resize + DIRSHW_FARMAX + bias)

@@ -1849,6 +1849,186 @@ static void arm_seam_grass_hook_301(uint64_t main_base) {
     }
 }
 
+static void csm_scale_res(::Ctx* c, int cascade_idx) {
+    if (!c) return;
+    const auto cfg = nxrt::extras::pbr_lighting_live();
+    if (!cfg.csm_enable) {
+        if (cascade_idx == 2 && c->x[19] && nxrt::mem::is_mapped(c->x[19] + 0x18d34ull, 4)) {
+            uint32_t cur3 = 0;
+            std::memcpy(&cur3, reinterpret_cast<const void*>(c->x[19] + 0x18d34ull), 4);
+            if (cur3 != 256u) {
+                const uint32_t v = 256u;
+                std::memcpy(reinterpret_cast<void*>(c->x[19] + 0x18d34ull), &v, 4);
+                c->x[23] = 1u;
+            }
+        }
+        return;
+    }
+    const uint32_t orig = static_cast<uint32_t>(c->x[8]);
+    if (orig < 64u || orig > 2048u) return;
+    const float rs = std::clamp(cfg.csm_res_scale, 1.0f, 4.0f);
+    uint32_t scaled = static_cast<uint32_t>(std::lround(static_cast<float>(orig) * rs));
+    scaled = (scaled + 31u) & ~63u;
+    scaled = std::clamp(scaled, 256u, 4096u);
+    c->x[8] = scaled;
+
+    if (cascade_idx == 2 && c->x[19] && nxrt::mem::is_mapped(c->x[19] + 0x18d34ull, 4)) {
+        uint32_t cur3 = 0;
+        std::memcpy(&cur3, reinterpret_cast<const void*>(c->x[19] + 0x18d34ull), 4);
+        uint32_t tgt3 = static_cast<uint32_t>(std::lround(256.0f * rs));
+        tgt3 = std::clamp((tgt3 + 31u) & ~63u, 256u, 1024u);
+        if (cur3 != tgt3) {
+            std::memcpy(reinterpret_cast<void*>(c->x[19] + 0x18d34ull), &tgt3, 4);
+            c->x[23] = 1u;
+        }
+    }
+
+    static std::atomic<uint32_t> s_last_logged_res{0};
+    if (cascade_idx == 0 && s_last_logged_res.exchange(scaled, std::memory_order_relaxed) != scaled) {
+        NXLOG_I("xc2-csm", "CSM cascade resolution live override: %u -> %u (%.2fx, dist=%.2fx, dbias=%.2fx, nbias=%.2f)",
+                orig, scaled, rs, cfg.csm_dist_scale, cfg.csm_depth_bias, cfg.csm_normal_bias);
+    }
+}
+
+static uint64_t g_csm_main_base = 0;
+
+static void csm_scale_dist(::Ctx* c, int cascade_idx) {
+    if (!c) return;
+    const auto cfg = nxrt::extras::pbr_lighting_live();
+    if (!cfg.csm_enable) return;
+    const float d = c->v[0].f[0];
+    if (!std::isfinite(d) || d <= 0.1f || d > 10000.0f) return;
+    const float ds = std::clamp(cfg.csm_dist_scale, 1.0f, 2.5f);
+    // C0 (16m) & C1 (80m) take full dist scale to push out near/mid cascade pop-in;
+    // C2 (434m) uses gentler half-slope scaling so distant draw calls do not tank FPS.
+    const float eff = (cascade_idx == 2) ? (1.0f + (ds - 1.0f) * 0.5f) : ds;
+    c->v[0].f[0] = d * eff;
+}
+
+static void csm_scale_bias(::Ctx* c, float floor_bias) {
+    if (!c) return;
+    const auto cfg = nxrt::extras::pbr_lighting_live();
+    if (!cfg.csm_enable) return;
+    uint32_t bits = static_cast<uint32_t>(c->x[8]);
+    float orig_bias = 0.0f;
+    std::memcpy(&orig_bias, &bits, 4);
+    if (!std::isfinite(orig_bias) || orig_bias <= 0.0f) return;
+    const float rs = std::clamp(cfg.csm_res_scale, 1.0f, 4.0f);
+    const float ds = std::clamp(cfg.csm_dist_scale, 1.0f, 2.5f);
+    const float bs = std::clamp(cfg.csm_depth_bias, 0.25f, 3.0f);
+    const float new_bias = (std::max)(floor_bias, orig_bias * (ds / rs) * bs);
+    std::memcpy(&bits, &new_bias, 4);
+    c->x[8] = bits;
+}
+
+static void csm_maybe_resize_char_shadow_rt(::Ctx* c, uint64_t obj, bool enable, float res_scale) {
+    if (!c || !obj || !g_csm_main_base) return;
+    if (!nxrt::mem::is_mapped(obj + 64ull, 8)) return;
+    uint64_t rt = 0;
+    std::memcpy(&rt, reinterpret_cast<const void*>(obj + 64ull), 8);
+    if (!rt || !nxrt::mem::is_mapped(rt + 2160ull, 12)) return;
+
+    float cur_sz = 0.0f;
+    uint16_t sz_enum = 0;
+    std::memcpy(&cur_sz, reinterpret_cast<const void*>(rt + 2160ull), 4);
+    std::memcpy(&sz_enum, reinterpret_cast<const void*>(rt + 2170ull), 2);
+    static constexpr float kVanillaSizeTbl[6] = {128.0f, 256.0f, 512.0f, 1024.0f, 1536.0f, 2048.0f};
+    if (sz_enum < 1 || sz_enum > 6) return;
+    const float vanilla_sz = kVanillaSizeTbl[sz_enum - 1];
+    float target_sz = vanilla_sz;
+    if (enable) {
+        uint32_t scaled = static_cast<uint32_t>(std::lround(vanilla_sz * std::clamp(res_scale, 1.0f, 4.0f)));
+        scaled = std::clamp((scaled + 31u) & ~63u, 256u, 4096u);
+        target_sz = static_cast<float>(scaled);
+    }
+    if (std::fabs(cur_sz - target_sz) < 0.5f) return;
+
+    auto fn_destroy = nxrt::fn_lookup(g_csm_main_base + 0x8df5a0ull);
+    auto fn_create = nxrt::fn_lookup(g_csm_main_base + 0x8df5b0ull);
+    if (!fn_destroy || !fn_create) return;
+    if (!nxrt::mem::is_mapped(g_csm_main_base + 0xe70970ull, 8)) return;
+    uint64_t fmt_ptr = 0;
+    std::memcpy(&fmt_ptr, reinterpret_cast<const void*>(g_csm_main_base + 0xe70970ull), 8);
+    if (!fmt_ptr || !nxrt::mem::is_mapped(fmt_ptr, 4)) return;
+    uint32_t fmt = 0;
+    std::memcpy(&fmt, reinterpret_cast<const void*>(fmt_ptr), 4);
+
+    ::Ctx saved = *c;
+    c->x[0] = rt;
+    fn_destroy(c);
+    *c = saved;
+    c->x[0] = rt;
+    c->x[1] = fmt;
+    c->x[2] = 0;
+    c->x[3] = 0;
+    c->v[0].f[0] = target_sz;
+    c->v[1].f[0] = target_sz;
+    fn_create(c);
+    *c = saved;
+    std::memcpy(reinterpret_cast<void*>(rt + 2160ull), &target_sz, 4);
+    NXLOG_I("xc2-csm", "DrPixlShadowObjDir (character/dynamic shadow) live resize: %.0f -> %.0f", cur_sz, target_sz);
+}
+
+static void arm_csm_shadow_hooks_301(uint64_t main_base) {
+    static std::atomic<bool> s_armed{false};
+    if (s_armed.exchange(true, std::memory_order_relaxed)) return;
+    g_csm_main_base = main_base;
+
+    // Cascade 0/1/2 resolution, split distances (env[908/912/916] = 16/80/434m), and per-cascade depth bias in DrPixlShadowCacheMan::update (0x7100845f20)
+    nxrt::hook_add_inline(main_base + 0x846078ull, [](::Ctx* c, uint64_t, void*) { csm_scale_res(c, 0); });
+    nxrt::hook_add_inline(main_base + 0x846158ull, [](::Ctx* c, uint64_t, void*) { csm_scale_res(c, 1); });
+    nxrt::hook_add_inline(main_base + 0x846244ull, [](::Ctx* c, uint64_t, void*) { csm_scale_res(c, 2); });
+
+    nxrt::hook_add_inline(main_base + 0x84609cull, [](::Ctx* c, uint64_t, void*) { csm_scale_dist(c, 0); });
+    nxrt::hook_add_inline(main_base + 0x846180ull, [](::Ctx* c, uint64_t, void*) { csm_scale_dist(c, 1); });
+    nxrt::hook_add_inline(main_base + 0x84626cull, [](::Ctx* c, uint64_t, void*) { csm_scale_dist(c, 2); });
+
+    nxrt::hook_add_inline(main_base + 0x84610cull, [](::Ctx* c, uint64_t, void*) { csm_scale_bias(c, 2.5e-5f); });
+    nxrt::hook_add_inline(main_base + 0x8461f8ull, [](::Ctx* c, uint64_t, void*) { csm_scale_bias(c, 1.2e-4f); });
+    nxrt::hook_add_inline(main_base + 0x8462ccull, [](::Ctx* c, uint64_t, void*) { csm_scale_bias(c, 5.0e-4f); });
+
+    // SunShadowMask pass (0x7100841b30): keep gDistAlpha[0] (character/dynamic shadow fade) in lockstep with DIRSHW_FARMAX
+    nxrt::hook_add_inline(main_base + 0x8422b8ull, [](::Ctx* c, uint64_t, void*) {
+        if (!c || !c->x[2]) return;
+        const auto cfg = nxrt::extras::pbr_lighting_live();
+        if (!cfg.csm_enable) return;
+        const float ds = std::clamp(cfg.csm_dist_scale, 1.0f, 2.5f);
+        if (std::fabs(ds - 1.0f) <= 1e-4f) return;
+        const uint64_t buf = c->x[2];
+        if (!nxrt::mem::is_mapped(buf, 16)) return;
+        float vals[4];
+        std::memcpy(vals, reinterpret_cast<const void*>(buf), sizeof vals);
+        vals[0] *= ds;
+        vals[1] *= ds;
+        std::memcpy(reinterpret_cast<void*>(buf), vals, sizeof vals);
+    });
+
+    // DrPixlShadowObjDir::update (0x7100861230): live-resize character/dynamic shadow RT + scale DIRSHW_FARMAX (100m) + bias
+    nxrt::hook_add_inline(main_base + 0x861448ull, [](::Ctx* c, uint64_t, void*) {
+        if (!c) return;
+        const auto cfg = nxrt::extras::pbr_lighting_live();
+        const uint64_t obj = c->x[20];
+        csm_maybe_resize_char_shadow_rt(c, obj, cfg.csm_enable, cfg.csm_res_scale);
+        if (!cfg.csm_enable) {
+            if (obj && nxrt::mem::is_mapped(obj + 372ull, 4)) {
+                const float vanilla_bias = 1.0e-4f;
+                std::memcpy(reinterpret_cast<void*>(obj + 372ull), &vanilla_bias, 4);
+            }
+            return;
+        }
+        const float ds = std::clamp(cfg.csm_dist_scale, 1.0f, 2.5f);
+        const float rs = std::clamp(cfg.csm_res_scale, 1.0f, 4.0f);
+        const float bs = std::clamp(cfg.csm_depth_bias, 0.25f, 3.0f);
+        c->v[3].f[0] *= ds;
+        if (obj && nxrt::mem::is_mapped(obj + 372ull, 4)) {
+            const float new_bias = (std::max)(2.5e-5f, 1.0e-4f * (ds / rs) * bs);
+            std::memcpy(reinterpret_cast<void*>(obj + 372ull), &new_bias, 4);
+        }
+    });
+
+    NXLOG_I("xc2-csm", "hooked CSM res/splits/bias (0x846078..0x8462cc) + gDistAlpha[0] (0x8422b8) + DrPixlShadowObjDir live resize (0x861448)");
+}
+
 static void arm_teardown_cadence_301(uint64_t main_base, int64_t fps) {
     if (fps <= 60) return;
     g_teardown_fps.store(fps, std::memory_order_relaxed);
@@ -1989,7 +2169,10 @@ static void arm_frame_rate(uint64_t main_base) {
     float old = 0.0f;
     const bool has_300_slot = nxrt::mem::is_mapped(period_addr, 4) &&
                               (std::memcpy(&old, reinterpret_cast<const void*>(period_addr), 4), std::fabs(old - (1.0f / 60.0f)) <= 1e-4f);
-    if (!has_300_slot) arm_seam_grass_hook_301(main_base);
+    if (!has_300_slot) {
+        arm_seam_grass_hook_301(main_base);
+        arm_csm_shadow_hooks_301(main_base);
+    }
     if (fps <= 0) return;
     if (!has_300_slot) {
         arm_manual_exposure_ring_fix_301(main_base);

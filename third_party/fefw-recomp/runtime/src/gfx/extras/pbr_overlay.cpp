@@ -132,6 +132,10 @@ PbrLightingLive clamped_pbr(PbrLightingLive s) {
     s.grass_dist_scale = std::clamp(s.grass_dist_scale, 0.5f, 4.0f);
     s.world_lod_scale = std::clamp(s.world_lod_scale, 1.0f, 4.0f);
     s.shadow_dist_scale = std::clamp(s.shadow_dist_scale, 0.5f, 2.5f);
+    s.csm_res_scale = std::clamp(s.csm_res_scale, 1.0f, 4.0f);
+    s.csm_dist_scale = std::clamp(s.csm_dist_scale, 1.0f, 2.5f);
+    s.csm_depth_bias = std::clamp(s.csm_depth_bias, 0.25f, 3.0f);
+    s.csm_normal_bias = std::clamp(s.csm_normal_bias, 0.0f, 4.0f);
     return s;
 }
 
@@ -181,6 +185,11 @@ bool read_preset_file(const std::filesystem::path& path, PbrLightingLive& out) {
     any |= parse_json_float(text, "world_lod_scale", tmp.world_lod_scale);
     any |= parse_json_bool(text, "shadow_dist_enable", tmp.shadow_dist_enable);
     any |= parse_json_float(text, "shadow_dist_scale", tmp.shadow_dist_scale);
+    any |= parse_json_bool(text, "csm_enable", tmp.csm_enable);
+    any |= parse_json_float(text, "csm_res_scale", tmp.csm_res_scale);
+    any |= parse_json_float(text, "csm_dist_scale", tmp.csm_dist_scale);
+    any |= parse_json_float(text, "csm_depth_bias", tmp.csm_depth_bias);
+    any |= parse_json_float(text, "csm_normal_bias", tmp.csm_normal_bias);
     if (!any) return false;
     out = clamped_pbr(tmp);
     return true;
@@ -229,7 +238,12 @@ bool write_preset_file(const std::filesystem::path& path, const PbrLightingLive&
         "  \"grass_dist_scale\": %.3f,\n"
         "  \"world_lod_scale\": %.3f,\n"
         "  \"shadow_dist_enable\": %s,\n"
-        "  \"shadow_dist_scale\": %.3f\n"
+        "  \"shadow_dist_scale\": %.3f,\n"
+        "  \"csm_enable\": %s,\n"
+        "  \"csm_res_scale\": %.3f,\n"
+        "  \"csm_dist_scale\": %.3f,\n"
+        "  \"csm_depth_bias\": %.3f,\n"
+        "  \"csm_normal_bias\": %.3f\n"
         "}\n",
         s.enabled ? "true" : "false", s.debug_view,
         s.gtao_enable ? "true" : "false", s.gtao_strength, s.gtao_radius,
@@ -244,7 +258,9 @@ bool write_preset_file(const std::filesystem::path& path, const PbrLightingLive&
         s.atmo_enable ? "true" : "false", s.atmo_strength, s.atmo_density, s.atmo_sun_halo,
         s.atmo_start_dist,
         s.lod_enable ? "true" : "false", s.grass_dist_scale, s.world_lod_scale,
-        s.shadow_dist_enable ? "true" : "false", s.shadow_dist_scale);
+        s.shadow_dist_enable ? "true" : "false", s.shadow_dist_scale,
+        s.csm_enable ? "true" : "false", s.csm_res_scale, s.csm_dist_scale,
+        s.csm_depth_bias, s.csm_normal_bias);
     std::fclose(f);
     std::filesystem::rename(tmp, path, ec);
     if (ec) {
@@ -671,6 +687,18 @@ void pbr_overlay_draw(bool* open, uint32_t viewport_w, uint32_t viewport_h, floa
                     if (ue_slider("shd_dist", "阴影距离倍率", &pbr.shadow_dist_scale, 0.50f, 2.50f, 1.00f, "%.2fx")) changed = true;
                 }
                 ImGui::TextDisabled("注: 16x 各向异性过滤已在 F1 菜单默认开启");
+            }
+
+            if (ImGui::CollapsingHeader("级联阴影 CSM 升级 (实时)", ImGuiTreeNodeFlags_DefaultOpen)) {
+                if (ue_toggle("csm_on", "启用 CSM 高清阴影升级", &pbr.csm_enable)) changed = true;
+                ImGui::TextDisabled("独立于 PBR 开关；实时重建 Shadow Map 与级联距离");
+                if (pbr.csm_enable) {
+                    if (ue_slider("csm_res", "Shadow Map 分辨率倍率", &pbr.csm_res_scale, 1.0f, 4.0f, 2.0f, "%.1fx")) changed = true;
+                    if (ue_slider("csm_dist", "级联切换/覆盖距离", &pbr.csm_dist_scale, 1.00f, 2.50f, 1.50f, "%.2fx")) changed = true;
+                    if (ue_slider("csm_dbias", "Depth Bias 倍率", &pbr.csm_depth_bias, 0.25f, 3.00f, 1.00f, "%.2fx")) changed = true;
+                    if (ue_slider("csm_nbias", "Slope/Normal 偏移 Bias", &pbr.csm_normal_bias, 0.00f, 4.00f, 1.25f, "%.2f")) changed = true;
+                    ImGui::TextDisabled("2x=2048² (推荐) · 4x=4096² · 过低 Bias 易锯齿，过高易悬空");
+                }
             }
 
             if (ImGui::CollapsingHeader("SSGI 全局光照 (间接光反弹)", ImGuiTreeNodeFlags_DefaultOpen)) {

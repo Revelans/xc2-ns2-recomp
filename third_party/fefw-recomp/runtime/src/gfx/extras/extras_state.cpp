@@ -302,6 +302,14 @@ PbrLightingLive g_pbr_live;
 
 PbrLightingLive pbr_lighting_live() {
     static const bool force_on = config_get_bool("pbr", "force_enable", false);
+    static const bool force_csm = []() {
+        const char* v = std::getenv("NXRT_CSM_FORCE_ENABLE");
+        return v && v[0] && v[0] != '0';
+    }();
+    static const float force_csm_res = []() {
+        const char* v = std::getenv("NXRT_CSM_FORCE_RES");
+        return v ? std::clamp(static_cast<float>(std::atof(v)), 1.0f, 4.0f) : 0.0f;
+    }();
     for (;;) {
         const uint32_t a = g_pbr_seq.load(std::memory_order_acquire);
         if (a & 1u) continue;
@@ -309,6 +317,8 @@ PbrLightingLive pbr_lighting_live() {
         std::atomic_thread_fence(std::memory_order_acquire);
         if (g_pbr_seq.load(std::memory_order_relaxed) == a) {
             if (force_on) copy.enabled = true;
+            if (force_csm) copy.csm_enable = true;
+            if (force_csm_res >= 1.0f) copy.csm_res_scale = force_csm_res;
             return copy;
         }
     }

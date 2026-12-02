@@ -69,6 +69,7 @@ constexpr uint64_t kVtDlcArr2            = 0xe29158;   // FixedVector<Vec3> arr=
 // Retail 3.0.1 World LOD & Shadow Cache distance offsets (main-relative).
 constexpr uint64_t kLodPixelRatio           = 0x0e8ec18; // float[4] .data: DrResMdoLodParts::PIXEL_RATIO ({0.01, 0.007, 0.003, 0.001})
 constexpr uint64_t kShadowCheckRangeTbl     = 0x0c33b70; // float[4] .rodata: DrPixlShadowCacheMan::SHADOW_CHECK_RANGE_TBL ({0, 2, 15, 5})
+constexpr uint64_t kShadowSizeTbl           = 0x0c33b98; // float[6] .rodata: DrPixlShadowMan size table ({128, 256, 512, 1024, 1536, 2048})
 }  // namespace off301
 
 struct Vec3 {
@@ -107,6 +108,7 @@ void apply_world_lod_overrides(uint64_t mb, const nxrt::extras::PbrLightingLive&
 
     static constexpr float kVanillaPixelRatio[4] = {0.01f, 0.007f, 0.003f, 0.001f};
     static constexpr float kVanillaShadowTbl[4] = {0.0f, 2.0f, 15.0f, 5.0f};
+    static constexpr float kVanillaShadowSizeTbl[6] = {128.0f, 256.0f, 512.0f, 1024.0f, 1536.0f, 2048.0f};
 
     struct State {
         bool lod_checked = false;
@@ -121,8 +123,17 @@ void apply_world_lod_overrides(uint64_t mb, const nxrt::extras::PbrLightingLive&
         bool shw_dirty = false;
         bool last_shw_enable = false;
         float last_shw_scale = 1.0f;
+
+        bool shw_sz_checked = false;
+        bool shw_sz_verified = false;
+        bool shw_sz_ro_unprotected = false;
+        bool shw_sz_dirty = false;
+        bool last_csm_enable = false;
+        float last_csm_res_scale = 1.0f;
+
         bool logged_lod = false;
         bool logged_shw = false;
+        bool logged_shw_sz = false;
     };
     static State st;
 
@@ -172,7 +183,17 @@ void apply_world_lod_overrides(uint64_t mb, const nxrt::extras::PbrLightingLive&
     }
 
     // 2) Shadow cache check distance overrides (.rodata SHADOW_CHECK_RANGE_TBL)
-    if (cfg.shadow_dist_enable || st.shw_dirty) {
+    const bool eff_shw_enable = cfg.shadow_dist_enable || cfg.csm_enable;
+    float eff_shw_scale = 1.0f;
+    if (cfg.shadow_dist_enable && cfg.csm_enable) {
+        eff_shw_scale = (std::max)(std::clamp(cfg.shadow_dist_scale, 0.5f, 2.5f),
+                                   std::clamp(cfg.csm_dist_scale, 1.0f, 2.5f));
+    } else if (cfg.csm_enable) {
+        eff_shw_scale = std::clamp(cfg.csm_dist_scale, 1.0f, 2.5f);
+    } else if (cfg.shadow_dist_enable) {
+        eff_shw_scale = std::clamp(cfg.shadow_dist_scale, 0.5f, 2.5f);
+    }
+    if (eff_shw_enable || st.shw_dirty) {
         const uint64_t tbl_addr = mb + off301::kShadowCheckRangeTbl;
         if (!st.shw_checked) {
             st.shw_checked = true;
@@ -189,15 +210,15 @@ void apply_world_lod_overrides(uint64_t mb, const nxrt::extras::PbrLightingLive&
             }
         }
         if (st.shw_verified) {
-            const float sh = std::clamp(cfg.shadow_dist_scale, 0.5f, 2.5f);
-            const bool changed = !st.shw_dirty || (cfg.shadow_dist_enable != st.last_shw_enable) ||
-                                 (cfg.shadow_dist_enable && std::fabs(sh - st.last_shw_scale) > 1e-4f);
+            const float sh = eff_shw_scale;
+            const bool changed = !st.shw_dirty || (eff_shw_enable != st.last_shw_enable) ||
+                                 (eff_shw_enable && std::fabs(sh - st.last_shw_scale) > 1e-4f);
             if (changed) {
                 if (!st.shw_ro_unprotected) {
                     nxrt::mem::protect(tbl_addr, sizeof kVanillaShadowTbl, nxrt::mem::Prot::RW);
                     st.shw_ro_unprotected = true;
                 }
-                if (cfg.shadow_dist_enable) {
+                if (eff_shw_enable) {
                     const float tbl[4] = {
                         kVanillaShadowTbl[0],
                         kVanillaShadowTbl[1] * sh,
@@ -215,8 +236,55 @@ void apply_world_lod_overrides(uint64_t mb, const nxrt::extras::PbrLightingLive&
                     safe_write_bytes(tbl_addr, kVanillaShadowTbl, sizeof kVanillaShadowTbl);
                     st.shw_dirty = false;
                 }
-                st.last_shw_enable = cfg.shadow_dist_enable;
+                st.last_shw_enable = eff_shw_enable;
                 st.last_shw_scale = sh;
+            }
+        }
+    }
+
+    // 3) Dynamic / character directional shadow size table (.rodata 0x0c33b98)
+    if (cfg.csm_enable || st.shw_sz_dirty) {
+        const uint64_t sz_addr = mb + off301::kShadowSizeTbl;
+        if (!st.shw_sz_checked) {
+            st.shw_sz_checked = true;
+            float tbl[6] = {};
+            if (safe_read_bytes(sz_addr, tbl, sizeof tbl)) {
+                bool ok = true;
+                for (int i = 0; i < 6; ++i) {
+                    if (std::fabs(tbl[i] - kVanillaShadowSizeTbl[i]) > 1e-3f) ok = false;
+                }
+                st.shw_sz_verified = ok;
+                if (!ok) {
+                    NXLOG_W("xc2-csm", "unexpected retail 3.0.1 shadow size table bytes at 0x0c33b98; skipping");
+                }
+            }
+        }
+        if (st.shw_sz_verified) {
+            const float rs = std::clamp(cfg.csm_res_scale, 1.0f, 4.0f);
+            const bool changed = !st.shw_sz_dirty || (cfg.csm_enable != st.last_csm_enable) ||
+                                 (cfg.csm_enable && std::fabs(rs - st.last_csm_res_scale) > 1e-3f);
+            if (changed) {
+                if (!st.shw_sz_ro_unprotected) {
+                    nxrt::mem::protect(sz_addr, sizeof kVanillaShadowSizeTbl, nxrt::mem::Prot::RW);
+                    st.shw_sz_ro_unprotected = true;
+                }
+                if (cfg.csm_enable) {
+                    float tbl[6] = {};
+                    for (int i = 0; i < 6; ++i) {
+                        tbl[i] = std::clamp(std::round(kVanillaShadowSizeTbl[i] * rs / 64.0f) * 64.0f, 128.0f, 4096.0f);
+                    }
+                    safe_write_bytes(sz_addr, tbl, sizeof tbl);
+                    st.shw_sz_dirty = true;
+                    if (!st.logged_shw_sz) {
+                        st.logged_shw_sz = true;
+                        NXLOG_I("xc2-csm", "Dynamic directional shadow size table scaled %.2fx (1024 -> %.0f)", rs, tbl[3]);
+                    }
+                } else {
+                    safe_write_bytes(sz_addr, kVanillaShadowSizeTbl, sizeof kVanillaShadowSizeTbl);
+                    st.shw_sz_dirty = false;
+                }
+                st.last_csm_enable = cfg.csm_enable;
+                st.last_csm_res_scale = rs;
             }
         }
     }

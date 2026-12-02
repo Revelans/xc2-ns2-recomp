@@ -212,6 +212,11 @@ struct PbrLightingLive {
     float world_lod_scale = 2.0f;
     bool shadow_dist_enable = false;
     float shadow_dist_scale = 1.0f;
+    bool csm_enable = false;
+    float csm_res_scale = 2.0f;
+    float csm_dist_scale = 1.5f;
+    float csm_depth_bias = 1.0f;
+    float csm_normal_bias = 1.25f;
 };
 PbrLightingLive pbr_lighting_live();
 void set_pbr_lighting_live(const PbrLightingLive& s);

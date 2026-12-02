@@ -4453,9 +4453,23 @@ void set_dynamic_state(uint32_t dirty, VkPrimitiveTopology topo, bool indexed, i
     if (dirty & kDynBias) {
         const int off = S.poly.offset_enables;
         const int mode = S.poly.polygon_mode;
-        const VkBool32 bias = ((mode == NVN_POLYGON_MODE_FILL && (off & NVN_POLYGON_OFFSET_ENABLE_FILL)) ||
-                               (mode == NVN_POLYGON_MODE_LINE && (off & NVN_POLYGON_OFFSET_ENABLE_LINE)) ||
-                               (mode == NVN_POLYGON_MODE_POINT && (off & NVN_POLYGON_OFFSET_ENABLE_POINT))) ? VK_TRUE : VK_FALSE;
+        VkBool32 bias = ((mode == NVN_POLYGON_MODE_FILL && (off & NVN_POLYGON_OFFSET_ENABLE_FILL)) ||
+                         (mode == NVN_POLYGON_MODE_LINE && (off & NVN_POLYGON_OFFSET_ENABLE_LINE)) ||
+                         (mode == NVN_POLYGON_MODE_POINT && (off & NVN_POLYGON_OFFSET_ENABLE_POINT))) ? VK_TRUE : VK_FALSE;
+        float units = S.bias_units;
+        float factor = S.bias_factor;
+        // Resolution-adapted slope-scaled / normal-offset depth bias for high-res CSM shadow maps (D16_UNORM square depth-only passes).
+        if (P.ncolor == 0 && P.depth.tex != nullptr && P.depth_fmt == VK_FORMAT_D16_UNORM &&
+            P.extent.width == P.extent.height && P.extent.width >= 256) {
+            const auto csm = nxrt::extras::pbr_lighting_live();
+            if (csm.csm_enable && csm.csm_normal_bias > 0.001f) {
+                const float nb = std::clamp(csm.csm_normal_bias, 0.0f, 4.0f);
+                const float res_ratio = std::clamp(1024.0f / static_cast<float>(P.extent.width), 0.25f, 1.0f);
+                bias = VK_TRUE;
+                factor += nb * (0.5f + 0.5f * res_ratio);
+                units += nb * 0.5f * res_ratio;
+            }
+        }
         if (!g_bound_dyn.bias_enable_valid || bias != g_bound_dyn.bias_enable) {
             vkCmdSetDepthBiasEnable(cb, bias);
             g_bound_dyn.bias_enable = bias;
@@ -4463,7 +4477,7 @@ void set_dynamic_state(uint32_t dirty, VkPrimitiveTopology topo, bool indexed, i
         }
         if (bias) {
             const float clamp = device().features().depth_bias_clamp ? S.bias_clamp : 0.0f;
-            if (!g_bound_dyn.bias_vals_valid || S.bias_units != g_bound_dyn.bias_units || clamp != g_bound_dyn.bias_clamp || S.bias_factor != g_bound_dyn.bias_factor) {
+            if (!g_bound_dyn.bias_vals_valid || units != g_bound_dyn.bias_units || clamp != g_bound_dyn.bias_clamp || factor != g_bound_dyn.bias_factor) {
                 // When opted in via [nvn] depth_bias_force_unorm = 1 and supported, force UNORM depth-bias stepping (investigated for #44);
                 // left off by default because forcing FORCE_UNORM globally causes severe shadow-acne bands on RTX 40/50 GPUs (#51, #54, #39).
                 if (device().features().depth_bias_control_force_unorm && vkCmdSetDepthBias2EXT) {
@@ -4472,16 +4486,16 @@ void set_dynamic_state(uint32_t dirty, VkPrimitiveTopology topo, bool indexed, i
                     rep.depthBiasExact = VK_FALSE;
                     VkDepthBiasInfoEXT info = {VK_STRUCTURE_TYPE_DEPTH_BIAS_INFO_EXT};
                     info.pNext = &rep;
-                    info.depthBiasConstantFactor = S.bias_units;
+                    info.depthBiasConstantFactor = units;
                     info.depthBiasClamp = clamp;
-                    info.depthBiasSlopeFactor = S.bias_factor;
+                    info.depthBiasSlopeFactor = factor;
                     vkCmdSetDepthBias2EXT(cb, &info);
                 } else {
-                    vkCmdSetDepthBias(cb, S.bias_units, clamp, S.bias_factor);
+                    vkCmdSetDepthBias(cb, units, clamp, factor);
                 }
-                g_bound_dyn.bias_units = S.bias_units;
+                g_bound_dyn.bias_units = units;
                 g_bound_dyn.bias_clamp = clamp;
-                g_bound_dyn.bias_factor = S.bias_factor;
+                g_bound_dyn.bias_factor = factor;
                 g_bound_dyn.bias_vals_valid = true;
             }
         }
