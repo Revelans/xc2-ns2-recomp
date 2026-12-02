@@ -129,7 +129,7 @@ PbrLightingLive clamped_pbr(PbrLightingLive s) {
     s.atmo_density = std::clamp(s.atmo_density, 0.05f, 3.0f);
     s.atmo_sun_halo = std::clamp(s.atmo_sun_halo, 0.0f, 2.5f);
     s.atmo_start_dist = std::clamp(s.atmo_start_dist, 10.0f, 200.0f);
-    s.grass_dist_scale = std::clamp(s.grass_dist_scale, 0.5f, 2.5f);
+    s.grass_dist_scale = std::clamp(s.grass_dist_scale, 0.5f, 4.0f);
     s.world_lod_scale = std::clamp(s.world_lod_scale, 1.0f, 4.0f);
     s.shadow_dist_scale = std::clamp(s.shadow_dist_scale, 0.5f, 2.5f);
     return s;
@@ -663,7 +663,7 @@ void pbr_overlay_draw(bool* open, uint32_t viewport_w, uint32_t viewport_h, floa
                 if (ue_toggle("lod_on", "LOD 增强总开关", &pbr.lod_enable)) changed = true;
                 ImGui::TextDisabled("独立于 PBR 开关，可随时一键对比原版");
                 if (pbr.lod_enable) {
-                    if (ue_slider("grass_dist", "草地/植被视距", &pbr.grass_dist_scale, 0.50f, 2.50f, 1.60f, "%.2fx")) changed = true;
+                    if (ue_slider("grass_dist", "草地/植被视距", &pbr.grass_dist_scale, 0.50f, 4.00f, 1.60f, "%.2fx")) changed = true;
                     if (ue_slider("world_lod", "地图/模型 LOD 距离", &pbr.world_lod_scale, 1.00f, 4.00f, 2.00f, "%.2fx")) changed = true;
                 }
                 if (ue_toggle("shd_dist_on", "阴影缓存距离调节", &pbr.shadow_dist_enable)) changed = true;
