@@ -1221,6 +1221,7 @@ bool cap_ensure(Mirror& m, uint64_t first, uint64_t last) {
 bool cap_ensure_slow(Mirror& m, uint64_t first, uint64_t last) {
     if (!g_cur_frame) { g_cap_esc[kEscNoFrame]++; return false; }
     bool any_copied = false;
+    const uint32_t now = presents_now();
     for (uint64_t p = first; p <= last;) {
         if (page_valid(m, p)) { ++p; continue; }
         uint64_t q = p + 1;
@@ -1247,6 +1248,7 @@ bool cap_ensure_slow(Mirror& m, uint64_t first, uint64_t last) {
         for (uint64_t i = p; i < q; ++i) {   // diag: [nvn] mirror_capture reuses `used` as "was in the copy once", st_* as page counts
             if (bit_get(m.used, i)) { g_cap_again += static_cast<int64_t>(kPageBytes); ++m.st_copied; }
             else { bit_put(m.used, i, true); ++m.st_written; }
+            m.copied_at[static_cast<size_t>(i)] = now ? now : 1;   // lets sweep_stale_pages release it once unused
         }
         p = q;
     }
@@ -1632,9 +1634,12 @@ void mirror_capture_begin(Frame& f) {
         for (const CapRun& r : cap->runs) {
             if (r.m != last) { last = r.m; alive = mirror_alive(r.m, r.id) && mirror_has_any_chunk(*r.m); if (alive) excl_for(r.m, cap->done, excl); }
             if (!alive) continue;
-            if (track_cpu_wr) {
+            {
                 const uint64_t p0 = r.lo / kPageBytes, p1 = std::min<uint64_t>((r.hi + kPageBytes - 1) / kPageBytes, r.m->npages);
-                for (uint64_t p = p0; p < p1; ++p) r.m->cpu_wr_at[static_cast<size_t>(p)] = cpu_stamp;
+                for (uint64_t p = p0; p < p1; ++p) {
+                    if (track_cpu_wr) r.m->cpu_wr_at[static_cast<size_t>(p)] = cpu_stamp;
+                    if (r.m->copied_at[static_cast<size_t>(p)]) r.m->copied_at[static_cast<size_t>(p)] = cpu_stamp;   // still in use: not stale
+                }
             }
             cap_put(f.cb, barrier, *r.m, r.a->buf.buffer, r.src, r.lo, r.hi, excl);
             g_cap_poll += static_cast<int64_t>(r.hi - r.lo);
@@ -1676,8 +1681,9 @@ void mirror_capture_begin(Frame& f) {
                 continue;
             }
             std::memcpy(u.ptr, m.pg->base + lo, static_cast<size_t>(hi - lo));
-            if (track_cpu_wr) {
-                for (size_t k = i; k < j; ++k) m.cpu_wr_at[static_cast<size_t>(pages[k])] = cpu_stamp;
+            for (size_t k = i; k < j; ++k) {
+                if (track_cpu_wr) m.cpu_wr_at[static_cast<size_t>(pages[k])] = cpu_stamp;
+                if (m.copied_at[static_cast<size_t>(pages[k])]) m.copied_at[static_cast<size_t>(pages[k])] = cpu_stamp;   // still in use: not stale
             }
             g_cap_poll += static_cast<int64_t>(hi - lo);
             cap_put(f.cb, barrier, m, u.buffer, u.offset, lo, hi, excl);
