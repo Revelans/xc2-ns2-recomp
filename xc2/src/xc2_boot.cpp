@@ -61,6 +61,7 @@
 #include "xc2_nav_overlay.h"
 #include "xc2_party_overlay.h"
 #include "xc2_party_switch.h"
+#include "xc2_wardrobe.h"
 #include "xc2_prompts.h"
 #include "voice/xc2_voice_overlay.h"
 
@@ -257,6 +258,26 @@ static const nxrt::play::GameToggle kXc2Toggles[] = {
         "Party leader switching off (stock input)",
         true,
     },
+    {
+        "wardrobe",
+        "xc2",
+        "wardrobe",
+        false,
+        "衣橱",
+        "Wardrobe",
+        "开启：在下方为每位御刃者与异刃选择服装，在大地图上立即生效（战斗或过场动画中则在结束后生效）。"
+        "纯外观：不会装备或卸下任何物品，也不写入存档。关闭：服装重新由游戏决定（饰品、辅助核心、「新造型」选项）。"
+        "写入 [xc2] wardrobe，实时生效。",
+        "On: pick each Driver's and Blade's outfit in the rows below; it shows in the field right away (after the "
+        "battle or cutscene if one is running). Purely visual: nothing is equipped or removed and the save is not "
+        "written. Off: outfits follow the game again (accessories, Aux Cores, the New Style option). Writes [xc2] "
+        "wardrobe; applies live.",
+        "衣橱已开启",
+        "Wardrobe on",
+        "衣橱已关闭（服装由游戏决定）",
+        "Wardrobe off (outfits follow the game)",
+        true,
+    },
 };
 
 static const nxrt::play::GameDefaults& xc2_play_defaults() {
@@ -271,6 +292,7 @@ static const nxrt::play::GameDefaults& xc2_play_defaults() {
         g.change_count = static_cast<unsigned>(sizeof kXc2Changes / sizeof kXc2Changes[0]);
         g.toggles = kXc2Toggles;
         g.toggle_count = static_cast<unsigned>(sizeof kXc2Toggles / sizeof kXc2Toggles[0]);
+        g.choices = xc2::wardrobe::f1_choices(&g.choice_count);
         return g;
     }();
     return d;
@@ -3634,6 +3656,7 @@ int main(int argc, char **argv) {
     arm_frame_rate(main_base);
     arm_native_res(main_base);
     xc2::party::arm_301(main_base);
+    xc2::wardrobe::arm_301(main_base);
     arm_qte_ring_smooth(main_base);
     // XC2_BUMP_MENU_RESOURCE=<bytes>: raise the compiled-in MenuResource budget (HANDOVER 84, DIAGNOSTIC). The 3.0.0 content
     // needs more than the 76,800 KB this build was built with, and the 64 region budgets use only 5,440 MiB of the 10,642 MiB

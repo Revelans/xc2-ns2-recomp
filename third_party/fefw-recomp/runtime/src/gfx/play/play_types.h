@@ -334,6 +334,27 @@ struct GameToggle {
     bool experimental = true;             // true = gameplay-altering / experimental; false = read-only UX enhancement
 };
 
+// One value of a GameChoice row.
+struct GameChoiceOption {
+    const char* value = nullptr;     // written to nxrt.ini
+    const char* label_zh = nullptr;  // Chinese label (UTF-8)
+    const char* label_en = nullptr;  // English label (UTF-8)
+};
+
+// A live multi-value nxrt.ini setting, drawn as a cycling row under its parent GameToggle while that toggle is on.
+struct GameChoice {
+    const char* id = nullptr;          // unique ImGui widget id
+    const char* section = nullptr;     // nxrt.ini section, shared with the parent toggle
+    const char* key = nullptr;         // nxrt.ini key
+    const char* parent_key = nullptr;  // the GameToggle key this row belongs to
+    const char* label_zh = nullptr;
+    const char* label_en = nullptr;
+    const char* desc_zh = nullptr;
+    const char* desc_en = nullptr;
+    const GameChoiceOption* options = nullptr;  // options[0] is the default (used when the key is absent or unknown)
+    unsigned option_count = 0;
+};
+
 struct GameDefaults {
     const char* settings_text = "";                  // the factory settings file
     int defaults_rev = 0;                            // the [meta] defaults_rev this build writes; bump it together with a new addition
@@ -344,6 +365,8 @@ struct GameDefaults {
     unsigned change_count = 0;
     const GameToggle* toggles = nullptr;             // title-registered live toggles for F1 Gameplay / Extras tab
     unsigned toggle_count = 0;
+    const GameChoice* choices = nullptr;             // rows shown under their parent toggle while it is on
+    unsigned choice_count = 0;
 };
 const GameDefaults* game_defaults();                 // the registered game's, or nullptr
 

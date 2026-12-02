@@ -1,0 +1,150 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Host unit tests for xc2/src/xc2_wardrobe_logic.h (no game data or runtime required).
+
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <set>
+#include <string>
+
+#include "../src/xc2_wardrobe_logic.h"
+
+namespace {
+
+using namespace xc2::wardrobe;
+
+int g_failures = 0;
+
+#define EXPECT_TRUE(cond)                                                                                \
+    do {                                                                                                 \
+        if (!(cond)) {                                                                                   \
+            std::fprintf(stderr, "FAIL %s:%d: expected true: %s\n", __FILE__, __LINE__, #cond);          \
+            ++g_failures;                                                                                \
+        }                                                                                                \
+    } while (0)
+
+#define EXPECT_EQ(actual, expected)                                                                      \
+    do {                                                                                                 \
+        const auto _a = (actual);                                                                        \
+        const auto _e = (expected);                                                                      \
+        if (!(_a == _e)) {                                                                               \
+            std::fprintf(stderr, "FAIL %s:%d: %s != %s (%lld vs %lld)\n", __FILE__, __LINE__, #actual,   \
+                         #expected, static_cast<long long>(_a), static_cast<long long>(_e));             \
+            ++g_failures;                                                                                \
+        }                                                                                                \
+    } while (0)
+
+const Character& character(Kind kind, uint32_t id) {
+    const int i = find_character(kind, id);
+    EXPECT_TRUE(i >= 0);
+    return kCharacters[i < 0 ? 0 : i];
+}
+
+void test_catalog_is_consistent() {
+    std::set<std::string> keys;
+    std::set<std::pair<int, uint32_t>> ids;
+    for (const Character& ch : kCharacters) {
+        EXPECT_TRUE(keys.insert(ch.key).second);
+        EXPECT_TRUE(ids.insert({static_cast<int>(ch.kind), ch.id}).second);
+        EXPECT_TRUE(std::strncmp(ch.key, "wardrobe_", 9) == 0);
+        EXPECT_TRUE(ch.outfit_count > 0);
+        std::set<std::string> values{kValueGame, kValueClassic};
+        for (uint8_t i = 0; i < ch.outfit_count; ++i) {
+            const Outfit& o = ch.outfits[i];
+            EXPECT_TRUE(values.insert(o.value).second);  // unique per character, never "game" / "classic"
+            // Drivers wear accessories; Blades wear Aux Cores, and Poppi wears parts.
+            if (ch.kind == Kind::Driver) EXPECT_TRUE(o.source == Source::PcEquip);
+            else if (ch.id >= 1005 && ch.id <= 1007) EXPECT_TRUE(o.source == Source::HanaAssist);
+            else EXPECT_TRUE(o.source == Source::OrbEquip);
+        }
+    }
+    // Pneuma and the Torna cast have no rows.
+    EXPECT_EQ(find_character(Kind::Blade, 1003), -1);
+    EXPECT_EQ(find_character(Kind::Blade, 1129), -1);
+    EXPECT_EQ(find_character(Kind::Driver, 22), -1);
+}
+
+void test_pyra_and_mythra_are_separate() {
+    const Character& pyra = character(Kind::Blade, 1001);
+    const Character& mythra = character(Kind::Blade, 1002);
+    EXPECT_TRUE(&pyra != &mythra);
+    // Each has its own New Style item (the game uses 17427 for Pyra, 17428 for Mythra).
+    const uint8_t p = parse_pick(pyra, "new_style");
+    const uint8_t m = parse_pick(mythra, "new_style");
+    EXPECT_EQ(decide(pyra, p).outfit->item_id, 17427);
+    EXPECT_EQ(decide(mythra, m).outfit->item_id, 17428);
+    // A Pyra-only value means nothing for Mythra.
+    EXPECT_EQ(parse_pick(mythra, "pro_swimmer"), kPickGame);
+    EXPECT_EQ(parse_pick(pyra, "radiant_beach"), kPickGame);
+}
+
+void test_nia_has_driver_and_blade_rows() {
+    const Character& driver = character(Kind::Driver, 2);
+    const Character& blade = character(Kind::Blade, 1011);
+    EXPECT_TRUE(std::strcmp(driver.key, blade.key) != 0);
+    EXPECT_EQ(decide(driver, parse_pick(driver, "fancy_sundress")).outfit->item_id, 682);
+    EXPECT_EQ(decide(blade, parse_pick(blade, "loyal_bellflower")).outfit->item_id, 17422);
+}
+
+void test_parse_and_value_round_trip() {
+    for (const Character& ch : kCharacters) {
+        for (uint8_t pick = 0; pick < option_count(ch); ++pick) EXPECT_EQ(parse_pick(ch, pick_value(ch, pick)), pick);
+        EXPECT_EQ(parse_pick(ch, ""), kPickGame);
+        EXPECT_EQ(parse_pick(ch, "Pro_Swimmer "), kPickGame);  // typos never change a look
+        EXPECT_TRUE(std::strcmp(pick_value(ch, 200), kValueGame) == 0);
+    }
+}
+
+void test_decide() {
+    const Character& rex = character(Kind::Driver, 1);
+    EXPECT_TRUE(decide(rex, kPickGame).action == Override::Action::Stock);
+    EXPECT_TRUE(decide(rex, kPickClassic).action == Override::Action::Classic);
+    const Override o = decide(rex, parse_pick(rex, "cloud_sea_shark"));
+    EXPECT_TRUE(o.action == Override::Action::Outfit);
+    EXPECT_EQ(o.outfit->item_id, 681);
+    EXPECT_TRUE(decide(rex, 99).action == Override::Action::Stock);
+}
+
+void test_effective_pick() {
+    EXPECT_EQ(effective_pick(true, false, 3), 3);
+    EXPECT_EQ(effective_pick(false, false, 3), kPickGame);  // wardrobe off
+    EXPECT_EQ(effective_pick(true, true, 3), kPickGame);    // Torna
+    EXPECT_EQ(effective_pick(true, false, kPickClassic), kPickClassic);
+}
+
+void test_needs_refresh() {
+    EXPECT_TRUE(!needs_refresh(false, kPickGame, false, kPickGame));
+    EXPECT_TRUE(!needs_refresh(false, 3, false, 4));          // rows change while off: nothing shows
+    EXPECT_TRUE(needs_refresh(false, 3, true, 3));            // turning on shows the pick
+    EXPECT_TRUE(needs_refresh(true, 3, false, 3));            // turning off gives the game's choice back
+    EXPECT_TRUE(!needs_refresh(false, kPickGame, true, kPickGame));
+    EXPECT_TRUE(needs_refresh(true, kPickClassic, true, 2));
+    EXPECT_TRUE(!needs_refresh(true, 2, true, 2));
+}
+
+void test_morag_alt_model() {
+    EXPECT_TRUE(morag_alt_model(6, true, "pc/pc110601"));
+    EXPECT_TRUE(!morag_alt_model(6, false, "pc/pc110601"));
+    EXPECT_TRUE(!morag_alt_model(6, true, "pc/pc100601"));
+    EXPECT_TRUE(!morag_alt_model(1, true, "pc/pc110601"));
+}
+
+}  // namespace
+
+int main() {
+    test_catalog_is_consistent();
+    test_pyra_and_mythra_are_separate();
+    test_nia_has_driver_and_blade_rows();
+    test_parse_and_value_round_trip();
+    test_decide();
+    test_effective_pick();
+    test_needs_refresh();
+    test_morag_alt_model();
+
+    if (g_failures != 0) {
+        std::fprintf(stderr, "wardrobe_logic tests: %d failure(s)\n", g_failures);
+        return 1;
+    }
+    std::printf("wardrobe_logic tests: all passed\n");
+    return 0;
+}

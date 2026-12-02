@@ -1667,6 +1667,49 @@ void tab_controls(UiHost& host, const LiveStatus& live, Page& p, float bottom_h)
     pane_end(live);
 }
 
+// The GameChoice rows that belong to toggle `t`, indented under it; each cycles its options and writes the value live.
+void draw_game_choices(const GameDefaults& gd, const GameToggle& t, Page& p) {
+    if (!gd.choices || gd.choice_count == 0) return;
+    bool indented = false;
+    for (unsigned i = 0; i < gd.choice_count; ++i) {
+        const GameChoice& c = gd.choices[i];
+        if (!c.id || !c.section || !c.key || !c.parent_key || !c.options || c.option_count == 0) continue;
+        if (std::strcmp(c.section, t.section) != 0 || std::strcmp(c.parent_key, t.key) != 0) continue;
+        if (!indented) {
+            ImGui::Indent(px(22.0f));
+            indented = true;
+        }
+        const std::string cur = config_get_str(c.section, c.key, c.options[0].value);
+        int idx = 0;
+        for (unsigned k = 0; k < c.option_count; ++k) {
+            if (c.options[k].value && cur == c.options[k].value) {
+                idx = static_cast<int>(k);
+                break;
+            }
+        }
+        std::vector<const char*> zh(c.option_count), en(c.option_count);
+        for (unsigned k = 0; k < c.option_count; ++k) {
+            const GameChoiceOption& o = c.options[k];
+            zh[k] = o.label_zh ? o.label_zh : (o.value ? o.value : "");
+            en[k] = o.label_en ? o.label_en : zh[k];
+        }
+        const char* lzh = c.label_zh ? c.label_zh : c.key;
+        const char* len = c.label_en ? c.label_en : lzh;
+        const char* dzh = c.desc_zh ? c.desc_zh : "";
+        const char* den = c.desc_en ? c.desc_en : dzh;
+        if (card_choice(c.id, lzh, len, dzh, den, &idx, zh.data(), en.data(), static_cast<int>(c.option_count), false, true)) {
+            const char* v = c.options[idx].value ? c.options[idx].value : "";
+            std::string err;
+            if (!config_write(c.section, c.key, v, &err)) {
+                set_notice(p, std::string(tr("无法写入 ", "Could not save ")) + c.key + ": " + err, true);
+            } else {
+                set_notice(p, std::string(tr(lzh, len)) + ": " + tr(zh[idx], en[idx]), false);
+            }
+        }
+    }
+    if (indented) ImGui::Unindent(px(22.0f));
+}
+
 // ---- Tab 4: Gameplay & Extras (runtime save safety + title-registered live toggles) ------------------------------------------------
 void tab_gameplay(const LiveStatus& live, Page& p, float bottom_h) {
     pane_begin("tab_gameplay", bottom_h);
@@ -1706,6 +1749,7 @@ void tab_gameplay(const LiveStatus& live, Page& p, float bottom_h) {
                     }
                 }
             }
+            if (val) draw_game_choices(*gd, t, p);
         }
     };
 
