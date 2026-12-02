@@ -393,3 +393,7 @@ git log --oneline 6f1d964..HEAD -- third_party/fefw-recomp
   - `runtime/docs/CONFIG.md`: `[fs] save_backups`, `save_backups_recent`, `save_backups_days`, generated from `config/keys.tsv`.
 - **2026-12-02 (mirror_capture: let the stale-page sweep release capture-armed pages):**
   - `runtime/src/gfx/nvn/nvn_gpu_pool.cpp`: `cap_ensure_slow` stamps `copied_at` and `mirror_capture_begin` refreshes it for captured pages, so `sweep_stale_pages` (`[nvn] mirror_valid_s`) also releases pages armed by `mirror_capture`; before, the armed set and the game-thread write-watch poll grew for the whole session (0.26 -> 3.7 ms per frame in 25 minutes).
+- **2026-12-02 (texture memory reserve):**
+  - `runtime/src/gfx/vk_texture_reserve.{h,cpp}`, `runtime/src/gfx/vk_texture_reserve_logic.h`: GPU memory blocks (single-block VMA pools) made ahead on a background thread; plain sampled images take memory from them instead of a driver allocation on the render thread. Same memory type VMA picks on the normal path; `auto` is off on integrated GPUs; empty blocks go back when GPU memory runs short. `[gfx] texture_reserve_mb` (auto by GPU memory, `0` = off), `texture_reserve_block_mb`.
+  - `runtime/src/gfx/vk_device.cpp`: `Device::create_image` tries the reserve first and falls back to `vmaCreateImage`; logs the first default-path allocations that take 2 ms or more.
+  - `runtime/tests/gfx/test_texture_reserve.cpp`: eligibility, the auto size, adding blocks within the budget, giving empty blocks back (also under memory pressure).

@@ -25,6 +25,7 @@
 #include "nxrt/log.h"
 #include "nxrt/platform.h"
 #include "vk_gauges.h"
+#include "vk_texture_reserve.h"
 #include "extras/framegen.h"
 #include "extras/framegen_ffx.h"
 #include "extras/temporal.h"
@@ -257,6 +258,8 @@ struct Device::Impl {
     std::mutex once_mu;
     VkCommandPool once_pool = VK_NULL_HANDLE;
     VkFence once_fence = VK_NULL_HANDLE;
+
+    std::unique_ptr<TextureReserve> tex_reserve;   // [gfx] texture_reserve_mb: memory made ahead for sampled textures
 };
 
 namespace {
@@ -931,6 +934,7 @@ bool Device::init(const DeviceDesc& desc, std::string* error) {
     r = vmaCreateAllocator(&aci, &vma_);
     if (r != VK_SUCCESS) return fail("vmaCreateAllocator failed (" + std::to_string(r) + ")");
     register_vma_gauges(vma_, props_.deviceType);
+    impl_->tex_reserve = TextureReserve::create(device_, physical_, vma_);
 
     VkCommandPoolCreateInfo cpi = {VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
     cpi.flags = VK_COMMAND_POOL_CREATE_TRANSIENT_BIT | VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
@@ -953,6 +957,7 @@ Device::~Device() {
         if (impl_->once_fence) { vkDestroyFence(device_, impl_->once_fence, nullptr); vk_gauge_fences().sub(1); }
         if (impl_->once_pool) { vkDestroyCommandPool(device_, impl_->once_pool, nullptr); vk_gauge_command_pools().sub(1); }
     }
+    if (impl_) impl_->tex_reserve.reset();   // its blocks are VMA pools
     unregister_vma_gauges();   // before the allocator goes: the gauges read it (the registry lock makes this wait for a running read)
     extras::framegen_shutdown(this);
     if (vma_) vmaDestroyAllocator(vma_);
@@ -1106,7 +1111,20 @@ VkResult Device::create_image(const ImageDesc& d, Image* out, std::string* why) 
     Image img;
     VkImage handle = VK_NULL_HANDLE;
     VmaAllocation alloc = nullptr;
-    VkResult r = vmaCreateImage(vma_, &ci, &ai, &handle, &alloc, nullptr);
+    VkResult r = VK_ERROR_UNKNOWN;
+    if (impl_->tex_reserve && impl_->tex_reserve->eligible(ci) && vkCreateImage(device_, &ci, nullptr, &handle) == VK_SUCCESS) {
+        if (impl_->tex_reserve->allocate(handle, &alloc)) r = VK_SUCCESS;
+        else { vkDestroyImage(device_, handle, nullptr); handle = VK_NULL_HANDLE; }
+    }
+    if (r != VK_SUCCESS) {
+        const auto t0 = std::chrono::steady_clock::now();
+        r = vmaCreateImage(vma_, &ci, &ai, &handle, &alloc, nullptr);
+        const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        static std::atomic<int> slow_logged{0};
+        if (r == VK_SUCCESS && ms >= 2.0 && slow_logged.fetch_add(1) < 40)
+            NXLOG_I(kTag, "image '%s' %ux%ux%u format %d usage 0x%x: the driver took %.1f ms for its memory", d.name ? d.name : "?", d.width, d.height, d.depth,
+                    static_cast<int>(d.format), static_cast<unsigned>(d.usage), ms);
+    }
     if (r != VK_SUCCESS) {
         if (why) *why = "vmaCreateImage failed (" + std::to_string(r) + ")";
         return r;
