@@ -1,0 +1,874 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Standalone translucent UE-style PBR tuning overlay (End hotkey) with external JSON presets & hot-reload.
+#include "extras/pbr_overlay.h"
+
+#include <imgui.h>
+#include <imgui_internal.h>
+
+#include <algorithm>
+#include <chrono>
+#include <cctype>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <mutex>
+#include <sstream>
+#include <string>
+#include <vector>
+
+#include "nxrt/config.h"
+#include "nxrt/extras.h"
+#include "nxrt/log.h"
+
+namespace nxrt::extras {
+namespace {
+
+constexpr const char* kTag = "pbr-ui";
+
+// ---- External JSON presets & hot-reload ------------------------------------------------------------------------------------------
+std::filesystem::path default_presets_dir() {
+    static const std::filesystem::path dir = [] {
+        const std::string save_dir = config_get_str("fs", "save_dir", "");
+        if (!save_dir.empty()) {
+            std::error_code ec;
+            std::filesystem::path parent = std::filesystem::path(save_dir).parent_path();
+            if (!parent.empty() && std::filesystem::exists(parent, ec)) {
+                return parent / "pbr_presets";
+            }
+        }
+        return std::filesystem::path("pbr_presets");
+    }();
+    return dir;
+}
+
+std::filesystem::path dir_config_path() {
+    return default_presets_dir() / "preset_dir.txt";
+}
+
+std::string trim_copy(const std::string& in) {
+    size_t a = 0;
+    while (a < in.size() && std::isspace(static_cast<unsigned char>(in[a]))) ++a;
+    size_t b = in.size();
+    while (b > a && std::isspace(static_cast<unsigned char>(in[b - 1]))) --b;
+    return in.substr(a, b - a);
+}
+
+std::string sanitize_preset_name(const char* raw) {
+    if (!raw) return {};
+    std::string s = trim_copy(raw);
+    if (s.size() > 5 && s.compare(s.size() - 5, 5, ".json") == 0) s.resize(s.size() - 5);
+    std::string clean;
+    for (unsigned char uc : s) {
+        if (std::isalnum(uc) || uc == '_' || uc == '-' || uc >= 0x80) clean.push_back(static_cast<char>(uc));
+    }
+    return clean;
+}
+
+bool parse_json_bool(const std::string& json, const char* key, bool& out) {
+    const std::string pat = std::string("\"") + key + "\"";
+    size_t pos = json.find(pat);
+    if (pos == std::string::npos) return false;
+    pos = json.find(':', pos + pat.size());
+    if (pos == std::string::npos) return false;
+    ++pos;
+    while (pos < json.size() && std::isspace(static_cast<unsigned char>(json[pos]))) ++pos;
+    if (json.compare(pos, 4, "true") == 0) { out = true; return true; }
+    if (json.compare(pos, 5, "false") == 0) { out = false; return true; }
+    return false;
+}
+
+bool parse_json_int(const std::string& json, const char* key, int& out) {
+    const std::string pat = std::string("\"") + key + "\"";
+    size_t pos = json.find(pat);
+    if (pos == std::string::npos) return false;
+    pos = json.find(':', pos + pat.size());
+    if (pos == std::string::npos) return false;
+    ++pos;
+    char* endp = nullptr;
+    long v = std::strtol(json.c_str() + pos, &endp, 10);
+    if (endp == json.c_str() + pos) return false;
+    out = static_cast<int>(v);
+    return true;
+}
+
+bool parse_json_float(const std::string& json, const char* key, float& out) {
+    const std::string pat = std::string("\"") + key + "\"";
+    size_t pos = json.find(pat);
+    if (pos == std::string::npos) return false;
+    pos = json.find(':', pos + pat.size());
+    if (pos == std::string::npos) return false;
+    ++pos;
+    char* endp = nullptr;
+    float v = std::strtof(json.c_str() + pos, &endp);
+    if (endp == json.c_str() + pos) return false;
+    out = v;
+    return true;
+}
+
+PbrLightingLive clamped_pbr(PbrLightingLive s) {
+    s.debug_view = std::clamp(s.debug_view, 0, 12);
+    s.gtao_strength = std::clamp(s.gtao_strength, 0.0f, 2.0f);
+    s.gtao_radius = std::clamp(s.gtao_radius, 0.2f, 4.0f);
+    s.contact_shadows_strength = std::clamp(s.contact_shadows_strength, 0.0f, 1.0f);
+    s.contact_shadows_length = std::clamp(s.contact_shadows_length, 0.02f, 0.25f);
+    s.toon_protection = std::clamp(s.toon_protection, 0.0f, 1.0f);
+    s.split_x = std::clamp(s.split_x, 0.0f, 1.0f);
+    s.sun_azimuth = std::clamp(s.sun_azimuth, 0.0f, 6.2832f);
+    s.sun_elevation = std::clamp(s.sun_elevation, 0.05f, 1.50f);
+    s.ssgi_strength = std::clamp(s.ssgi_strength, 0.0f, 3.0f);
+    s.ssgi_saturation = std::clamp(s.ssgi_saturation, 0.0f, 2.0f);
+    s.ssr_strength = std::clamp(s.ssr_strength, 0.0f, 2.0f);
+    s.ssr_max_roughness = std::clamp(s.ssr_max_roughness, 0.10f, 0.95f);
+    s.ibl_strength = std::clamp(s.ibl_strength, 0.0f, 2.5f);
+    s.wetness = std::clamp(s.wetness, 0.0f, 1.0f);
+    s.skylight_strength = std::clamp(s.skylight_strength, 0.0f, 2.0f);
+    s.shadow_contrast = std::clamp(s.shadow_contrast, 0.0f, 1.0f);
+    s.atmo_strength = std::clamp(s.atmo_strength, 0.0f, 1.5f);
+    s.atmo_density = std::clamp(s.atmo_density, 0.05f, 3.0f);
+    s.atmo_sun_halo = std::clamp(s.atmo_sun_halo, 0.0f, 2.5f);
+    s.atmo_start_dist = std::clamp(s.atmo_start_dist, 10.0f, 200.0f);
+    s.grass_dist_scale = std::clamp(s.grass_dist_scale, 0.5f, 2.5f);
+    s.world_lod_scale = std::clamp(s.world_lod_scale, 1.0f, 4.0f);
+    s.shadow_dist_scale = std::clamp(s.shadow_dist_scale, 0.5f, 2.5f);
+    return s;
+}
+
+bool read_preset_file(const std::filesystem::path& path, PbrLightingLive& out) {
+    std::ifstream ifs(path, std::ios::binary);
+    if (!ifs) return false;
+    std::ostringstream ss;
+    ss << ifs.rdbuf();
+    const std::string text = ss.str();
+    if (text.empty()) return false;
+
+    PbrLightingLive tmp = out;
+    bool any = false;
+    any |= parse_json_bool(text, "enabled", tmp.enabled);
+    any |= parse_json_int(text, "debug_view", tmp.debug_view);
+    any |= parse_json_bool(text, "gtao_enable", tmp.gtao_enable);
+    any |= parse_json_float(text, "gtao_strength", tmp.gtao_strength);
+    any |= parse_json_float(text, "gtao_radius", tmp.gtao_radius);
+    any |= parse_json_bool(text, "contact_shadows_enable", tmp.contact_shadows_enable);
+    any |= parse_json_float(text, "contact_shadows_strength", tmp.contact_shadows_strength);
+    any |= parse_json_float(text, "contact_shadows_length", tmp.contact_shadows_length);
+    any |= parse_json_float(text, "toon_protection", tmp.toon_protection);
+    any |= parse_json_float(text, "split_x", tmp.split_x);
+    any |= parse_json_float(text, "sun_azimuth", tmp.sun_azimuth);
+    any |= parse_json_float(text, "sun_elevation", tmp.sun_elevation);
+    any |= parse_json_bool(text, "ssgi_enable", tmp.ssgi_enable);
+    any |= parse_json_float(text, "ssgi_strength", tmp.ssgi_strength);
+    any |= parse_json_float(text, "ssgi_saturation", tmp.ssgi_saturation);
+    any |= parse_json_bool(text, "temporal_denoise", tmp.temporal_denoise);
+    any |= parse_json_bool(text, "ssr_enable", tmp.ssr_enable);
+    any |= parse_json_float(text, "ssr_strength", tmp.ssr_strength);
+    any |= parse_json_float(text, "ssr_max_roughness", tmp.ssr_max_roughness);
+    any |= parse_json_bool(text, "auto_sun", tmp.auto_sun);
+    any |= parse_json_bool(text, "ibl_enable", tmp.ibl_enable);
+    any |= parse_json_float(text, "ibl_strength", tmp.ibl_strength);
+    any |= parse_json_float(text, "wetness", tmp.wetness);
+    any |= parse_json_bool(text, "skylight_enable", tmp.skylight_enable);
+    any |= parse_json_float(text, "skylight_strength", tmp.skylight_strength);
+    any |= parse_json_float(text, "shadow_contrast", tmp.shadow_contrast);
+    any |= parse_json_bool(text, "atmo_enable", tmp.atmo_enable);
+    any |= parse_json_float(text, "atmo_strength", tmp.atmo_strength);
+    any |= parse_json_float(text, "atmo_density", tmp.atmo_density);
+    any |= parse_json_float(text, "atmo_sun_halo", tmp.atmo_sun_halo);
+    any |= parse_json_float(text, "atmo_start_dist", tmp.atmo_start_dist);
+    any |= parse_json_bool(text, "lod_enable", tmp.lod_enable);
+    any |= parse_json_float(text, "grass_dist_scale", tmp.grass_dist_scale);
+    any |= parse_json_float(text, "world_lod_scale", tmp.world_lod_scale);
+    any |= parse_json_bool(text, "shadow_dist_enable", tmp.shadow_dist_enable);
+    any |= parse_json_float(text, "shadow_dist_scale", tmp.shadow_dist_scale);
+    if (!any) return false;
+    out = clamped_pbr(tmp);
+    return true;
+}
+
+bool write_preset_file(const std::filesystem::path& path, const PbrLightingLive& s) {
+    std::error_code ec;
+    std::filesystem::create_directories(path.parent_path(), ec);
+    const std::filesystem::path tmp = path.string() + ".tmp";
+    FILE* f = std::fopen(tmp.string().c_str(), "w");
+    if (!f) return false;
+    std::fprintf(f,
+        "{\n"
+        "  \"enabled\": %s,\n"
+        "  \"debug_view\": %d,\n"
+        "  \"gtao_enable\": %s,\n"
+        "  \"gtao_strength\": %.3f,\n"
+        "  \"gtao_radius\": %.3f,\n"
+        "  \"contact_shadows_enable\": %s,\n"
+        "  \"contact_shadows_strength\": %.3f,\n"
+        "  \"contact_shadows_length\": %.3f,\n"
+        "  \"toon_protection\": %.3f,\n"
+        "  \"split_x\": %.3f,\n"
+        "  \"sun_azimuth\": %.3f,\n"
+        "  \"sun_elevation\": %.3f,\n"
+        "  \"ssgi_enable\": %s,\n"
+        "  \"ssgi_strength\": %.3f,\n"
+        "  \"ssgi_saturation\": %.3f,\n"
+        "  \"temporal_denoise\": %s,\n"
+        "  \"ssr_enable\": %s,\n"
+        "  \"ssr_strength\": %.3f,\n"
+        "  \"ssr_max_roughness\": %.3f,\n"
+        "  \"auto_sun\": %s,\n"
+        "  \"ibl_enable\": %s,\n"
+        "  \"ibl_strength\": %.3f,\n"
+        "  \"wetness\": %.3f,\n"
+        "  \"skylight_enable\": %s,\n"
+        "  \"skylight_strength\": %.3f,\n"
+        "  \"shadow_contrast\": %.3f,\n"
+        "  \"atmo_enable\": %s,\n"
+        "  \"atmo_strength\": %.3f,\n"
+        "  \"atmo_density\": %.3f,\n"
+        "  \"atmo_sun_halo\": %.3f,\n"
+        "  \"atmo_start_dist\": %.1f,\n"
+        "  \"lod_enable\": %s,\n"
+        "  \"grass_dist_scale\": %.3f,\n"
+        "  \"world_lod_scale\": %.3f,\n"
+        "  \"shadow_dist_enable\": %s,\n"
+        "  \"shadow_dist_scale\": %.3f\n"
+        "}\n",
+        s.enabled ? "true" : "false", s.debug_view,
+        s.gtao_enable ? "true" : "false", s.gtao_strength, s.gtao_radius,
+        s.contact_shadows_enable ? "true" : "false", s.contact_shadows_strength, s.contact_shadows_length,
+        s.toon_protection, s.split_x, s.sun_azimuth, s.sun_elevation,
+        s.ssgi_enable ? "true" : "false", s.ssgi_strength, s.ssgi_saturation,
+        s.temporal_denoise ? "true" : "false",
+        s.ssr_enable ? "true" : "false", s.ssr_strength, s.ssr_max_roughness,
+        s.auto_sun ? "true" : "false",
+        s.ibl_enable ? "true" : "false", s.ibl_strength, s.wetness,
+        s.skylight_enable ? "true" : "false", s.skylight_strength, s.shadow_contrast,
+        s.atmo_enable ? "true" : "false", s.atmo_strength, s.atmo_density, s.atmo_sun_halo,
+        s.atmo_start_dist,
+        s.lod_enable ? "true" : "false", s.grass_dist_scale, s.world_lod_scale,
+        s.shadow_dist_enable ? "true" : "false", s.shadow_dist_scale);
+    std::fclose(f);
+    std::filesystem::rename(tmp, path, ec);
+    if (ec) {
+        std::filesystem::remove(path, ec);
+        std::filesystem::rename(tmp, path, ec);
+    }
+    return !ec;
+}
+
+struct PresetState {
+    std::mutex mu;
+    bool dir_inited = false;
+    std::filesystem::path current_dir;
+    char dir_buf[260] = {};
+    bool have_mtime = false;
+    std::filesystem::file_time_type last_mtime{};
+    std::chrono::steady_clock::time_point last_poll{};
+    std::string status_msg;
+    bool status_err = false;
+    std::vector<std::string> cached_files;
+    double last_scan_s = -1e9;
+    float bg_alpha = 0.72f;
+    char save_name[64] = "my_preset";
+};
+
+PresetState& pst() {
+    static PresetState s;
+    return s;
+}
+
+void ensure_dir_init(PresetState& ps) {
+    if (ps.dir_inited) return;
+    ps.dir_inited = true;
+    ps.current_dir = default_presets_dir();
+    std::ifstream ifs(dir_config_path());
+    if (ifs) {
+        std::string line;
+        if (std::getline(ifs, line)) {
+            line = trim_copy(line);
+            if (!line.empty()) ps.current_dir = std::filesystem::path(line);
+        }
+    }
+    std::snprintf(ps.dir_buf, sizeof ps.dir_buf, "%s", ps.current_dir.string().c_str());
+}
+
+std::filesystem::path get_current_presets_dir() {
+    PresetState& ps = pst();
+    std::lock_guard<std::mutex> lk(ps.mu);
+    ensure_dir_init(ps);
+    return ps.current_dir;
+}
+
+void set_current_presets_dir(const std::filesystem::path& p) {
+    PresetState& ps = pst();
+    {
+        std::lock_guard<std::mutex> lk(ps.mu);
+        ps.dir_inited = true;
+        ps.current_dir = p;
+        ps.have_mtime = false;
+        std::snprintf(ps.dir_buf, sizeof ps.dir_buf, "%s", p.string().c_str());
+    }
+    std::error_code ec;
+    std::filesystem::create_directories(p, ec);
+    std::filesystem::create_directories(dir_config_path().parent_path(), ec);
+    std::ofstream ofs(dir_config_path(), std::ios::trunc);
+    if (ofs) ofs << p.string() << "\n";
+}
+
+std::filesystem::path active_preset_path() {
+    return get_current_presets_dir() / "active.json";
+}
+
+void sync_active_json(const PbrLightingLive& s) {
+    const std::filesystem::path p = active_preset_path();
+    if (write_preset_file(p, s)) {
+        std::error_code ec;
+        auto mt = std::filesystem::last_write_time(p, ec);
+        if (!ec) {
+            std::lock_guard<std::mutex> lk(pst().mu);
+            pst().last_mtime = mt;
+            pst().have_mtime = true;
+        }
+    }
+}
+
+void refresh_preset_list(bool force) {
+    const double now_s = ImGui::GetTime();
+    PresetState& ps = pst();
+    if (!force && now_s - ps.last_scan_s < 1.5) return;
+    ps.last_scan_s = now_s;
+    ps.cached_files.clear();
+    std::error_code ec;
+    const std::filesystem::path dir = get_current_presets_dir();
+    if (!std::filesystem::exists(dir, ec)) return;
+    for (const auto& entry : std::filesystem::directory_iterator(dir, ec)) {
+        if (!entry.is_regular_file(ec)) continue;
+        const std::filesystem::path fp = entry.path();
+        if (fp.extension() != ".json") continue;
+        const std::string stem = fp.stem().string();
+        if (stem == "active") continue;
+        ps.cached_files.push_back(stem);
+    }
+    std::sort(ps.cached_files.begin(), ps.cached_files.end());
+}
+
+PbrLightingLive make_vivid_preset() {
+    PbrLightingLive s;
+    s.enabled = true;
+    s.auto_sun = true;
+    s.ibl_enable = true;
+    s.ibl_strength = 1.25f;
+    s.wetness = 0.25f;
+    s.skylight_enable = true;
+    s.skylight_strength = 0.90f;
+    s.shadow_contrast = 0.50f;
+    s.atmo_enable = true;
+    s.atmo_strength = 0.48f;
+    s.atmo_density = 0.75f;
+    s.atmo_sun_halo = 0.95f;
+    s.atmo_start_dist = 60.0f;
+    s.lod_enable = true;
+    s.grass_dist_scale = 1.80f;
+    s.world_lod_scale = 2.50f;
+    s.shadow_dist_enable = false;
+    s.ssgi_enable = true;
+    s.ssgi_strength = 1.65f;
+    s.ssgi_saturation = 1.30f;
+    s.ssr_enable = true;
+    s.ssr_strength = 1.25f;
+    s.ssr_max_roughness = 0.65f;
+    s.gtao_enable = true;
+    s.gtao_strength = 1.05f;
+    s.gtao_radius = 1.50f;
+    s.contact_shadows_enable = true;
+    s.contact_shadows_strength = 0.75f;
+    s.toon_protection = 0.75f;
+    return s;
+}
+
+PbrLightingLive make_soft_preset() {
+    PbrLightingLive s;
+    s.enabled = true;
+    s.auto_sun = true;
+    s.ibl_enable = true;
+    s.ibl_strength = 0.70f;
+    s.wetness = 0.10f;
+    s.skylight_enable = true;
+    s.skylight_strength = 0.50f;
+    s.shadow_contrast = 0.25f;
+    s.atmo_enable = true;
+    s.atmo_strength = 0.35f;
+    s.atmo_density = 0.55f;
+    s.atmo_sun_halo = 0.60f;
+    s.ssgi_enable = true;
+    s.ssgi_strength = 0.90f;
+    s.ssgi_saturation = 1.05f;
+    s.ssr_enable = true;
+    s.ssr_strength = 0.70f;
+    s.ssr_max_roughness = 0.45f;
+    s.gtao_enable = true;
+    s.gtao_strength = 0.75f;
+    s.gtao_radius = 1.10f;
+    s.contact_shadows_enable = true;
+    s.contact_shadows_strength = 0.55f;
+    s.toon_protection = 0.85f;
+    return s;
+}
+
+// ---- UE-style compact widgets ----------------------------------------------------------------------------------------------------
+bool ue_toggle(const char* id, const char* label, bool* v) {
+    const float s = std::max(0.75f, ImGui::GetFontSize() / 16.0f);
+    ImGui::PushID(id);
+    const float orig_x = ImGui::GetCursorPosX();
+    const float full_w = ImGui::GetContentRegionAvail().x;
+    const float sw_w = 34.0f * s;
+    const float sw_h = 17.0f * s;
+    const float row_h = std::max(ImGui::GetFrameHeight(), sw_h + 2.0f * s);
+
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    ImGui::AlignTextToFramePadding();
+    ImGui::TextUnformatted(label);
+    ImGui::SameLine(0.0f, 0.0f);
+    ImGui::SetCursorPosX(orig_x + full_w - sw_w);
+
+    const ImVec2 btn_p = ImGui::GetCursorScreenPos();
+    ImGui::InvisibleButton("##pill", ImVec2(sw_w, row_h));
+    const bool clicked = ImGui::IsItemClicked(0);
+    const bool hovered = ImGui::IsItemHovered();
+    if (clicked) *v = !*v;
+
+    const ImVec2 sw_pos(btn_p.x, btn_p.y + (row_h - sw_h) * 0.5f);
+    const ImU32 track_col = *v
+        ? (hovered ? IM_COL32(68, 214, 248, 240) : IM_COL32(42, 186, 224, 225))
+        : (hovered ? IM_COL32(62, 72, 90, 220) : IM_COL32(42, 48, 62, 200));
+    dl->AddRectFilled(sw_pos, ImVec2(sw_pos.x + sw_w, sw_pos.y + sw_h), track_col, sw_h * 0.5f);
+    dl->AddRect(sw_pos, ImVec2(sw_pos.x + sw_w, sw_pos.y + sw_h), IM_COL32(150, 210, 235, 70), sw_h * 0.5f, 0, 1.0f);
+    const float r = (sw_h - 4.0f * s) * 0.5f;
+    const float kx = *v ? (sw_pos.x + sw_w - r - 2.0f * s) : (sw_pos.x + r + 2.0f * s);
+    const float ky = sw_pos.y + sw_h * 0.5f;
+    dl->AddCircleFilled(ImVec2(kx, ky), r, IM_COL32(245, 249, 255, 245));
+
+    ImGui::PopID();
+    return clicked;
+}
+
+bool ue_slider(const char* id, const char* label, float* v, float vmin, float vmax, float vdef, const char* fmt) {
+    const float s = std::max(0.75f, ImGui::GetFontSize() / 16.0f);
+    ImGui::PushID(id);
+    const float orig_x = ImGui::GetCursorPosX();
+    const float full_w = ImGui::GetContentRegionAvail().x;
+    const float label_w = std::min(126.0f * s, full_w * 0.44f);
+    const float slider_w = std::max(80.0f * s, full_w - label_w - 6.0f * s);
+
+    ImGui::AlignTextToFramePadding();
+    ImGui::TextUnformatted(label);
+    ImGui::SameLine(0.0f, 0.0f);
+    ImGui::SetCursorPosX(orig_x + full_w - slider_w);
+    ImGui::SetNextItemWidth(slider_w);
+
+    ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, 4.0f * s);
+    ImGui::PushStyleVar(ImGuiStyleVar_GrabRounding, 4.0f * s);
+    ImGui::PushStyleVar(ImGuiStyleVar_GrabMinSize, 10.0f * s);
+    ImGui::PushStyleColor(ImGuiCol_FrameBg, ImVec4(0.11f, 0.15f, 0.22f, 0.85f));
+    ImGui::PushStyleColor(ImGuiCol_FrameBgHovered, ImVec4(0.15f, 0.21f, 0.30f, 0.92f));
+    ImGui::PushStyleColor(ImGuiCol_FrameBgActive, ImVec4(0.18f, 0.25f, 0.36f, 0.96f));
+    ImGui::PushStyleColor(ImGuiCol_SliderGrab, ImVec4(0.30f, 0.78f, 0.96f, 0.95f));
+    ImGui::PushStyleColor(ImGuiCol_SliderGrabActive, ImVec4(0.50f, 0.88f, 1.00f, 1.00f));
+
+    bool changed = ImGui::SliderFloat("##s", v, vmin, vmax, fmt, ImGuiSliderFlags_AlwaysClamp);
+    // Subtle accent fill under the track up to the knob
+    if (vmax > vmin && !ImGui::GetCurrentContext()->ActiveIdIsJustActivated) {
+        const ImVec2 rmin = ImGui::GetItemRectMin();
+        const ImVec2 rmax = ImGui::GetItemRectMax();
+        const float t = std::clamp((*v - vmin) / (vmax - vmin), 0.0f, 1.0f);
+        if (t > 0.01f) {
+            ImGui::GetWindowDrawList()->AddRectFilled(
+                ImVec2(rmin.x + 1.0f, rmax.y - 2.5f * s),
+                ImVec2(rmin.x + (rmax.x - rmin.x - 2.0f) * t, rmax.y - 1.0f),
+                IM_COL32(72, 200, 245, 190), 1.5f);
+        }
+    }
+    if (ImGui::IsItemHovered() && ImGui::IsMouseClicked(ImGuiMouseButton_Right)) {
+        *v = vdef;
+        changed = true;
+    }
+    if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort)) {
+        ImGui::SetTooltip("默认: %.2f | 右键恢复默认 · Ctrl+点击直接输入", vdef);
+    }
+
+    ImGui::PopStyleColor(5);
+    ImGui::PopStyleVar(3);
+    ImGui::PopID();
+    return changed;
+}
+
+}  // namespace
+
+void pbr_overlay_tick_hotreload() {
+    PresetState& ps = pst();
+    const auto now = std::chrono::steady_clock::now();
+    {
+        std::lock_guard<std::mutex> lk(ps.mu);
+        if (ps.last_poll.time_since_epoch().count() != 0 &&
+            std::chrono::duration_cast<std::chrono::milliseconds>(now - ps.last_poll).count() < 500) {
+            return;
+        }
+        ps.last_poll = now;
+    }
+
+    const std::filesystem::path p = active_preset_path();
+    std::error_code ec;
+    if (!std::filesystem::exists(p, ec)) return;
+    const auto mt = std::filesystem::last_write_time(p, ec);
+    if (ec) return;
+
+    bool should_load = false;
+    {
+        std::lock_guard<std::mutex> lk(ps.mu);
+        if (!ps.have_mtime || mt != ps.last_mtime) {
+            ps.last_mtime = mt;
+            ps.have_mtime = true;
+            should_load = true;
+        }
+    }
+    if (!should_load) return;
+
+    PbrLightingLive cur = pbr_lighting_live();
+    if (read_preset_file(p, cur)) {
+        set_pbr_lighting_live(cur);
+        NXLOG_I(kTag, "hot-reloaded PBR settings from %s", p.string().c_str());
+    }
+}
+
+void pbr_overlay_draw(bool* open, uint32_t viewport_w, uint32_t viewport_h, float fps) {
+    if (open && !*open) return;
+
+    const float s = std::max(0.75f, ImGui::GetFontSize() / 16.0f);
+    const float W = static_cast<float>(std::max(1u, viewport_w));
+    const float H = static_cast<float>(std::max(1u, viewport_h));
+    const float win_w = std::clamp(W * 0.21f, 320.0f * s, 450.0f * s);
+    const float win_h = std::min(H - 48.0f * s, 820.0f * s);
+
+    ImGui::SetNextWindowPos(ImVec2(W - win_w - 16.0f * s, 24.0f * s), ImGuiCond_FirstUseEver);
+    ImGui::SetNextWindowSize(ImVec2(win_w, win_h), ImGuiCond_FirstUseEver);
+    ImGui::SetNextWindowSizeConstraints(ImVec2(290.0f * s, 260.0f * s), ImVec2(560.0f * s, H - 24.0f * s));
+
+    PresetState& ps = pst();
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 8.0f * s);
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(11.0f * s, 9.0f * s));
+    ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(6.0f * s, 5.0f * s));
+    ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(6.0f * s, 3.0f * s));
+    ImGui::PushStyleColor(ImGuiCol_WindowBg, ImVec4(0.035f, 0.052f, 0.085f, ps.bg_alpha));
+    ImGui::PushStyleColor(ImGuiCol_Border, ImVec4(0.34f, 0.78f, 0.98f, 0.42f));
+    ImGui::PushStyleColor(ImGuiCol_TitleBg, ImVec4(0.045f, 0.075f, 0.125f, std::min(0.95f, ps.bg_alpha + 0.15f)));
+    ImGui::PushStyleColor(ImGuiCol_TitleBgActive, ImVec4(0.055f, 0.105f, 0.175f, std::min(0.96f, ps.bg_alpha + 0.18f)));
+    ImGui::PushStyleColor(ImGuiCol_Header, ImVec4(0.11f, 0.22f, 0.34f, 0.55f));
+    ImGui::PushStyleColor(ImGuiCol_HeaderHovered, ImVec4(0.18f, 0.36f, 0.52f, 0.72f));
+    ImGui::PushStyleColor(ImGuiCol_HeaderActive, ImVec4(0.22f, 0.46f, 0.66f, 0.85f));
+    ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.12f, 0.21f, 0.32f, 0.78f));
+    ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.20f, 0.40f, 0.58f, 0.90f));
+    ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4(0.26f, 0.54f, 0.76f, 0.95f));
+    ImGui::PushStyleColor(ImGuiCol_CheckMark, ImVec4(0.35f, 0.85f, 1.0f, 1.0f));
+
+    bool keep_open = open ? *open : true;
+    const ImGuiWindowFlags wflags = ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoCollapse;
+    if (ImGui::Begin("PBR 实时调光插件  [End]###pbr_tuner_overlay", &keep_open, wflags)) {
+        PbrLightingLive pbr = pbr_lighting_live();
+        const PbrDiagSnapshot diag = pbr_diag_snapshot();
+        bool changed = false;
+
+        // Compact status strip
+        const char* cam_name = diag.cam_source == 2 ? "GfInfo" : diag.cam_source == 1 ? "UBO" : "Fallback";
+        ImGui::TextColored(pbr.enabled ? ImVec4(0.35f, 0.92f, 0.75f, 1.0f) : ImVec4(0.65f, 0.68f, 0.74f, 1.0f),
+                           "%s", pbr.enabled ? "● 运行中" : "○ 已暂停");
+        ImGui::SameLine();
+        ImGui::TextDisabled("| %ux%u | %.0ffps | Cam:%s | %s",
+                            diag.scene_w ? diag.scene_w : viewport_w,
+                            diag.scene_h ? diag.scene_h : viewport_h,
+                            fps, cam_name,
+                            diag.last_skip[0] ? diag.last_skip : "-");
+
+        // Pinned top quick-controls
+        if (ue_toggle("m_enable", "PBR 渲染管线总开关", &pbr.enabled)) changed = true;
+        ue_slider("m_alpha", "面板背景不透明度", &ps.bg_alpha, 0.25f, 0.95f, 0.72f, "%.2f");
+        if (ue_slider("m_split", "A/B 对比分屏线", &pbr.split_x, 0.0f, 1.0f, 1.0f, "%.2f")) changed = true;
+
+        {
+            const float bw = (ImGui::GetContentRegionAvail().x - 12.0f * s) / 3.0f;
+            if (ImGui::Button("全原版 (0%)", ImVec2(bw, 0))) { pbr.split_x = 0.0f; changed = true; }
+            ImGui::SameLine();
+            if (ImGui::Button("对半 (50%)", ImVec2(bw, 0))) { pbr.split_x = 0.5f; changed = true; }
+            ImGui::SameLine();
+            if (ImGui::Button("全增强 (100%)", ImVec2(bw, 0))) { pbr.split_x = 1.0f; changed = true; }
+        }
+
+        static constexpr const char* kDbgItems[] = {
+            "0  最终合成 (Final)",
+            "1  Albedo 漫反射 (t8)",
+            "2  视空间法线 (t10)",
+            "3  粗糙度 (1 - Gloss)",
+            "4  金属度 (t9.R)",
+            "5  材质分类 (MatID)",
+            "6  XeGTAO 遮蔽",
+            "7  屏幕接触阴影",
+            "8  线性深度",
+            "9  SSGI 间接反弹光",
+            "10 SSR 屏幕反射",
+            "11 Sky IBL + 探针色卡",
+            "12 大气散射与空气透视"
+        };
+        {
+            const float orig_x = ImGui::GetCursorPosX();
+            const float full_w = ImGui::GetContentRegionAvail().x;
+            const float label_w = std::min(126.0f * s, full_w * 0.44f);
+            const float combo_w = std::max(80.0f * s, full_w - label_w - 6.0f * s);
+            ImGui::AlignTextToFramePadding();
+            ImGui::TextUnformatted("调试切片视图");
+            ImGui::SameLine(0.0f, 0.0f);
+            ImGui::SetCursorPosX(orig_x + full_w - combo_w);
+            ImGui::SetNextItemWidth(combo_w);
+            if (ImGui::Combo("##dbg_view", &pbr.debug_view, kDbgItems, IM_ARRAYSIZE(kDbgItems))) {
+                changed = true;
+            }
+        }
+
+        ImGui::Separator();
+
+        // Scrollable detail sections
+        const float footer_h = ImGui::GetFrameHeightWithSpacing() + 4.0f * s;
+        if (ImGui::BeginChild("##pbr_scroll", ImVec2(0.0f, -footer_h), ImGuiChildFlags_None)) {
+            if (ImGui::CollapsingHeader("Sky IBL 天光反射 & 湿润", ImGuiTreeNodeFlags_DefaultOpen)) {
+                if (ue_toggle("auto_sun", "自动追踪天空与太阳方向", &pbr.auto_sun)) changed = true;
+                if (ue_toggle("ibl_on", "启用 Sky IBL 天光高光", &pbr.ibl_enable)) changed = true;
+                if (pbr.ibl_enable) {
+                    if (ue_slider("ibl_str", "天光反射强度", &pbr.ibl_strength, 0.0f, 2.5f, 0.85f, "%.2f")) changed = true;
+                    if (ue_slider("wetness", "路面/岩石湿润度", &pbr.wetness, 0.0f, 1.0f, 0.15f, "%.2f")) changed = true;
+                }
+            }
+
+            if (ImGui::CollapsingHeader("Skylighting 反差 & 大气散射", ImGuiTreeNodeFlags_DefaultOpen)) {
+                if (ue_toggle("sky_on", "启用 Skylighting 反差", &pbr.skylight_enable)) changed = true;
+                if (pbr.skylight_enable) {
+                    if (ue_slider("sky_str", "天光立体反差强度", &pbr.skylight_strength, 0.0f, 2.0f, 0.65f, "%.2f")) changed = true;
+                    if (ue_slider("shd_con", "暗部微对比度", &pbr.shadow_contrast, 0.0f, 1.0f, 0.35f, "%.2f")) changed = true;
+                }
+                if (ue_toggle("atmo_on", "启用大气散射与透视", &pbr.atmo_enable)) changed = true;
+                if (pbr.atmo_enable) {
+                    if (ue_slider("atmo_str", "散射混合强度", &pbr.atmo_strength, 0.0f, 1.5f, 0.45f, "%.2f")) changed = true;
+                    if (ue_slider("atmo_den", "空气雾浓度", &pbr.atmo_density, 0.05f, 3.0f, 0.65f, "%.2f")) changed = true;
+                    if (ue_slider("atmo_start", "起雾起始距离", &pbr.atmo_start_dist, 10.0f, 200.0f, 55.0f, "%.0f m")) changed = true;
+                    if (ue_slider("atmo_halo", "太阳 Mie 光晕", &pbr.atmo_sun_halo, 0.0f, 2.5f, 0.75f, "%.2f")) changed = true;
+                }
+            }
+
+            if (ImGui::CollapsingHeader("世界细节 & LOD (实时)", ImGuiTreeNodeFlags_DefaultOpen)) {
+                if (ue_toggle("lod_on", "LOD 增强总开关", &pbr.lod_enable)) changed = true;
+                ImGui::TextDisabled("独立于 PBR 开关，可随时一键对比原版");
+                if (pbr.lod_enable) {
+                    if (ue_slider("grass_dist", "草地/植被视距", &pbr.grass_dist_scale, 0.50f, 2.50f, 1.60f, "%.2fx")) changed = true;
+                    if (ue_slider("world_lod", "地图/模型 LOD 距离", &pbr.world_lod_scale, 1.00f, 4.00f, 2.00f, "%.2fx")) changed = true;
+                }
+                if (ue_toggle("shd_dist_on", "阴影缓存距离调节", &pbr.shadow_dist_enable)) changed = true;
+                if (pbr.shadow_dist_enable) {
+                    if (ue_slider("shd_dist", "阴影距离倍率", &pbr.shadow_dist_scale, 0.50f, 2.50f, 1.00f, "%.2fx")) changed = true;
+                }
+                ImGui::TextDisabled("注: 16x 各向异性过滤已在 F1 菜单默认开启");
+            }
+
+            if (ImGui::CollapsingHeader("SSGI 全局光照 (间接光反弹)", ImGuiTreeNodeFlags_DefaultOpen)) {
+                if (ue_toggle("ssgi_on", "启用 SSGI 反弹", &pbr.ssgi_enable)) changed = true;
+                if (pbr.ssgi_enable) {
+                    if (ue_slider("ssgi_str", "间接光强度", &pbr.ssgi_strength, 0.0f, 3.0f, 1.0f, "%.2f")) changed = true;
+                    if (ue_slider("ssgi_sat", "反光色彩饱和度", &pbr.ssgi_saturation, 0.0f, 2.0f, 1.15f, "%.2f")) changed = true;
+                }
+            }
+
+            if (ImGui::CollapsingHeader("SSR 屏幕空间反射", ImGuiTreeNodeFlags_DefaultOpen)) {
+                if (ue_toggle("ssr_on", "启用 SSR 反射", &pbr.ssr_enable)) changed = true;
+                if (pbr.ssr_enable) {
+                    if (ue_slider("ssr_str", "反射强度", &pbr.ssr_strength, 0.0f, 2.0f, 0.85f, "%.2f")) changed = true;
+                    if (ue_slider("ssr_r", "最大粗糙度阈值", &pbr.ssr_max_roughness, 0.10f, 0.95f, 0.55f, "%.2f")) changed = true;
+                }
+            }
+
+            if (ImGui::CollapsingHeader("XeGTAO 环境光遮蔽", ImGuiTreeNodeFlags_DefaultOpen)) {
+                if (ue_toggle("gtao_on", "启用 XeGTAO", &pbr.gtao_enable)) changed = true;
+                if (pbr.gtao_enable) {
+                    if (ue_slider("gtao_str", "AO 压暗强度", &pbr.gtao_strength, 0.0f, 2.0f, 0.85f, "%.2f")) changed = true;
+                    if (ue_slider("gtao_rad", "采样半径", &pbr.gtao_radius, 0.2f, 4.0f, 1.2f, "%.1f m")) changed = true;
+                }
+            }
+
+            if (ImGui::CollapsingHeader("屏幕空间接触阴影")) {
+                if (ue_toggle("cs_on", "启用接触阴影", &pbr.contact_shadows_enable)) changed = true;
+                if (pbr.contact_shadows_enable) {
+                    if (ue_slider("cs_str", "阴影强度", &pbr.contact_shadows_strength, 0.0f, 1.0f, 0.65f, "%.2f")) changed = true;
+                    if (ue_slider("cs_len", "射线步进长度", &pbr.contact_shadows_length, 0.02f, 0.25f, 0.08f, "%.2f")) changed = true;
+                    if (ue_slider("cs_az", "测试太阳方位角", &pbr.sun_azimuth, 0.0f, 6.28f, 0.65f, "%.2f")) changed = true;
+                    if (ue_slider("cs_el", "测试太阳仰角", &pbr.sun_elevation, 0.05f, 1.50f, 0.70f, "%.2f")) changed = true;
+                }
+            }
+
+            if (ImGui::CollapsingHeader("降噪与二次元保护", ImGuiTreeNodeFlags_DefaultOpen)) {
+                if (ue_toggle("temp_on", "时域降噪 (Temporal)", &pbr.temporal_denoise)) changed = true;
+                if (ue_slider("toon_prot", "角色保护 (MatID=2)", &pbr.toon_protection, 0.0f, 1.0f, 0.75f, "%.2f")) changed = true;
+            }
+
+            if (ImGui::CollapsingHeader("外置预设与热重载 (Presets)", ImGuiTreeNodeFlags_DefaultOpen)) {
+                get_current_presets_dir();  // ensures ps.dir_buf initialized
+
+                // 1) Custom folder selector
+                ImGui::TextDisabled("预设文件夹：");
+                const float btn_apply_w = 46.0f * s;
+                const float btn_def_w = 46.0f * s;
+                ImGui::SetNextItemWidth(std::max(100.0f * s, ImGui::GetContentRegionAvail().x - btn_apply_w - btn_def_w - 12.0f * s));
+                const bool enter_dir = ImGui::InputText("##preset_dir", ps.dir_buf, sizeof ps.dir_buf, ImGuiInputTextFlags_EnterReturnsTrue);
+                ImGui::SameLine();
+                if ((ImGui::Button("应用##dir", ImVec2(btn_apply_w, 0)) || enter_dir)) {
+                    const std::string trimmed = trim_copy(ps.dir_buf);
+                    if (!trimmed.empty()) {
+                        set_current_presets_dir(std::filesystem::path(trimmed));
+                        refresh_preset_list(true);
+                        ps.status_err = false;
+                        ps.status_msg = "已切换预设目录: " + trimmed;
+                    }
+                }
+                ImGui::SameLine();
+                if (ImGui::Button("默认##dir", ImVec2(btn_def_w, 0))) {
+                    const std::filesystem::path defd = default_presets_dir();
+                    set_current_presets_dir(defd);
+                    refresh_preset_list(true);
+                    ps.status_err = false;
+                    ps.status_msg = "已恢复默认预设目录";
+                }
+
+                // 2) Built-in quick presets
+                const float pbw = (ImGui::GetContentRegionAvail().x - 12.0f * s) / 3.0f;
+                if (ImGui::Button("标准默认", ImVec2(pbw, 0))) {
+                    PbrLightingLive def;
+                    def.enabled = true;
+                    pbr = def;
+                    changed = true;
+                    ps.status_err = false;
+                    ps.status_msg = "已切回默认参数";
+                }
+                ImGui::SameLine();
+                if (ImGui::Button("通透光影+", ImVec2(pbw, 0))) {
+                    pbr = make_vivid_preset();
+                    changed = true;
+                    ps.status_err = false;
+                    ps.status_msg = "已应用「通透光影+」";
+                }
+                ImGui::SameLine();
+                if (ImGui::Button("柔和写实", ImVec2(pbw, 0))) {
+                    pbr = make_soft_preset();
+                    changed = true;
+                    ps.status_err = false;
+                    ps.status_msg = "已应用「柔和写实」";
+                }
+
+                // 3) Save & Load by preset name
+                const float btn_sl_w = 48.0f * s;
+                ImGui::SetNextItemWidth(std::max(90.0f * s, ImGui::GetContentRegionAvail().x - btn_sl_w * 2.0f - 12.0f * s));
+                ImGui::InputTextWithHint("##preset_name", "预设名 (如 gormott_day)", ps.save_name, sizeof ps.save_name);
+                ImGui::SameLine();
+                if (ImGui::Button("保存##p", ImVec2(btn_sl_w, 0))) {
+                    const std::string clean = sanitize_preset_name(ps.save_name);
+                    if (clean.empty()) {
+                        ps.status_err = true;
+                        ps.status_msg = "请输入有效预设名称";
+                    } else {
+                        const std::filesystem::path dst = get_current_presets_dir() / (clean + ".json");
+                        if (write_preset_file(dst, pbr)) {
+                            std::snprintf(ps.save_name, sizeof ps.save_name, "%s", clean.c_str());
+                            ps.status_err = false;
+                            ps.status_msg = "已保存 " + clean + ".json";
+                            refresh_preset_list(true);
+                        } else {
+                            ps.status_err = true;
+                            ps.status_msg = "保存失败: " + dst.string();
+                        }
+                    }
+                }
+                ImGui::SameLine();
+                if (ImGui::Button("加载##p", ImVec2(btn_sl_w, 0))) {
+                    const std::string clean = sanitize_preset_name(ps.save_name);
+                    if (clean.empty()) {
+                        ps.status_err = true;
+                        ps.status_msg = "请输入或点选要加载的预设名";
+                    } else {
+                        const std::filesystem::path src = get_current_presets_dir() / (clean + ".json");
+                        PbrLightingLive loaded = pbr;
+                        if (read_preset_file(src, loaded)) {
+                            pbr = loaded;
+                            changed = true;
+                            ps.status_err = false;
+                            ps.status_msg = "已加载 " + clean + ".json";
+                        } else {
+                            ps.status_err = true;
+                            ps.status_msg = "找不到或读取失败: " + clean + ".json";
+                        }
+                    }
+                }
+
+                // 4) Folder preset list + Refresh + active.json export
+                refresh_preset_list(false);
+                ImGui::AlignTextToFramePadding();
+                ImGui::TextDisabled("目录内预设 (%zu)：", ps.cached_files.size());
+                ImGui::SameLine();
+                if (ImGui::SmallButton("刷新目录")) refresh_preset_list(true);
+
+                if (ps.cached_files.empty()) {
+                    ImGui::TextDisabled("  (当前文件夹暂无 .json 预设，输入名称点「保存」即可)");
+                } else {
+                    const float avail_x = ImGui::GetCursorPosX() + ImGui::GetContentRegionAvail().x;
+                    for (size_t i = 0; i < ps.cached_files.size(); ++i) {
+                        const std::string& name = ps.cached_files[i];
+                        if (i > 0) {
+                            const float next_w = ImGui::CalcTextSize(name.c_str()).x + ImGui::GetStyle().FramePadding.x * 2.0f + 8.0f * s;
+                            if (ImGui::GetItemRectMax().x - ImGui::GetWindowPos().x + ImGui::GetScrollX() + next_w < avail_x) {
+                                ImGui::SameLine();
+                            }
+                        }
+                        if (ImGui::SmallButton(name.c_str())) {
+                            PbrLightingLive loaded = pbr;
+                            if (read_preset_file(get_current_presets_dir() / (name + ".json"), loaded)) {
+                                pbr = loaded;
+                                changed = true;
+                                std::snprintf(ps.save_name, sizeof ps.save_name, "%s", name.c_str());
+                                ps.status_err = false;
+                                ps.status_msg = "已加载 " + name + ".json";
+                            }
+                        }
+                    }
+                }
+
+                if (ImGui::Button("导出当前到 active.json (供外部热编辑)", ImVec2(-1.0f, 0))) {
+                    sync_active_json(pbr);
+                    ps.status_err = false;
+                    ps.status_msg = "已写入 active.json (修改即实时生效)";
+                }
+
+                if (!ps.status_msg.empty()) {
+                    ImGui::TextColored(ps.status_err ? ImVec4(1.0f, 0.55f, 0.35f, 1.0f) : ImVec4(0.45f, 0.88f, 1.0f, 1.0f),
+                                       "%s", ps.status_msg.c_str());
+                }
+            }
+        }
+        ImGui::EndChild();
+
+        ImGui::Separator();
+        ImGui::TextDisabled("右键滑块重置 · Ctrl+点击输数字 · 手柄/镜头可用 · End 收起");
+
+        if (changed) {
+            pbr = clamped_pbr(pbr);
+            set_pbr_lighting_live(pbr);
+        }
+    }
+    ImGui::End();
+
+    ImGui::PopStyleColor(11);
+    ImGui::PopStyleVar(4);
+
+    if (open) *open = keep_open;
+}
+
+}  // namespace nxrt::extras

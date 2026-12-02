@@ -174,4 +174,68 @@ bool hdr_mode_native();
 // Resolves the numbers the settings leave at 0 ("auto") against what the display reports.
 void hdr_resolve_levels(const HdrSettings& s, bool display_hdr, float display_peak_nits, float display_sdr_white_nits, float* paper, float* peak);
 
+// ---- Experimental PBR & Lighting Enhancement (Phase 2) ---------------------------------------------------------------------------
+struct PbrLightingLive {
+    bool enabled = false;
+    int debug_view = 0;   // 0=Final, 1=Albedo, 2=Normal, 3=Roughness, 4=Metalness, 5=MatID, 6=GTAO, 7=ContactShadows, 8=LinearDepth, 9=SSGI, 10=SSR, 11=SkyIBL, 12=Atmo
+    bool gtao_enable = true;
+    float gtao_strength = 0.85f;
+    float gtao_radius = 1.2f;
+    bool contact_shadows_enable = true;
+    float contact_shadows_strength = 0.65f;
+    float contact_shadows_length = 0.08f;
+    float toon_protection = 0.75f;
+    float split_x = 1.0f;
+    float sun_azimuth = 0.65f;
+    float sun_elevation = 0.70f;
+    bool ssgi_enable = true;
+    float ssgi_strength = 1.0f;
+    float ssgi_saturation = 1.15f;
+    bool temporal_denoise = true;
+    bool ssr_enable = true;
+    float ssr_strength = 0.85f;
+    float ssr_max_roughness = 0.55f;
+    bool auto_sun = true;
+    bool ibl_enable = true;
+    float ibl_strength = 0.85f;
+    float wetness = 0.15f;
+    bool skylight_enable = true;
+    float skylight_strength = 0.65f;
+    float shadow_contrast = 0.35f;
+    bool atmo_enable = true;
+    float atmo_strength = 0.45f;
+    float atmo_density = 0.65f;
+    float atmo_sun_halo = 0.75f;
+    float atmo_start_dist = 55.0f;
+    bool lod_enable = false;
+    float grass_dist_scale = 1.6f;
+    float world_lod_scale = 2.0f;
+    bool shadow_dist_enable = false;
+    float shadow_dist_scale = 1.0f;
+};
+PbrLightingLive pbr_lighting_live();
+void set_pbr_lighting_live(const PbrLightingLive& s);
+void pbr_set_camera_matrices(const float view[16], const float vp[16]);
+
+struct PbrDiagSnapshot {
+    uint64_t gbuf_seen_frames = 0;
+    uint64_t gbuf_captured_frames = 0;
+    uint64_t tonemap_hits = 0;
+    uint64_t eval_frames = 0;
+    uint32_t gbuf_w = 0, gbuf_h = 0;
+    uint32_t scene_w = 0, scene_h = 0;
+    int gbuf_col_fmt = 0, gbuf_etc_fmt = 0, gbuf_nom_fmt = 0;
+    int depth_mode = 0;
+    int cam_source = 0;   // 0=fallback, 1=ubo, 2=direct
+    float cam_p00 = 0, cam_p11 = 0, cam_p22 = 0, cam_p23 = 0;
+    uint32_t gbuf_draws = 0;
+    uint32_t gbuf_draws_after_cap = 0;
+    uint32_t gbuf_tex_ids[4] = {};
+    uint32_t scene_tex_id = 0;
+    char capture_trigger[32] = {};
+    char tonemap_hash[32] = {};
+    char last_skip[64] = {};
+};
+PbrDiagSnapshot pbr_diag_snapshot();
+
 }  // namespace nxrt::extras

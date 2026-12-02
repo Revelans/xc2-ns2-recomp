@@ -234,6 +234,8 @@ struct Page {
     int active_tab = 0;   // 0 Display, 1 Graphics, 2 Audio, 3 Controls, 4 Gameplay, 5 Overlay
 };
 
+gfx::Overlay* g_menu_ov = nullptr;
+
 void mark(Page& p) { p.dirty = true; }
 const char* cstr(const char* s) { return s ? s : ""; }
 const char* act_label(Act a) {
@@ -1400,6 +1402,30 @@ void tab_graphics(const LiveStatus& live, Page& p, float bottom_h) {
             mark(p);
         }
     }
+    {
+        extras::PbrLightingLive pbr = extras::pbr_lighting_live();
+        if (card_toggle("pbr_enable", "PBR 光照增强 (Phase 2 实验)", "PBR lighting enhancement (Phase 2 exp)",
+                        "开启基于原生 G-Buffer 的 SSGI 全局光照、SSR 屏幕反射、XeGTAO、接触阴影与时域降噪。\n\n"
+                        "全部详细滑块、调试视图、A/B 对比线与预设已移至独立透明插件面板：游戏内按 [End] 键可随时无遮挡呼出/收起。",
+                        "Enables native G-Buffer SSGI, SSR, XeGTAO, contact shadows and temporal denoising.\n\n"
+                        "Press [End] in-game to open the standalone translucent PBR tuner without pausing or covering the screen.",
+                        &pbr.enabled, false, true)) {
+            extras::set_pbr_lighting_live(pbr);
+        }
+        if (card_button("pbr_open_panel", "打开透明 PBR 调试面板", "Open translucent PBR overlay",
+                        "立即关闭 F1 设置窗并在屏幕右侧呼出 UE 风格半透明调光面板（与游戏内按 End 键效果相同）。",
+                        "Closes the F1 menu and opens the sleek UE-style translucent PBR tuner (same as pressing End in-game).",
+                        "End")) {
+            if (!pbr.enabled) {
+                pbr.enabled = true;
+                extras::set_pbr_lighting_live(pbr);
+            }
+            if (g_menu_ov) {
+                g_menu_ov->set_pbr_panel_open(true);
+                g_menu_ov->request_hide();
+            }
+        }
+    }
 
     pane_end(live);
 }
@@ -2105,7 +2131,9 @@ void draw_settings_menu(UiHost& host, gfx::Overlay& ov) {
         }
 
         ImGui::Dummy(ImVec2(0.0f, px(4.0f)));
+        g_menu_ov = &ov;
         draw_settings_page(host);
+        g_menu_ov = nullptr;
     }
     ImGui::End();
 }

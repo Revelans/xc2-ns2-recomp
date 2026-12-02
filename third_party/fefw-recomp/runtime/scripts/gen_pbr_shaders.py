@@ -1,0 +1,1141 @@
+# Compiles the Phase 2B PBR & lighting compute shaders (GLSL -> SPIR-V) with glslc, validates each with spirv-val,
+# and writes src/gfx/extras/pbr_shaders.inc (uint32 arrays).
+# Run: python -I scripts/gen_pbr_shaders.py   (exit 1 and no .inc written if any shader fails to compile or validate)
+import os, shutil, struct, subprocess, sys, tempfile
+
+root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+out_path = os.path.join(root, "src", "gfx", "extras", "pbr_shaders.inc")
+
+
+def tool(env, name):
+    if os.environ.get(env):
+        return os.environ[env]
+    sdk = os.path.join(r"C:\VulkanSDK\1.4.363.0\Bin", name + ".exe")
+    if os.path.exists(sdk):
+        return sdk
+    found = shutil.which(name)
+    if not found:
+        sys.stderr.write("%s not found (set %s)\n" % (name, env))
+        sys.exit(1)
+    return found
+
+
+DEPTH_LINEARIZE_COMP = r"""#version 450
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(set = 0, binding = 0) uniform sampler2D u_depth;
+layout(set = 0, binding = 1, r32f) writeonly uniform image2D u_lin_depth;
+
+layout(push_constant) uniform Push {
+    vec4 inv_size;     // x: 1/w, y: 1/h, z: w, w: h
+    vec4 proj_zw;      // x: p22, y: p23, z: p32, w: zsgn
+    vec4 zmap;         // x: scale (1 or 2), y: bias (0 or -1), z: has_proj (1 or 0), w: rev_z (1 or 0)
+    vec4 fallback_nf;  // x: near, y: far, z: 0, w: 0
+} pc;
+
+void main() {
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (p.x >= int(pc.inv_size.z) || p.y >= int(pc.inv_size.w)) return;
+    float d = texelFetch(u_depth, p, 0).r;
+    float dist = 10000.0;
+    if (pc.zmap.z > 0.5) {
+        float ndc_z = d * pc.zmap.x + pc.zmap.y;
+        float denom = ndc_z * pc.proj_zw.z - pc.proj_zw.x;
+        if (abs(denom) > 1e-7) {
+            float vz = pc.proj_zw.y / denom;
+            dist = clamp(pc.proj_zw.w * vz, 0.01, 50000.0);
+        }
+    } else {
+        float n = pc.fallback_nf.x;
+        float f = pc.fallback_nf.y;
+        float z = pc.zmap.w > 0.5 ? (1.0 - d) : d;
+        dist = (n * f) / max(f - z * (f - n), 1e-6);
+    }
+    imageStore(u_lin_depth, p, vec4(dist, 0.0, 0.0, 0.0));
+}
+"""
+
+PREP_HALF_COMP = r"""#version 450
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(set = 0, binding = 0) uniform sampler2D u_scene;
+layout(set = 0, binding = 1) uniform sampler2D u_lin_depth;
+layout(set = 0, binding = 2, rgba16f) writeonly uniform image2D u_radiance_half;
+layout(set = 0, binding = 3, r32f) writeonly uniform image2D u_lin_depth_half;
+
+layout(push_constant) uniform Push {
+    vec4 dims;    // x: half_w, y: half_h, z: 1/half_w, w: 1/half_h
+    vec4 params;  // x: firefly_clamp, yzw: unused
+} pc;
+
+void main() {
+    ivec2 hp = ivec2(gl_GlobalInvocationID.xy);
+    if (hp.x >= int(pc.dims.x) || hp.y >= int(pc.dims.y)) return;
+
+    vec2 uv = (vec2(hp) + 0.5) * pc.dims.zw;
+    vec3 c = textureLod(u_scene, uv, 0.0).rgb;
+    if (any(isnan(c)) || any(isinf(c))) c = vec3(0.0);
+    c = max(c, vec3(0.0));
+    float max_lum = max(pc.params.x, 1.0);
+    float max_c = max(max(c.r, c.g), c.b);
+    if (max_c > max_lum) c *= (max_lum / max_c);
+    imageStore(u_radiance_half, hp, vec4(c, 1.0));
+
+    float z = textureLod(u_lin_depth, uv, 0.0).r;
+    imageStore(u_lin_depth_half, hp, vec4(z, 0.0, 0.0, 0.0));
+}
+"""
+
+SKY_PROBE_COMP = r"""#version 450
+layout(local_size_x = 16, local_size_y = 16) in;
+
+layout(set = 0, binding = 0) uniform sampler2D u_radiance_half;
+layout(set = 0, binding = 1) uniform sampler2D u_lin_depth_half;
+layout(set = 0, binding = 2) uniform sampler2D u_sky_probe_prev;
+layout(set = 0, binding = 3, rgba32f) writeonly uniform image2D u_sky_probe_curr;
+
+layout(push_constant) uniform Push {
+    vec4 dims;        // x: half_w, y: half_h, z: 1/half_w, w: 1/half_h
+    vec4 proj_xy;     // x: |p32|/p00, y: |p32|/|p11|, z: jit_x, w: jit_y
+    vec4 inv_v_row0;  // xyz: row 0 of inv(view) rotation
+    vec4 inv_v_row1;  // xyz: row 1 of inv(view) rotation
+    vec4 inv_v_row2;  // xyz: row 2 of inv(view) rotation
+    vec4 params;      // x: reset_probe, y: smooth_alpha, z: cam_valid, w: unused
+} pc;
+
+shared vec4 s_zen[256];
+shared vec4 s_hor[256];
+shared vec4 s_gnd[256];
+shared vec4 s_sun[256];
+
+vec3 uv_to_view(vec2 uv, float dist) {
+    vec2 ndc = vec2(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
+    return vec3((ndc.x - pc.proj_xy.z) * dist * pc.proj_xy.x,
+                (ndc.y - pc.proj_xy.w) * dist * pc.proj_xy.y,
+                -dist);
+}
+
+void main() {
+    uint tid = gl_LocalInvocationID.y * 16u + gl_LocalInvocationID.x;
+    vec2 uv = (vec2(gl_LocalInvocationID.xy) + 0.5) / 16.0;
+
+    float z = textureLod(u_lin_depth_half, uv, 0.0).r;
+    vec3 c = textureLod(u_radiance_half, uv, 0.0).rgb;
+
+    vec3 dir_vs = normalize(uv_to_view(uv, 1.0));
+    vec3 dir_ws = (pc.params.z > 0.5)
+        ? normalize(vec3(dot(pc.inv_v_row0.xyz, dir_vs),
+                         dot(pc.inv_v_row1.xyz, dir_vs),
+                         dot(pc.inv_v_row2.xyz, dir_vs)))
+        : dir_vs;
+
+    vec4 zen = vec4(0.0);
+    vec4 hor = vec4(0.0);
+    vec4 gnd = vec4(0.0);
+    vec4 sun = vec4(0.0);
+
+    if (z > 1800.0) {
+        if (dir_ws.y > 0.30) {
+            zen = vec4(c, 1.0);
+        } else if (dir_ws.y > -0.15) {
+            hor = vec4(c, 1.0);
+        }
+        float luma = dot(c, vec3(0.2126, 0.7152, 0.0722));
+        float sw = pow(clamp(luma, 0.001, 6.0), 4.0) * smoothstep(-0.05, 0.10, dir_ws.y);
+        sun = vec4(dir_ws * sw, sw);
+    } else if (z > 0.05) {
+        gnd = vec4(c, 1.0);
+    }
+
+    s_zen[tid] = zen;
+    s_hor[tid] = hor;
+    s_gnd[tid] = gnd;
+    s_sun[tid] = sun;
+    barrier();
+
+    if (tid == 0u) {
+        vec4 z_acc = vec4(0.0), h_acc = vec4(0.0), g_acc = vec4(0.0), s_acc = vec4(0.0);
+        for (uint i = 0u; i < 256u; ++i) {
+            z_acc += s_zen[i];
+            h_acc += s_hor[i];
+            g_acc += s_gnd[i];
+            s_acc += s_sun[i];
+        }
+
+        bool rst = pc.params.x > 0.5;
+        vec4 p_zen = texelFetch(u_sky_probe_prev, ivec2(0, 0), 0);
+        vec4 p_hor = texelFetch(u_sky_probe_prev, ivec2(1, 0), 0);
+        vec4 p_gnd = texelFetch(u_sky_probe_prev, ivec2(2, 0), 0);
+        vec4 p_sun = texelFetch(u_sky_probe_prev, ivec2(3, 0), 0);
+
+        vec3 def_zen = vec3(0.25, 0.45, 0.85);
+        vec3 def_hor = vec3(0.65, 0.75, 0.88);
+        vec3 def_gnd = vec3(0.18, 0.20, 0.16);
+        vec3 def_sun = normalize(vec3(0.45, 0.72, 0.52));
+
+        vec3 b_zen = rst ? def_zen : p_zen.rgb;
+        vec3 b_hor = rst ? def_hor : p_hor.rgb;
+        vec3 b_gnd = rst ? def_gnd : p_gnd.rgb;
+        vec3 b_sun = rst ? def_sun : (length(p_sun.xyz) > 0.1 ? normalize(p_sun.xyz) : def_sun);
+        float b_lum = rst ? 0.5 : p_sun.w;
+
+        float a = rst ? 1.0 : clamp(pc.params.y, 0.01, 1.0);
+        float sky_cnt = z_acc.w + h_acc.w;
+        float sky_frac = clamp(sky_cnt / 256.0, 0.0, 1.0);
+
+        vec3 out_hor = (h_acc.w > 0.5) ? mix(b_hor, h_acc.rgb / h_acc.w, a)
+                                       : ((z_acc.w > 0.5 && rst) ? (z_acc.rgb / z_acc.w) : b_hor);
+        vec3 out_zen = (z_acc.w > 0.5) ? mix(b_zen, z_acc.rgb / z_acc.w, a)
+                                       : ((h_acc.w > 0.5 && rst) ? out_hor : b_zen);
+        vec3 out_gnd = (g_acc.w > 0.5) ? mix(b_gnd, g_acc.rgb / g_acc.w, a) : b_gnd;
+
+        vec3 out_sun = b_sun;
+        float out_lum = b_lum;
+        if (sky_cnt > 0.5 && s_acc.w > 1e-4 && length(s_acc.xyz) > 1e-4) {
+            vec3 cand_dir = normalize(s_acc.xyz);
+            out_sun = normalize(mix(b_sun, cand_dir, clamp(a * (0.4 + sky_frac * 2.0), 0.02, 1.0)));
+            float cand_lum = clamp(pow(s_acc.w / max(sky_cnt, 1.0), 0.25), 0.0, 4.0);
+            out_lum = mix(b_lum, cand_lum, a);
+        }
+
+        imageStore(u_sky_probe_curr, ivec2(0, 0), vec4(out_zen, sky_frac));
+        imageStore(u_sky_probe_curr, ivec2(1, 0), vec4(out_hor, 1.0));
+        imageStore(u_sky_probe_curr, ivec2(2, 0), vec4(out_gnd, 1.0));
+        imageStore(u_sky_probe_curr, ivec2(3, 0), vec4(out_sun, out_lum));
+    }
+}
+"""
+
+SSGI_COMP = r"""#version 450
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(set = 0, binding = 0) uniform sampler2D u_lin_depth;
+layout(set = 0, binding = 1) uniform sampler2D u_gbuf_nom;
+layout(set = 0, binding = 2) uniform sampler2D u_gbuf_etc;
+layout(set = 0, binding = 3) uniform sampler2D u_radiance_half;
+layout(set = 0, binding = 4, rgba16f) writeonly uniform image2D u_gi_raw;
+
+layout(push_constant) uniform Push {
+    vec4 dims;     // x: half_w, y: half_h, z: 1/half_w, w: 1/half_h
+    vec4 proj_xy;  // x: |p32|/p00, y: |p32|/|p11|, z: jit_x, w: jit_y
+    vec4 params0;  // x: radius, y: falloff_mul, z: frame_idx, w: temporal_on
+    vec4 params1;  // x: ssgi_enable, y: gi_radius_mul, z: flip_nom_y, w: unused
+} pc;
+
+const float PI = 3.14159265359;
+
+float ign(vec2 p, float frame) {
+    vec2 pf = p + vec2(frame * 5.588238, frame * 5.588238);
+    return fract(52.9829189 * fract(dot(pf, vec2(0.06711056, 0.00583715))));
+}
+
+vec3 uv_to_view(vec2 uv, float dist) {
+    vec2 ndc = vec2(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
+    return vec3((ndc.x - pc.proj_xy.z) * dist * pc.proj_xy.x,
+                (ndc.y - pc.proj_xy.w) * dist * pc.proj_xy.y,
+                -dist);
+}
+
+vec3 unpack_normal(vec2 g) {
+    float nx = g.x * 2.0 - 1.0;
+    float ny = g.y * 2.0 - 1.0;
+    if (pc.params1.z > 0.5) ny = -ny;
+    float nz = sqrt(max(1.0 - nx * nx - ny * ny, 0.0));
+    return normalize(vec3(nx, ny, nz));
+}
+
+void main() {
+    ivec2 hp = ivec2(gl_GlobalInvocationID.xy);
+    if (hp.x >= int(pc.dims.x) || hp.y >= int(pc.dims.y)) return;
+
+    vec2 uv = (vec2(hp) + 0.5) * pc.dims.zw;
+    float center_z = textureLod(u_lin_depth, uv, 0.0).r;
+    if (center_z <= 0.01 || center_z > 2000.0) {
+        imageStore(u_gi_raw, hp, vec4(0.0, 0.0, 0.0, 1.0));
+        return;
+    }
+
+    vec3 view_pos = uv_to_view(uv, center_z);
+    vec3 view_dir = normalize(-view_pos);
+    vec3 normal_vs = unpack_normal(textureLod(u_gbuf_nom, uv, 0.0).rg);
+
+    float radius = max(pc.params0.x, 0.1);
+    float screen_radius_px = (radius / max(center_z * pc.proj_xy.x, 0.01)) * 0.5 * pc.dims.x;
+    if (screen_radius_px < 1.5) {
+        imageStore(u_gi_raw, hp, vec4(0.0, 0.0, 0.0, 1.0));
+        return;
+    }
+    bool do_gi = pc.params1.x > 0.5;
+    float march_radius_px = do_gi ? min(screen_radius_px * 1.4, 136.0) : min(screen_radius_px, 96.0);
+
+    float rot_f = (pc.params0.w > 0.5) ? pc.params0.z : 0.0;
+    float noise_slice = ign(vec2(hp), rot_f);
+    float noise_step = ign(vec2(hp) + vec2(17.0, 31.0), rot_f);
+
+    const int kSlices = 4;
+    const int kSteps = 6;
+    float vis_sum = 0.0;
+    vec3 gi_sum = vec3(0.0);
+    float falloff_range = radius * max(pc.params0.y, 0.2);
+    float falloff_from = radius * 0.35;
+    float gi_max_d = radius * max(pc.params1.y, 1.0);
+
+    for (int s = 0; s < kSlices; ++s) {
+        float phi = (float(s) + noise_slice) * (PI / float(kSlices));
+        vec2 omega = vec2(cos(phi), sin(phi));
+        vec3 dir_vs = vec3(omega.x, omega.y, 0.0);
+        vec3 ortho_dir = dir_vs - dot(dir_vs, view_dir) * view_dir;
+        vec3 axis = normalize(cross(view_dir, ortho_dir));
+        vec3 proj_n = normal_vs - axis * dot(normal_vs, axis);
+        float proj_n_len = length(proj_n);
+        float sign_n = sign(dot(ortho_dir, proj_n));
+        float cos_n = clamp(dot(proj_n, view_dir) / max(proj_n_len, 1e-5), -1.0, 1.0);
+        float n_angle = sign_n * acos(cos_n);
+
+        float max_h[2];
+        max_h[0] = n_angle - PI * 0.5;
+        max_h[1] = n_angle + PI * 0.5;
+        float h0 = cos(max_h[0]);
+        float h1 = cos(max_h[1]);
+
+        for (int side = 0; side < 2; ++side) {
+            float dir_sign = (side == 0) ? 1.0 : -1.0;
+            float c_horizon = -1.0;
+            float gi_horizon = -1.0;
+            vec2 step_uv = vec2(omega.x, -omega.y) * dir_sign * pc.dims.zw;
+
+            for (int i = 0; i < kSteps; ++i) {
+                float t = (float(i) + noise_step) / float(kSteps);
+                t = t * t;
+                vec2 sample_uv = uv + step_uv * (1.2 + t * march_radius_px);
+                if (any(lessThan(sample_uv, vec2(0.0))) || any(greaterThan(sample_uv, vec2(1.0)))) continue;
+
+                float sz = textureLod(u_lin_depth, sample_uv, 0.0).r;
+                vec3 s_pos = uv_to_view(sample_uv, sz);
+                vec3 delta = s_pos - view_pos;
+                float d_len = length(delta);
+                if (d_len < 1e-4) continue;
+
+                float sh_raw = dot(delta, view_dir) / d_len;
+                float weight = clamp((falloff_from + falloff_range - d_len) / max(falloff_range, 1e-4), 0.0, 1.0);
+                if (d_len > radius * 1.35) weight = 0.0;
+                float sh = mix(-1.0, sh_raw, weight);
+                c_horizon = max(c_horizon, sh);
+
+                if (do_gi && sz > 0.01 && sz < 1500.0 && d_len < gi_max_d && sh_raw > gi_horizon) {
+                    vec3 dir = delta / d_len;
+                    float cos_in = max(dot(normal_vs, dir), 0.0);
+                    if (cos_in > 1e-4) {
+                        vec3 s_nom = unpack_normal(textureLod(u_gbuf_nom, sample_uv, 0.0).rg);
+                        float cos_out = clamp(dot(s_nom, -dir) * 0.65 + 0.35, 0.0, 1.0);
+                        float d_h = max(sh_raw - max(gi_horizon, -0.25), 0.0);
+                        vec3 s_rad = textureLod(u_radiance_half, sample_uv, 0.0).rgb;
+                        float dist_att = 1.0 / (1.0 + d_len * d_len * 0.12);
+                        float gi_w = clamp((gi_max_d - d_len) / max(gi_max_d * 0.4, 0.1), 0.0, 1.0);
+                        gi_sum += s_rad * (cos_in * cos_out * d_h * gi_w * dist_att);
+                    }
+                    gi_horizon = sh_raw;
+                }
+            }
+
+            float h_angle = acos(clamp(c_horizon, -1.0, 1.0));
+            if (side == 0) {
+                h_angle = min(h_angle, n_angle + PI * 0.5);
+                h1 = h_angle;
+            } else {
+                h_angle = min(-h_angle, n_angle - PI * 0.5);
+                h0 = h_angle;
+            }
+        }
+
+        float arc0 = (cos_n + 2.0 * h0 * sin(n_angle) - cos(2.0 * h0 - n_angle)) * 0.25;
+        float arc1 = (cos_n + 2.0 * h1 * sin(n_angle) - cos(2.0 * h1 - n_angle)) * 0.25;
+        float slice_vis = proj_n_len * (arc0 + arc1);
+        vis_sum += clamp(slice_vis, 0.0, 1.0);
+    }
+
+    float ao = clamp(vis_sum / float(kSlices), 0.0, 1.0);
+    float dist_fade = 1.0 - smoothstep(350.0, 1400.0, center_z);
+    ao = mix(1.0, ao, dist_fade);
+    vec3 gi_rgb = do_gi ? (gi_sum * (2.2 / float(kSlices)) * dist_fade) : vec3(0.0);
+    imageStore(u_gi_raw, hp, vec4(gi_rgb, ao));
+}
+"""
+
+CONTACT_SHADOWS_COMP = r"""#version 450
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(set = 0, binding = 0) uniform sampler2D u_lin_depth;
+layout(set = 0, binding = 1) uniform sampler2D u_gbuf_nom;
+layout(set = 0, binding = 2) uniform sampler2D u_gbuf_etc;
+layout(set = 0, binding = 3) uniform sampler2D u_sky_probe;
+layout(set = 0, binding = 4, r16f) writeonly uniform image2D u_shadow_raw;
+
+layout(push_constant) uniform Push {
+    vec4 dims;          // x: half_w, y: half_h, z: 1/half_w, w: 1/half_h
+    vec4 proj_xy;       // x: |p32|/p00, y: |p32|/|p11|, z: jit_x, w: jit_y
+    vec4 light_dir_vs;  // xyz: normalized manual view-space dir toward light, w: ray_len (screen UV units)
+    vec4 v_row0;        // xyz: view rotation row 0, w: cam_valid
+    vec4 v_row1;        // xyz: view rotation row 1
+    vec4 v_row2;        // xyz: view rotation row 2
+    vec4 params;        // x: thickness, y: frame_idx, z: flip_nom_y, w: auto_sun
+} pc;
+
+float ign(vec2 p, float frame) {
+    vec2 pf = p + vec2(frame * 5.588238, frame * 5.588238);
+    return fract(52.9829189 * fract(dot(pf, vec2(0.06711056, 0.00583715))));
+}
+
+vec3 uv_to_view(vec2 uv, float dist) {
+    vec2 ndc = vec2(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
+    return vec3((ndc.x - pc.proj_xy.z) * dist * pc.proj_xy.x,
+                (ndc.y - pc.proj_xy.w) * dist * pc.proj_xy.y,
+                -dist);
+}
+
+vec2 view_to_uv(vec3 vpos) {
+    float dist = max(-vpos.z, 0.01);
+    float ndc_x = vpos.x / (dist * pc.proj_xy.x) + pc.proj_xy.z;
+    float ndc_y = vpos.y / (dist * pc.proj_xy.y) + pc.proj_xy.w;
+    return vec2(ndc_x * 0.5 + 0.5, 0.5 - ndc_y * 0.5);
+}
+
+vec3 unpack_normal(vec2 g) {
+    float nx = g.x * 2.0 - 1.0;
+    float ny = g.y * 2.0 - 1.0;
+    if (pc.params.z > 0.5) ny = -ny;
+    float nz = sqrt(max(1.0 - nx * nx - ny * ny, 0.0));
+    return normalize(vec3(nx, ny, nz));
+}
+
+void main() {
+    ivec2 hp = ivec2(gl_GlobalInvocationID.xy);
+    if (hp.x >= int(pc.dims.x) || hp.y >= int(pc.dims.y)) return;
+
+    vec2 uv = (vec2(hp) + 0.5) * pc.dims.zw;
+    float center_z = textureLod(u_lin_depth, uv, 0.0).r;
+    if (center_z <= 0.01 || center_z > 1500.0) {
+        imageStore(u_shadow_raw, hp, vec4(1.0, 0.0, 0.0, 0.0));
+        return;
+    }
+
+    vec3 normal_vs = unpack_normal(textureLod(u_gbuf_nom, uv, 0.0).rg);
+    vec3 ldir = normalize(pc.light_dir_vs.xyz);
+    if (pc.params.w > 0.5) {
+        vec4 sp = texelFetch(u_sky_probe, ivec2(3, 0), 0);
+        if (sp.w > 0.15 && length(sp.xyz) > 0.5) {
+            vec3 sun_ws = normalize(sp.xyz);
+            vec3 auto_vs = (pc.v_row0.w > 0.5)
+                ? vec3(dot(pc.v_row0.xyz, sun_ws), dot(pc.v_row1.xyz, sun_ws), dot(pc.v_row2.xyz, sun_ws))
+                : sun_ws;
+            if (length(auto_vs) > 0.5) ldir = normalize(auto_vs);
+        }
+    }
+
+    float n_dot_l = dot(normal_vs, ldir);
+    if (n_dot_l <= 0.01) {
+        imageStore(u_shadow_raw, hp, vec4(1.0, 0.0, 0.0, 0.0));
+        return;
+    }
+
+    vec3 ray_start = uv_to_view(uv, center_z) + normal_vs * (0.015 * clamp(center_z * 0.1, 0.2, 4.0));
+    vec2 end_uv = view_to_uv(ray_start + ldir * max(center_z * 0.25, 0.5));
+    vec2 screen_delta = end_uv - uv;
+    float screen_len = length(screen_delta);
+    if (screen_len < 1e-5) {
+        imageStore(u_shadow_raw, hp, vec4(1.0, 0.0, 0.0, 0.0));
+        return;
+    }
+
+    float world_ray_len = clamp(pc.light_dir_vs.w * center_z * 1.5, 0.15, 12.0);
+    const int kSteps = 16;
+    float jitter = ign(vec2(hp), 0.0);
+    float max_occ = 0.0;
+    float base_thick = max(pc.params.x, 0.02);
+
+    for (int i = 0; i < kSteps; ++i) {
+        float t = (float(i) + 0.35 + 0.65 * jitter) / float(kSteps);
+        vec3 sample_pos_vs = ray_start + ldir * (t * world_ray_len);
+        float ray_dist = -sample_pos_vs.z;
+        if (ray_dist <= 0.01) break;
+
+        vec2 suv = view_to_uv(sample_pos_vs);
+        if (any(lessThan(suv, vec2(0.002))) || any(greaterThan(suv, vec2(0.998)))) break;
+
+        float scene_dist = textureLod(u_lin_depth, suv, 0.0).r;
+        float depth_diff = ray_dist - scene_dist;
+        float thickness = base_thick * (0.35 + 0.07 * ray_dist);
+        if (depth_diff > 0.008 && depth_diff < thickness) {
+            float edge = 1.0 - smoothstep(0.85, 1.0, t);
+            float soft = smoothstep(0.008, 0.04, depth_diff) * (1.0 - smoothstep(thickness * 0.6, thickness, depth_diff));
+            max_occ = max(max_occ, soft * edge);
+        }
+    }
+
+    float n_fade = smoothstep(0.01, 0.18, n_dot_l);
+    float dist_fade = 1.0 - smoothstep(180.0, 900.0, center_z);
+    float vis = 1.0 - clamp(max_occ * n_fade * dist_fade, 0.0, 1.0);
+    imageStore(u_shadow_raw, hp, vec4(vis, 0.0, 0.0, 0.0));
+}
+"""
+
+SSR_COMP = r"""#version 450
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(set = 0, binding = 0) uniform sampler2D u_lin_depth;
+layout(set = 0, binding = 1) uniform sampler2D u_gbuf_nom;
+layout(set = 0, binding = 2) uniform sampler2D u_gbuf_etc;
+layout(set = 0, binding = 3) uniform sampler2D u_radiance_half;
+layout(set = 0, binding = 4, rgba16f) writeonly uniform image2D u_ssr_raw;
+
+layout(push_constant) uniform Push {
+    vec4 dims;     // x: half_w, y: half_h, z: 1/half_w, w: 1/half_h
+    vec4 proj_xy;  // x: |p32|/p00, y: |p32|/|p11|, z: jit_x, w: jit_y
+    vec4 params0;  // x: max_roughness, y: frame_idx, z: temporal_on, w: toon_protection
+    vec4 params1;  // x: thickness, y: max_dist, z: flip_nom_y, w: unused
+} pc;
+
+float ign(vec2 p, float frame) {
+    vec2 pf = p + vec2(frame * 5.588238, frame * 5.588238);
+    return fract(52.9829189 * fract(dot(pf, vec2(0.06711056, 0.00583715))));
+}
+
+vec3 uv_to_view(vec2 uv, float dist) {
+    vec2 ndc = vec2(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
+    return vec3((ndc.x - pc.proj_xy.z) * dist * pc.proj_xy.x,
+                (ndc.y - pc.proj_xy.w) * dist * pc.proj_xy.y,
+                -dist);
+}
+
+vec2 view_to_uv(vec3 vpos) {
+    float dist = max(-vpos.z, 0.01);
+    float ndc_x = vpos.x / (dist * pc.proj_xy.x) + pc.proj_xy.z;
+    float ndc_y = vpos.y / (dist * pc.proj_xy.y) + pc.proj_xy.w;
+    return vec2(ndc_x * 0.5 + 0.5, 0.5 - ndc_y * 0.5);
+}
+
+vec3 unpack_normal(vec2 g) {
+    float nx = g.x * 2.0 - 1.0;
+    float ny = g.y * 2.0 - 1.0;
+    if (pc.params1.z > 0.5) ny = -ny;
+    float nz = sqrt(max(1.0 - nx * nx - ny * ny, 0.0));
+    return normalize(vec3(nx, ny, nz));
+}
+
+void main() {
+    ivec2 hp = ivec2(gl_GlobalInvocationID.xy);
+    if (hp.x >= int(pc.dims.x) || hp.y >= int(pc.dims.y)) return;
+
+    vec2 uv = (vec2(hp) + 0.5) * pc.dims.zw;
+    float center_z = textureLod(u_lin_depth, uv, 0.0).r;
+    if (center_z <= 0.01 || center_z > 800.0) {
+        imageStore(u_ssr_raw, hp, vec4(0.0));
+        return;
+    }
+
+    vec4 getc = textureLod(u_gbuf_etc, uv, 0.0);
+    float metalness = getc.r;
+    float roughness = clamp(1.0 - getc.g, 0.04, 0.995);
+    if (roughness > pc.params0.x) {
+        imageStore(u_ssr_raw, hp, vec4(0.0));
+        return;
+    }
+
+    uint flags = uint(getc.a * 255.0 + 0.1);
+    uint mat_id = flags & 3u;
+    if (mat_id == 2u && metalness < 0.45 && pc.params0.w > 0.2) {
+        imageStore(u_ssr_raw, hp, vec4(0.0));
+        return;
+    }
+
+    vec3 view_pos = uv_to_view(uv, center_z);
+    vec3 V = normalize(-view_pos);
+    vec3 N = unpack_normal(textureLod(u_gbuf_nom, uv, 0.0).rg);
+    vec3 R = reflect(-V, N);
+    if (R.z > 0.85) {
+        imageStore(u_ssr_raw, hp, vec4(0.0));
+        return;
+    }
+
+    float rot_f = (pc.params0.z > 0.5) ? pc.params0.y : 0.0;
+    vec3 up = abs(R.z) < 0.99 ? vec3(0.0, 0.0, 1.0) : vec3(1.0, 0.0, 0.0);
+    vec3 T = normalize(cross(up, R));
+    vec3 B = cross(R, T);
+    float j1 = ign(vec2(hp), rot_f) - 0.5;
+    float j2 = ign(vec2(hp) + vec2(19.0, 37.0), rot_f) - 0.5;
+    float j_ray = ign(vec2(hp) + vec2(41.0, 13.0), rot_f);
+    float cone = roughness * roughness * 0.30;
+    R = normalize(R + (T * j1 + B * j2) * cone);
+    if (R.z > 0.85) {
+        imageStore(u_ssr_raw, hp, vec4(0.0));
+        return;
+    }
+
+    const int kSteps = 24;
+    float max_ray_len = min(center_z * 2.5 + 4.0, pc.params1.y);
+    vec3 ray_start = view_pos + N * (0.03 * clamp(center_z * 0.08, 0.2, 3.0));
+    vec3 prev_pos = ray_start;
+    bool hit = false;
+    vec2 hit_uv = uv;
+    float hit_t = 0.0;
+
+    for (int i = 0; i < kSteps; ++i) {
+        float t = pow((float(i) + 0.15 + 0.85 * j_ray) / float(kSteps), 1.5);
+        vec3 sample_pos = ray_start + R * (t * max_ray_len);
+        float ray_dist = -sample_pos.z;
+        if (ray_dist <= 0.02) break;
+
+        vec2 suv = view_to_uv(sample_pos);
+        if (any(lessThan(suv, vec2(0.002))) || any(greaterThan(suv, vec2(0.998)))) break;
+
+        float scene_dist = textureLod(u_lin_depth, suv, 0.0).r;
+        float depth_diff = ray_dist - scene_dist;
+        float thick = max(pc.params1.x, 0.05) * (0.5 + 0.08 * ray_dist);
+        if (depth_diff > 0.015 && depth_diff < thick) {
+            vec3 lo = prev_pos;
+            vec3 hi = sample_pos;
+            vec2 best_uv = suv;
+            for (int r = 0; r < 4; ++r) {
+                vec3 mid = (lo + hi) * 0.5;
+                vec2 muv = view_to_uv(mid);
+                if (any(lessThan(muv, vec2(0.002))) || any(greaterThan(muv, vec2(0.998)))) break;
+                float mz = textureLod(u_lin_depth, muv, 0.0).r;
+                if (-mid.z > mz) {
+                    hi = mid;
+                    best_uv = muv;
+                } else {
+                    lo = mid;
+                }
+            }
+            hit = true;
+            hit_uv = best_uv;
+            hit_t = t;
+            break;
+        }
+        prev_pos = sample_pos;
+    }
+
+    if (!hit) {
+        imageStore(u_ssr_raw, hp, vec4(0.0));
+        return;
+    }
+
+    vec3 hit_nom = unpack_normal(textureLod(u_gbuf_nom, hit_uv, 0.0).rg);
+    if (dot(hit_nom, -R) < -0.3) {
+        imageStore(u_ssr_raw, hp, vec4(0.0));
+        return;
+    }
+
+    vec2 edge_d = min(hit_uv, 1.0 - hit_uv);
+    float edge_fade = smoothstep(0.0, 0.08, min(edge_d.x, edge_d.y));
+    float ray_fade = 1.0 - smoothstep(0.75, 1.0, hit_t);
+    float rough_fade = 1.0 - smoothstep(pc.params0.x * 0.65, pc.params0.x, roughness);
+    float cam_fade = 1.0 - smoothstep(0.55, 0.85, R.z);
+    float dist_fade = 1.0 - smoothstep(250.0, 750.0, center_z);
+    float alpha = clamp(edge_fade * ray_fade * rough_fade * cam_fade * dist_fade, 0.0, 1.0);
+    vec3 refl = textureLod(u_radiance_half, hit_uv, 0.0).rgb;
+    imageStore(u_ssr_raw, hp, vec4(refl, alpha));
+}
+"""
+
+TEMPORAL_DENOISE_COMP = r"""#version 450
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(set = 0, binding = 0) uniform sampler2D u_lin_depth_curr;
+layout(set = 0, binding = 1) uniform sampler2D u_lin_depth_prev;
+layout(set = 0, binding = 2) uniform sampler2D u_gi_raw;
+layout(set = 0, binding = 3) uniform sampler2D u_gi_hist_prev;
+layout(set = 0, binding = 4) uniform sampler2D u_ssr_raw;
+layout(set = 0, binding = 5) uniform sampler2D u_ssr_hist_prev;
+layout(set = 0, binding = 6, rgba16f) writeonly uniform image2D u_gi_hist_curr;
+layout(set = 0, binding = 7, rgba16f) writeonly uniform image2D u_ssr_hist_curr;
+
+layout(push_constant) uniform Push {
+    vec4 dims;          // x: half_w, y: half_h, z: 1/half_w, w: 1/half_h
+    vec4 curr_proj_xy;  // x: |p32|/p00, y: |p32|/|p11|, z: jit_x, w: jit_y
+    vec4 prev_proj_xy;  // x: |p32|/p00, y: |p32|/|p11|, z: jit_x, w: jit_y
+    vec4 c2p_row0;
+    vec4 c2p_row1;
+    vec4 c2p_row2;
+    vec4 params;        // x: blend_alpha, y: reset_history, z: disocc_thresh, w: temporal_enable
+} pc;
+
+vec3 uv_to_view_proj(vec2 uv, float dist, vec4 pxy) {
+    vec2 ndc = vec2(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
+    return vec3((ndc.x - pxy.z) * dist * pxy.x,
+                (ndc.y - pxy.w) * dist * pxy.y,
+                -dist);
+}
+
+vec2 view_to_uv_proj(vec3 vpos, vec4 pxy) {
+    float dist = max(-vpos.z, 0.01);
+    float ndc_x = vpos.x / (dist * pxy.x) + pxy.z;
+    float ndc_y = vpos.y / (dist * pxy.y) + pxy.w;
+    return vec2(ndc_x * 0.5 + 0.5, 0.5 - ndc_y * 0.5);
+}
+
+void main() {
+    ivec2 hp = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 max_p = ivec2(int(pc.dims.x) - 1, int(pc.dims.y) - 1);
+    if (hp.x > max_p.x || hp.y > max_p.y) return;
+
+    vec4 gi_cur = texelFetch(u_gi_raw, hp, 0);
+    vec4 ssr_cur = texelFetch(u_ssr_raw, hp, 0);
+    if (pc.params.w < 0.5 || pc.params.y > 0.5) {
+        imageStore(u_gi_hist_curr, hp, gi_cur);
+        imageStore(u_ssr_hist_curr, hp, ssr_cur);
+        return;
+    }
+
+    vec2 uv = (vec2(hp) + 0.5) * pc.dims.zw;
+    float curr_z = texelFetch(u_lin_depth_curr, hp, 0).r;
+    if (curr_z <= 0.01 || curr_z > 2000.0) {
+        imageStore(u_gi_hist_curr, hp, gi_cur);
+        imageStore(u_ssr_hist_curr, hp, ssr_cur);
+        return;
+    }
+
+    vec3 p_curr = uv_to_view_proj(uv, curr_z, pc.curr_proj_xy);
+    vec3 p_prev = vec3(dot(pc.c2p_row0, vec4(p_curr, 1.0)),
+                       dot(pc.c2p_row1, vec4(p_curr, 1.0)),
+                       dot(pc.c2p_row2, vec4(p_curr, 1.0)));
+    float exp_prev_z = -p_prev.z;
+    vec2 prev_uv = view_to_uv_proj(p_prev, pc.prev_proj_xy);
+
+    bool valid = exp_prev_z > 0.01 &&
+                 all(greaterThanEqual(prev_uv, vec2(0.002))) &&
+                 all(lessThanEqual(prev_uv, vec2(0.998)));
+    if (valid) {
+        float prev_z = textureLod(u_lin_depth_prev, prev_uv, 0.0).r;
+        float rel_diff = abs(prev_z - exp_prev_z) / max(exp_prev_z, 0.1);
+        if (rel_diff > pc.params.z) valid = false;
+    }
+
+    if (!valid) {
+        imageStore(u_gi_hist_curr, hp, gi_cur);
+        imageStore(u_ssr_hist_curr, hp, ssr_cur);
+        return;
+    }
+
+    vec4 gi_m1 = vec4(0.0), gi_m2 = vec4(0.0);
+    vec4 ssr_m1 = vec4(0.0), ssr_m2 = vec4(0.0);
+    for (int dy = -1; dy <= 1; ++dy) {
+        for (int dx = -1; dx <= 1; ++dx) {
+            ivec2 sp = clamp(hp + ivec2(dx, dy), ivec2(0), max_p);
+            vec4 g = texelFetch(u_gi_raw, sp, 0);
+            vec4 r = texelFetch(u_ssr_raw, sp, 0);
+            gi_m1 += g;
+            gi_m2 += g * g;
+            ssr_m1 += r;
+            ssr_m2 += r * r;
+        }
+    }
+    vec4 gi_mu = gi_m1 / 9.0;
+    vec4 gi_sig = sqrt(max(gi_m2 / 9.0 - gi_mu * gi_mu, vec4(0.0)));
+    vec4 ssr_mu = ssr_m1 / 9.0;
+    vec4 ssr_sig = sqrt(max(ssr_m2 / 9.0 - ssr_mu * ssr_mu, vec4(0.0)));
+
+    vec4 gi_prev = clamp(textureLod(u_gi_hist_prev, prev_uv, 0.0), gi_mu - 1.25 * gi_sig, gi_mu + 1.25 * gi_sig);
+    vec4 ssr_prev = clamp(textureLod(u_ssr_hist_prev, prev_uv, 0.0), ssr_mu - 1.25 * ssr_sig, ssr_mu + 1.25 * ssr_sig);
+
+    float alpha = clamp(pc.params.x, 0.02, 1.0);
+    imageStore(u_gi_hist_curr, hp, mix(gi_prev, gi_cur, alpha));
+    imageStore(u_ssr_hist_curr, hp, mix(ssr_prev, ssr_cur, alpha));
+}
+"""
+
+COMPOSITE_COMP = r"""#version 450
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(set = 0, binding = 0) uniform sampler2D u_scene;
+layout(set = 0, binding = 1) uniform sampler2D u_gbuf_col;
+layout(set = 0, binding = 2) uniform sampler2D u_gbuf_etc;
+layout(set = 0, binding = 3) uniform sampler2D u_gbuf_nom;
+layout(set = 0, binding = 4) uniform sampler2D u_lin_depth;
+layout(set = 0, binding = 5) uniform sampler2D u_gi_hist;
+layout(set = 0, binding = 6) uniform sampler2D u_shadow_raw;
+layout(set = 0, binding = 7) uniform sampler2D u_ssr_hist;
+layout(set = 0, binding = 8) uniform sampler2D u_sky_probe;
+layout(set = 0, binding = 9, rgba16f) writeonly uniform image2D u_out;
+
+layout(set = 0, binding = 10, std140) uniform CompUbo {
+    vec4 dims;           // x: w, y: h, z: 1/w, w: 1/h
+    vec4 proj_xy;        // x: |p32|/p00, y: |p32|/|p11|, z: jit_x, w: jit_y
+    vec4 inv_v_row0;     // xyz: row 0 of inv(view) rotation, w: cam_valid
+    vec4 inv_v_row1;     // xyz: row 1 of inv(view) rotation
+    vec4 inv_v_row2;     // xyz: row 2 of inv(view) rotation
+    vec4 manual_sun_ws;  // xyz: normalized manual sun world dir, w: auto_sun
+    vec4 cfg0;           // x: gtao_strength, y: cs_strength, z: toon_protection, w: split_x
+    vec4 cfg1;           // x: debug_view, y: gtao_enable, z: cs_enable, w: ssgi_enable
+    vec4 cfg2;           // x: ssgi_strength, y: ssgi_saturation, z: ssr_enable, w: ssr_strength
+    vec4 cfg3;           // x: ibl_enable, y: ibl_strength, z: wetness, w: skylight_enable
+    vec4 cfg4;           // x: skylight_strength, y: shadow_contrast, z: atmo_enable, w: atmo_strength
+    vec4 cfg5;           // x: atmo_density, y: atmo_sun_halo, z: atmo_start_dist, w: unused
+} ubo;
+
+// Activision GTAO multi-bounce approximation (Jimenez et al.) ported from CS
+vec3 multi_bounce_ao(vec3 albedo, float ao) {
+    vec3 a = 2.0404 * albedo - 0.3324;
+    vec3 b = -4.7951 * albedo + 0.6417;
+    vec3 c = 2.7552 * albedo + 0.6903;
+    return max(vec3(ao), ((ao * a + b) * ao + c) * ao);
+}
+
+vec3 uv_to_view(vec2 uv, float dist) {
+    vec2 ndc = vec2(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
+    return vec3((ndc.x - ubo.proj_xy.z) * dist * ubo.proj_xy.x,
+                (ndc.y - ubo.proj_xy.w) * dist * ubo.proj_xy.y,
+                -dist);
+}
+
+vec3 vs_to_ws(vec3 v) {
+    if (ubo.inv_v_row0.w < 0.5) return v;
+    return normalize(vec3(dot(ubo.inv_v_row0.xyz, v),
+                          dot(ubo.inv_v_row1.xyz, v),
+                          dot(ubo.inv_v_row2.xyz, v)));
+}
+
+vec3 unpack_normal(vec2 g) {
+    float nx = g.x * 2.0 - 1.0;
+    float ny = g.y * 2.0 - 1.0;
+    float nz = sqrt(max(1.0 - nx * nx - ny * ny, 0.0));
+    return normalize(vec3(nx, ny, nz));
+}
+
+void bilateral_sample(vec2 uv, float center_z, out vec4 out_gi, out vec4 out_ssr, out float out_cs) {
+    vec2 half_texel = ubo.dims.zw * 2.0;
+    float w_sum = 0.0;
+    vec4 gi_sum = vec4(0.0);
+    vec4 ssr_sum = vec4(0.0);
+    float cs_sum = 0.0;
+    float z_scale = 1.0 / max(center_z * 0.05, 0.05);
+
+    for (int dy = -1; dy <= 1; ++dy) {
+        for (int dx = -1; dx <= 1; ++dx) {
+            vec2 suv = clamp(uv + vec2(float(dx), float(dy)) * half_texel, vec2(0.0), vec2(1.0));
+            float sz = textureLod(u_lin_depth, suv, 0.0).r;
+            float dz = abs(sz - center_z) * z_scale;
+            float w = exp(-dz * dz) * ((dx == 0 && dy == 0) ? 1.5 : 1.0);
+            gi_sum += textureLod(u_gi_hist, suv, 0.0) * w;
+            ssr_sum += textureLod(u_ssr_hist, suv, 0.0) * w;
+            cs_sum += textureLod(u_shadow_raw, suv, 0.0).r * w;
+            w_sum += w;
+        }
+    }
+    float inv_w = 1.0 / max(w_sum, 1e-5);
+    out_gi = gi_sum * inv_w;
+    out_ssr = ssr_sum * inv_w;
+    out_cs = cs_sum * inv_w;
+}
+
+vec3 hdr_debug_map(vec3 c) {
+    vec3 v = max(c, vec3(0.0));
+    return (v / (vec3(1.0) + v)) * 0.55;
+}
+
+void main() {
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (p.x >= int(ubo.dims.x) || p.y >= int(ubo.dims.y)) return;
+
+    vec2 uv = (vec2(p) + 0.5) * ubo.dims.zw;
+    vec4 scene = texelFetch(u_scene, p, 0);
+
+    if (uv.x > ubo.cfg0.w) {
+        if (abs(uv.x - ubo.cfg0.w) < ubo.dims.z * 1.5) {
+            imageStore(u_out, p, vec4(0.95, 0.25, 0.35, 1.0));
+        } else {
+            imageStore(u_out, p, scene);
+        }
+        return;
+    }
+
+    vec4 gcol = textureLod(u_gbuf_col, uv, 0.0);
+    vec4 getc = textureLod(u_gbuf_etc, uv, 0.0);
+    vec4 gnom = textureLod(u_gbuf_nom, uv, 0.0);
+    float center_z = textureLod(u_lin_depth, uv, 0.0).r;
+
+    vec4 gi_sample = vec4(0.0, 0.0, 0.0, 1.0);
+    vec4 ssr_sample = vec4(0.0);
+    float cs = 1.0;
+    bilateral_sample(uv, center_z, gi_sample, ssr_sample, cs);
+    float ao = clamp(gi_sample.a, 0.0, 1.0);
+
+    vec3 zen = max(texelFetch(u_sky_probe, ivec2(0, 0), 0).rgb, vec3(0.02));
+    vec3 hor = max(texelFetch(u_sky_probe, ivec2(1, 0), 0).rgb, vec3(0.05));
+    vec3 gnd = max(texelFetch(u_sky_probe, ivec2(2, 0), 0).rgb, vec3(0.02));
+    vec4 sun_p = texelFetch(u_sky_probe, ivec2(3, 0), 0);
+    vec3 sun_dir_ws = (ubo.manual_sun_ws.w > 0.5 && sun_p.w > 0.15 && length(sun_p.xyz) > 0.5)
+        ? normalize(sun_p.xyz)
+        : normalize(ubo.manual_sun_ws.xyz);
+
+    int dbg = int(ubo.cfg1.x + 0.5);
+    if (dbg > 0 && dbg <= 10) {
+        if (dbg == 9) {
+            imageStore(u_out, p, vec4(hdr_debug_map(gi_sample.rgb * ubo.cfg2.x), 1.0));
+            return;
+        }
+        if (dbg == 10) {
+            imageStore(u_out, p, vec4(hdr_debug_map(ssr_sample.rgb * ssr_sample.a * ubo.cfg2.w), 1.0));
+            return;
+        }
+
+        vec3 vis = scene.rgb;
+        if (dbg == 1) {
+            vis = gcol.rgb;
+        } else if (dbg == 2) {
+            vis = unpack_normal(gnom.rg) * 0.5 + 0.5;
+        } else if (dbg == 3) {
+            vis = vec3(clamp(1.0 - getc.g, 0.04, 0.995));
+        } else if (dbg == 4) {
+            vis = vec3(getc.r);
+        } else if (dbg == 5) {
+            uint flags = uint(getc.a * 255.0 + 0.1);
+            uint mid = flags & 3u;
+            if (mid == 0u) vis = vec3(0.25, 0.25, 0.28);
+            else if (mid == 1u) vis = vec3(0.20, 0.85, 0.35);
+            else if (mid == 2u) vis = vec3(0.15, 0.80, 0.95);
+            else vis = vec3(0.95, 0.75, 0.15);
+        } else if (dbg == 6) {
+            vis = vec3(ao);
+        } else if (dbg == 7) {
+            vis = vec3(cs);
+        } else if (dbg == 8) {
+            vis = vec3(clamp(log2(1.0 + center_z) / 10.0, 0.0, 1.0));
+        }
+        imageStore(u_out, p, vec4(pow(max(vis, vec3(0.0)), vec3(2.2)) * 0.35, 1.0));
+        return;
+    }
+
+    if (center_z <= 0.01 || center_z > 2000.0) {
+        if (dbg == 11) {
+            // Top-left 4 swatches show live Sky Probe: Zenith | Horizon | Ground | Sun Dir
+            if (p.y >= 16 && p.y < 52 && p.x >= 16 && p.x < 160) {
+                int slot = (p.x - 16) / 36;
+                vec3 sw = (slot == 0) ? zen : (slot == 1) ? hor : (slot == 2) ? gnd : (sun_dir_ws * 0.5 + 0.5);
+                imageStore(u_out, p, vec4(hdr_debug_map(sw), 1.0));
+                return;
+            }
+            imageStore(u_out, p, vec4(0.0, 0.0, 0.0, 1.0));
+            return;
+        }
+        if (dbg == 12) {
+            imageStore(u_out, p, vec4(0.0, 0.0, 0.0, 1.0));
+            return;
+        }
+        imageStore(u_out, p, scene);
+        return;
+    }
+
+    uint flags = uint(getc.a * 255.0 + 0.1);
+    uint mat_id = flags & 3u;
+    float char_scale = (mat_id == 2u) ? clamp(1.0 - ubo.cfg0.z, 0.0, 1.0) : 1.0;
+
+    vec3 view_pos = uv_to_view(uv, center_z);
+    vec3 V_vs = normalize(-view_pos);
+    vec3 N_vs = unpack_normal(gnom.rg);
+    vec3 R_vs = reflect(-V_vs, N_vs);
+    vec3 N_ws = vs_to_ws(N_vs);
+    vec3 R_ws = vs_to_ws(R_vs);
+    vec3 V_ray_ws = vs_to_ws(normalize(view_pos));
+
+    vec3 albedo_lin = pow(max(gcol.rgb, vec3(0.0)), vec3(2.2));
+    float metalness = getc.r;
+    float roughness = clamp(1.0 - getc.g, 0.04, 0.995);
+
+    float wet_mask = 0.0;
+    if (mat_id != 2u && ubo.cfg3.z > 0.001) {
+        wet_mask = clamp(ubo.cfg3.z, 0.0, 1.0) * smoothstep(0.15, 0.75, N_ws.y) * (1.0 - smoothstep(120.0, 400.0, center_z));
+    }
+    float eff_rough = mix(roughness, 0.08, wet_mask);
+    vec3 albedo_wet = albedo_lin * mix(1.0, 0.72, wet_mask * (1.0 - metalness));
+
+    vec3 out_rgb = scene.rgb;
+
+    // 1) Multi-bounce XeGTAO & Screen-Space Contact Shadows
+    if (ubo.cfg1.y > 0.5 && ubo.cfg0.x > 0.001) {
+        float eff_ao = mix(1.0, ao, clamp(ubo.cfg0.x * char_scale, 0.0, 1.0));
+        out_rgb *= multi_bounce_ao(gcol.rgb, eff_ao);
+    }
+    if (ubo.cfg1.z > 0.5 && ubo.cfg0.y > 0.001) {
+        float eff_cs = mix(1.0, cs, clamp(ubo.cfg0.y * char_scale, 0.0, 1.0));
+        out_rgb *= eff_cs;
+    }
+
+    // 2) Skylighting directional sky tint & Shadow Micro-Contrast
+    if (ubo.cfg3.w > 0.5 && ubo.cfg4.x > 0.001) {
+        float sky_str = ubo.cfg4.x;
+        float sky_vis = clamp(N_ws.y * 0.5 + 0.5, 0.0, 1.0) * ao;
+        float sky_mod = mix(1.0 - 0.30 * sky_str * char_scale, 1.0 + 0.16 * sky_str * char_scale, sky_vis);
+        vec3 cool_zen = normalize(zen) * 1.35;
+        vec3 shadow_tint = mix(vec3(1.0), cool_zen, clamp((1.0 - sky_vis) * 0.18 * sky_str * char_scale, 0.0, 0.45));
+        out_rgb = out_rgb * sky_mod * shadow_tint;
+    }
+    if (wet_mask > 0.001) {
+        out_rgb *= mix(1.0, 0.76, wet_mask * (1.0 - metalness));
+    }
+    if (ubo.cfg3.w > 0.5 && ubo.cfg4.y > 0.001) {
+        float sc = clamp(ubo.cfg4.y, 0.0, 1.0) * ((mat_id == 2u) ? char_scale * 0.25 : 1.0);
+        float lum = max(dot(out_rgb, vec3(0.2126, 0.7152, 0.0722)), 1e-4);
+        float target_lum = pow(lum / 0.18, 1.0 + sc * 0.42) * 0.18;
+        out_rgb *= mix(1.0, clamp(target_lum / lum, 0.45, 1.85), sc);
+    }
+
+    // 3) SSGI indirect colored light bounce
+    if (ubo.cfg1.w > 0.5 && ubo.cfg2.x > 0.001) {
+        vec3 gi_rgb = max(gi_sample.rgb, vec3(0.0));
+        float luma = dot(gi_rgb, vec3(0.2126, 0.7152, 0.0722));
+        vec3 gi_sat = max(mix(vec3(luma), gi_rgb, ubo.cfg2.y), vec3(0.0));
+        float gi_char = (mat_id == 2u) ? mix(0.35, 1.0, char_scale) : 1.0;
+        out_rgb += gi_sat * albedo_wet * (1.0 - metalness * 0.85) * ubo.cfg2.x * gi_char;
+    }
+
+    // 4) Unified Sky IBL + SSR specular reflections
+    vec3 F0 = mix(vec3(0.04), albedo_wet, metalness);
+    float NdotV = clamp(dot(N_vs, V_vs), 0.0, 1.0);
+    vec3 F = F0 + (max(vec3(1.0 - eff_rough), F0) - F0) * pow(1.0 - NdotV, 5.0);
+
+    vec3 hemi_sky = (R_ws.y >= 0.0)
+        ? mix(hor, zen, pow(clamp(R_ws.y, 0.0, 1.0), 0.65))
+        : mix(hor, gnd, pow(clamp(-R_ws.y, 0.0, 1.0), 0.55));
+    float sun_glint = pow(max(dot(R_ws, sun_dir_ws), 0.0), mix(128.0, 8.0, eff_rough));
+    vec3 sky_ibl_col = hemi_sky + max(hor, vec3(0.5)) * (sun_glint * 1.45);
+    float spec_occ = mix(0.30, 1.0, ao) * (1.0 - eff_rough * 0.72);
+    vec3 ibl_refl = (ubo.cfg3.x > 0.5) ? (sky_ibl_col * spec_occ * ubo.cfg3.y) : vec3(0.0);
+
+    float ssr_a = (ubo.cfg2.z > 0.5) ? clamp(ssr_sample.a * ubo.cfg2.w, 0.0, 1.0) : 0.0;
+    vec3 final_refl = (ubo.cfg3.x > 0.5)
+        ? mix(ibl_refl, max(ssr_sample.rgb, vec3(0.0)), ssr_a)
+        : (max(ssr_sample.rgb, vec3(0.0)) * ssr_a);
+    float refl_char = (mat_id == 2u) ? ((metalness > 0.45) ? 0.85 : char_scale * 0.18) : 1.0;
+    vec3 refl_w = clamp(F * refl_char, vec3(0.0), vec3(0.92));
+
+    if (dbg == 11) {
+        if (p.y >= 16 && p.y < 52 && p.x >= 16 && p.x < 160) {
+            int slot = (p.x - 16) / 36;
+            vec3 sw = (slot == 0) ? zen : (slot == 1) ? hor : (slot == 2) ? gnd : (sun_dir_ws * 0.5 + 0.5);
+            imageStore(u_out, p, vec4(hdr_debug_map(sw), 1.0));
+            return;
+        }
+        imageStore(u_out, p, vec4(hdr_debug_map(final_refl * refl_w), 1.0));
+        return;
+    }
+
+    if ((ubo.cfg3.x > 0.5 && ubo.cfg3.y > 0.001) || ssr_a > 0.001) {
+        out_rgb = out_rgb * (1.0 - refl_w * 0.30) + final_refl * refl_w;
+    }
+
+    // 5) Atmospheric Scattering & Aerial Perspective
+    vec3 atmo_vis = vec3(0.0);
+    if ((ubo.cfg4.z > 0.5 && (ubo.cfg4.w > 0.001 || ubo.cfg5.y > 0.001) && center_z < 1800.0) || dbg == 12) {
+        float start_z = max(ubo.cfg5.z, 10.0);
+        float near_mask = smoothstep(start_z, start_z + 45.0, center_z);
+        float dist_after = max(center_z - start_z, 0.0);
+        float h_rel = max(V_ray_ws.y * center_z, 0.0);
+        float fog_t = (1.0 - exp(-dist_after * max(ubo.cfg5.x, 0.05) * 0.0014))
+                    * exp(-h_rel * 0.0030) * near_mask;
+        float cos_t = dot(V_ray_ws, sun_dir_ws);
+        float g = 0.72;
+        float mie = (1.0 - g * g) / (12.56637 * pow(max(1.0 + g * g - 2.0 * g * cos_t, 0.02), 1.5));
+
+        vec3 base_sky = mix(hor, zen, 0.42);
+        float sky_luma = dot(base_sky, vec3(0.2126, 0.7152, 0.0722));
+        vec3 rich_sky = max(mix(vec3(sky_luma), base_sky, 1.35), vec3(0.0));
+        rich_sky = rich_sky / (1.0 + max(sky_luma, 0.0) * 0.45);
+        vec3 atmo_col = rich_sky * 0.68;
+
+        float blend_a = clamp(fog_t * ubo.cfg4.w, 0.0, 0.55);
+        float halo_mask = smoothstep(start_z * 0.55, start_z + 75.0, center_z) * exp(-h_rel * 0.0025);
+        vec3 sun_col = clamp(max(hor, vec3(0.55)), vec3(0.0), vec3(1.6));
+        vec3 halo_add = sun_col * min(mie * 1.4, 2.0) * halo_mask * ubo.cfg5.y * 0.14;
+        atmo_vis = atmo_col * blend_a + halo_add;
+        if (ubo.cfg4.z > 0.5 && (ubo.cfg4.w > 0.001 || ubo.cfg5.y > 0.001)) {
+            out_rgb = out_rgb * (1.0 - blend_a * 0.85) + atmo_col * blend_a + halo_add;
+        }
+    }
+
+    if (dbg == 12) {
+        imageStore(u_out, p, vec4(hdr_debug_map(atmo_vis), 1.0));
+        return;
+    }
+
+    imageStore(u_out, p, vec4(max(out_rgb, vec3(0.0)), scene.a));
+}
+"""
+
+SHADERS = [
+    ("kPbrDepthLinearizeCs", "pbr_depth_lin.comp", DEPTH_LINEARIZE_COMP),
+    ("kPbrPrepHalfCs", "pbr_prep_half.comp", PREP_HALF_COMP),
+    ("kPbrSkyProbeCs", "pbr_sky_probe.comp", SKY_PROBE_COMP),
+    ("kPbrSsgiCs", "pbr_ssgi.comp", SSGI_COMP),
+    ("kPbrContactShadowsCs", "pbr_contact_shadows.comp", CONTACT_SHADOWS_COMP),
+    ("kPbrSsrCs", "pbr_ssr.comp", SSR_COMP),
+    ("kPbrTemporalDenoiseCs", "pbr_temporal.comp", TEMPORAL_DENOISE_COMP),
+    ("kPbrCompositeCs", "pbr_composite.comp", COMPOSITE_COMP),
+]
+
+HEADER = """// GENERATED by scripts/gen_pbr_shaders.py: do not edit
+// SPIR-V compute shaders for Phase 2B PBR & lighting (Sky Probe + IBL + Skylighting + Atmosphere + SSGI + SSR + Temporal + CS).
+"""
+
+
+def compile_glsl(glslc, src_name, text, tmp):
+    src = os.path.join(tmp, src_name)
+    with open(src, "w", newline="\n") as f:
+        f.write(text)
+    res = subprocess.run([glslc, "-O", "--target-env=vulkan1.3", "-o", "-", src], capture_output=True)
+    if res.returncode != 0:
+        sys.stderr.write("glslc failed on %s:\n%s" % (src_name, res.stderr.decode(errors="replace")))
+        sys.exit(1)
+    if res.stderr:
+        sys.stderr.write("glslc warnings on %s:\n%s" % (src_name, res.stderr.decode(errors="replace")))
+    return res.stdout
+
+
+def validate(spirv_val, spv, name, tmp):
+    path = os.path.join(tmp, name + ".spv")
+    with open(path, "wb") as f:
+        f.write(spv)
+    res = subprocess.run([spirv_val, "--target-env", "vulkan1.3", path], capture_output=True, text=True)
+    return res.returncode == 0, (res.stdout + res.stderr).strip()
+
+
+def hex_words(words, name):
+    lines = ["static const uint32_t %s[] = {\n" % name]
+    for i in range(0, len(words), 8):
+        lines.append("    " + ", ".join("0x%08x" % w for w in words[i:i + 8]) + ",\n")
+    lines.append("};\n")
+    return "".join(lines)
+
+
+def main():
+    glslc = tool("GLSLC", "glslc")
+    spirv_val = tool("SPIRV_VAL", "spirv-val")
+    body = [HEADER]
+    rows = []
+    failed = False
+    with tempfile.TemporaryDirectory() as tmp:
+        for cname, src_name, text in SHADERS:
+            spv = compile_glsl(glslc, src_name, text, tmp)
+            if len(spv) % 4:
+                sys.stderr.write("%s: SPIR-V size is not a multiple of 4\n" % cname)
+                sys.exit(1)
+            ok, msg = validate(spirv_val, spv, cname, tmp)
+            words = struct.unpack("<%dI" % (len(spv) // 4), spv)
+            rows.append((cname, len(words), "PASS" if ok else "FAIL"))
+            if not ok:
+                failed = True
+                sys.stderr.write("spirv-val failed on %s:\n%s\n" % (cname, msg))
+            body.append("\n" + hex_words(words, cname))
+    print("%-24s %10s  %s" % ("name", "words", "spirv-val"))
+    for name, n, verdict in rows:
+        print("%-24s %10d  %s" % (name, n, verdict))
+    if failed:
+        print("FAILED: pbr_shaders.inc not written")
+        sys.exit(1)
+    with open(out_path, "w", newline="\n") as f:
+        f.write("".join(body))
+    print("wrote %s" % out_path)
+
+
+if __name__ == "__main__":
+    main()

@@ -193,6 +193,13 @@ public:
     void toggle_picker();
     bool picker_open() const;
 
+    // Standalone translucent PBR tuning overlay (End hotkey; keeps game camera/gamepad live).
+    void set_pbr_panel_open(bool v);
+    void toggle_pbr_panel();
+    bool pbr_panel_open() const;
+    bool wants_cursor() const;
+    bool wants_text_input() const;
+
     // The Renderer overlay hook: builds and draws the menu on top of the frame (no-op while hidden, unless the counter is on).
     void draw(const FrameInfo& f);
     void install_on_renderer();              // renderer->set_overlay_hook(draw)

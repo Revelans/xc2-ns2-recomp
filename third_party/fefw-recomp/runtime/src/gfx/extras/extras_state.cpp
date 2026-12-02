@@ -294,4 +294,33 @@ void hdr_resolve_levels(const HdrSettings& s, bool display_hdr, float display_pe
     if (peak) *peak = pk;
 }
 
+namespace {
+std::mutex g_pbr_mu;
+std::atomic<uint32_t> g_pbr_seq{0};
+PbrLightingLive g_pbr_live;
+}  // namespace
+
+PbrLightingLive pbr_lighting_live() {
+    static const bool force_on = config_get_bool("pbr", "force_enable", false);
+    for (;;) {
+        const uint32_t a = g_pbr_seq.load(std::memory_order_acquire);
+        if (a & 1u) continue;
+        PbrLightingLive copy = g_pbr_live;
+        std::atomic_thread_fence(std::memory_order_acquire);
+        if (g_pbr_seq.load(std::memory_order_relaxed) == a) {
+            if (force_on) copy.enabled = true;
+            return copy;
+        }
+    }
+}
+
+void set_pbr_lighting_live(const PbrLightingLive& s) {
+    std::lock_guard<std::mutex> lk(g_pbr_mu);
+    const uint32_t a = g_pbr_seq.load(std::memory_order_relaxed);
+    g_pbr_seq.store(a + 1, std::memory_order_relaxed);
+    std::atomic_thread_fence(std::memory_order_release);
+    g_pbr_live = s;
+    g_pbr_seq.store(a + 2, std::memory_order_release);
+}
+
 }  // namespace nxrt::extras

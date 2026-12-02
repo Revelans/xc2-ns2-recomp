@@ -42,6 +42,7 @@
 #include "extras/framegen.h"
 #include "extras/nav_ribbon.h"
 #include "extras/overlay_composite.h"
+#include "extras/pbr_overlay.h"
 #include "fps_stats.h"
 
 namespace nxrt::gfx {
@@ -373,6 +374,7 @@ struct Overlay::Impl {
     std::string picker_pin_name;
     double picker_last_refresh_s = -1e9;
     std::atomic<bool> picker_needs_refresh{true};
+    std::atomic<bool> pbr_open{false};
     std::atomic<bool> want_hide{false};   // request_hide: applied at the start of the next draw (the menu runs with mu held)
 
     // The pad for the menu (set_menu_pad, on the thread that polls the pads)
@@ -1252,9 +1254,36 @@ uint64_t Overlay::set_keyboard_pad(uint64_t buttons, int lx, int ly) {
     return open ? ~0ull : s.pad_mask;
 }
 
-bool Overlay::wants_input() const { return impl_->visible && imgui_wants(impl_->mu, impl_->imgui, true, true); }
-bool Overlay::wants_mouse() const { return impl_->visible && imgui_wants(impl_->mu, impl_->imgui, true, false); }
-bool Overlay::wants_keyboard() const { return impl_->visible && imgui_wants(impl_->mu, impl_->imgui, false, true); }
+bool Overlay::wants_input() const {
+    return (impl_->visible || impl_->pbr_open.load(std::memory_order_relaxed)) && imgui_wants(impl_->mu, impl_->imgui, true, true);
+}
+bool Overlay::wants_mouse() const {
+    return (impl_->visible || impl_->pbr_open.load(std::memory_order_relaxed)) && imgui_wants(impl_->mu, impl_->imgui, true, false);
+}
+bool Overlay::wants_keyboard() const {
+    return (impl_->visible || impl_->pbr_open.load(std::memory_order_relaxed)) && imgui_wants(impl_->mu, impl_->imgui, false, true);
+}
+bool Overlay::wants_cursor() const {
+    return blocks_game() || pbr_panel_open();
+}
+bool Overlay::wants_text_input() const {
+    return impl_->kb_poll() || (pbr_panel_open() && wants_keyboard());
+}
+void Overlay::set_pbr_panel_open(bool v) {
+    if (!impl_) return;
+    const bool prev = impl_->pbr_open.exchange(v, std::memory_order_relaxed);
+    if (prev && !v && !impl_->visible && !impl_->picker_open.load(std::memory_order_relaxed)) {
+        std::lock_guard<std::mutex> lk(impl_->mu);
+        clear_imgui_input(impl_->imgui);
+    }
+}
+void Overlay::toggle_pbr_panel() {
+    if (!impl_) return;
+    set_pbr_panel_open(!impl_->pbr_open.load(std::memory_order_relaxed));
+}
+bool Overlay::pbr_panel_open() const {
+    return impl_ && impl_->pbr_open.load(std::memory_order_relaxed);
+}
 
 void Overlay::add_panel(const std::string& title, std::function<void()> fn) { impl_->panels.push_back({title, std::move(fn)}); }
 void Overlay::set_menu(std::function<void()> fn) { impl_->menu = std::move(fn); }
@@ -1339,12 +1368,17 @@ bool Overlay::handle_event(const input::Event& e) {
     }
     const bool kb = s.kb_poll();
     if (kb && (e.type == EventType::KeyDown || e.type == EventType::KeyUp || e.type == EventType::Text)) return s.kb_key_event(e);
+    if (!kb && (e.type == EventType::KeyDown || e.type == EventType::KeyUp) && e.u.key.scancode == SDL_SCANCODE_END) {
+        if (e.type == EventType::KeyDown && !(e.flags & input::kFlagRepeat)) toggle_pbr_panel();
+        return true;   // End hotkey is reserved for the standalone PBR overlay
+    }
     const bool p_open = s.picker_open.load(std::memory_order_relaxed);
     if (p_open && e.type == EventType::KeyDown && e.u.key.scancode == SDL_SCANCODE_ESCAPE) {
         toggle_picker();
         return true;
     }
-    if (!s.visible && !p_open && !kb) return false;
+    const bool pbr_on = s.pbr_open.load(std::memory_order_relaxed);
+    if (!s.visible && !p_open && !kb && !pbr_on) return false;
     std::lock_guard<std::mutex> lk(s.mu);
     ImGuiContext* prev = ImGui::GetCurrentContext();
     ImGui::SetCurrentContext(s.imgui);
@@ -2008,9 +2042,11 @@ void Overlay::Impl::update_title_note() {
 void Overlay::draw(const FrameInfo& f) {
     Impl& s = *impl_;
     s.update_title_note();
+    extras::pbr_overlay_tick_hotreload();
     if (s.want_hide.exchange(false)) set_visible(false);   // the menu asked to close during the last frame (mu is not held here)
     if (s.want_picker_close.exchange(false) && s.picker_open.load(std::memory_order_relaxed)) toggle_picker();
     const bool p_open = s.picker_open.load(std::memory_order_relaxed);
+    const bool pbr_on = s.pbr_open.load(std::memory_order_relaxed);
     const bool counter_on = s.counter_show.load(std::memory_order_relaxed);
     const auto now = std::chrono::steady_clock::now();
     const double now_s = std::chrono::duration<double>(now.time_since_epoch()).count();
@@ -2018,7 +2054,7 @@ void Overlay::draw(const FrameInfo& f) {
     const bool ptr_on = s.ptr_show.load(std::memory_order_relaxed) && (s.ptr_in_shots.load(std::memory_order_relaxed) || !s.ctx.renderer->capture_pending());
     const bool kb_on = s.kb_poll();
     const bool hud_on = s.has_hud_cb.load(std::memory_order_relaxed);
-    if (!s.visible && !p_open && !counter_on && !note_on && !ptr_on && !kb_on && !hud_on) {
+    if (!s.visible && !p_open && !pbr_on && !counter_on && !note_on && !ptr_on && !kb_on && !hud_on) {
         s.last_frame = now;
         s.counter_was_on = false;
         return;
@@ -2046,7 +2082,7 @@ void Overlay::draw(const FrameInfo& f) {
     }
     // a screenshot leaves the counter out unless asked for; with the menu hidden there is then nothing to draw
     const bool show_counter = counter_on && (s.counter_in_shots.load(std::memory_order_relaxed) || !s.ctx.renderer->capture_pending());
-    if (!s.visible && !p_open && !show_counter && !note_on && !ptr_on && !kb_on && !hud_on) {
+    if (!s.visible && !p_open && !pbr_on && !show_counter && !note_on && !ptr_on && !kb_on && !hud_on) {
         s.last_frame = now;
         return;
     }
@@ -2066,6 +2102,11 @@ void Overlay::draw(const FrameInfo& f) {
     ImGui::NewFrame();
     if (s.visible && !kb_on) s.build_ui();    // the keyboard is modal: the menu comes back once it is answered
     if (kb_on) s.draw_keyboard(now_s);
+    if (pbr_on && !kb_on) {
+        bool pbr_keep = true;
+        extras::pbr_overlay_draw(&pbr_keep, f.extent.width, f.extent.height, io.Framerate);
+        if (!pbr_keep) s.pbr_open.store(false, std::memory_order_relaxed);
+    }
     if (p_open && !kb_on) {
         PickerCallbacks pcb;
         { std::lock_guard<std::mutex> plk(s.picker_mu); pcb = s.picker_cb; }
