@@ -58,12 +58,24 @@ bool parse_drsm_header(const uint8_t* data, size_t size, DrsmHeaderInfo& out);
 
 // Upgrades a Switch 1 (.wismt with flags & 0x30 == 0) prefix by transplanting the embedded SPCH ('HCPS') shader chunk
 // from the matching stock Switch 2 (3.0.1) .wismt prefix. Only succeeds when both containers are valid DRSM, the mod
-// is Switch 1, the stock file is Switch 2, and SPCH slct_cnt matches 1-to-1.
-// `strict` also compares the uniforms each shader pair declares and refuses the swap when the Switch 1 shader
-// declares a name the Switch 2 shader at the same index does not (= the two builds do not agree on the order).
+// is Switch 1 and the stock file is Switch 2. Two layouts are accepted:
+//   * equal slct_cnt: the two tables are taken index for index (the classic case); or
+//   * mod slct_cnt < stock slct_cnt: the mod dropped whole shaders, and the swap only happens when the mod's programs
+//     are an order-preserving subsequence of the stock's, matched by declared names (mod's set a subset of stock's at
+//     each mapped index). The stock SPCH body stays byte-intact and only its top-level program table is rewritten to
+//     the mod's order and count, so every material keeps pointing at its own (now Switch 2) program.
+// `strict` (equal-count case only) refuses the swap when a Switch 1 shader declares a name the Switch 2 shader at the
+// same index does not (= the two builds do not agree on the order).
 bool transplant_wismt_shaders(const uint8_t* mod_prefix, size_t mod_prefix_size,
                               const uint8_t* stock_prefix, size_t stock_prefix_size,
                               WismtTransplantResult& out, std::string* reason = nullptr,
                               bool strict = true);
+
+// Updates the embedded StreamHeader copy inside an MXMD (.wimdo, offset u32@+0x24) from the patched DRSM prefix
+// produced by transplant_wismt_shaders(). XC2 reads Stream[0] sizes and Stream[1..N] offsets from .wimdo before
+// decompressing .wismt, so leaving .wimdo stale breaks textures (black models) or skips xbc1 decompression (crash).
+bool patch_wimdo_stream_header(std::vector<uint8_t>& wimdo,
+                               const uint8_t* patched_wismt_prefix,
+                               size_t patched_wismt_prefix_size);
 
 }  // namespace nxrt::svc
