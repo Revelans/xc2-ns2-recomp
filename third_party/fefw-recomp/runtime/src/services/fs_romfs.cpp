@@ -20,6 +20,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <set>
 #include <string>
 #include <system_error>
 #include <vector>
@@ -308,7 +309,7 @@ struct LooseModFile {
 // Mods apply lowest-priority-first, so the last writer wins: a later mod replaces the earlier one's entry.
 std::vector<std::pair<std::string, std::string>> g_costume_mods;  // (identity path, mod folder name)
 // Drop-in wardrobe/ mods auto-mounted into fresh non-colliding slot identities ("bl/bl500201", mod folder name).
-std::vector<std::pair<std::string, std::string>> g_wardrobe_mods;
+std::vector<std::array<std::string, 3>> g_wardrobe_mods;  // {source_model, slot_model, folder}
 
 void record_costume_mod(const std::string& full_rel, const std::string& mod_name) {
     constexpr std::string_view kModelPrefix = "/model/", kWimdo = ".wimdo";
@@ -951,48 +952,65 @@ std::vector<std::filesystem::path> find_wardrobe_wimdos(const std::filesystem::p
     return out;
 }
 
-// Allocates a non-colliding costume slot in digits 15..39 (above stock 00..14, below special/DLC 40..69).
-bool allocate_wardrobe_slot(const std::string& dir, const std::string& char4,
+// Allocates a non-colliding costume slot: digits 15..39 for standard story characters (source group 00..14),
+// or digits 60..89 for Rare/Torna/DLC Blades (source group 20..99) so they never collide with story IDs.
+bool allocate_wardrobe_slot(const std::string& model_dir, int source_group, const std::string& char_code,
                             const std::map<std::string, ArhEntryInfo>& arh_map,
                             std::map<std::string, int>& next_slot,
+                            std::set<std::string>& used_slots,
                             std::string& slot_stem, std::string& slot_id) {
-    int& num = next_slot[dir + "/" + char4];
-    if (num == 0) num = 15;
-    while (num <= 39) {
-        char num_s[4];
-        std::snprintf(num_s, sizeof num_s, "%02d", num++);
-        slot_stem = dir + num_s + char4;
-        slot_id = dir + "/" + slot_stem;
-        if (!arh_map.count("model/" + slot_id + ".wimdo") && !arh_map.count("model/" + slot_id + ".arc")) return true;
+    const bool is_standard = (source_group < 20);
+    const int range_start = is_standard ? 15 : 60;
+    const int range_end = is_standard ? 39 : 89;
+    const std::string bucket_key = model_dir + (is_standard ? "/std/" : "/ext/") + char_code;
+    int& num = next_slot[bucket_key];
+    if (num == 0) num = range_start;
+    while (num <= range_end) {
+        char num_str[4];
+        std::snprintf(num_str, sizeof num_str, "%02d", num++);
+        slot_stem = model_dir + num_str + char_code;
+        slot_id = model_dir + "/" + slot_stem;
+        if (used_slots.count(slot_id)) continue;
+        if (!arh_map.count("model/" + slot_id + ".wimdo") && !arh_map.count("model/" + slot_id + ".arc")) {
+            used_slots.insert(slot_id);
+            return true;
+        }
     }
     slot_stem.clear();
     slot_id.clear();
     return false;
 }
 
-// Builds an ordered list of stock 3.0.1 .wismt donors for a character: source stem -> base (00) -> all other costumes.
+// Builds an ordered list of stock 3.0.1 .wismt donors for a character: source stem first, then (for standard
+// story costumes 00..14) the 00 base costume and other 00..14 costumes of the same character.
 std::vector<std::pair<std::string, const ArhEntryInfo*>> build_character_wismt_donors(
-    const std::string& dir, const std::string& stem, const std::string& base_stem,
+    const std::string& model_dir, int source_group, const std::string& source_stem, const std::string& base_stem,
     const std::map<std::string, ArhEntryInfo>& arh_map) {
     std::vector<std::pair<std::string, const ArhEntryInfo*>> donors;
-    auto add_donor = [&](const std::string& dk) {
+    auto add_donor = [&](const std::string& donor_key) {
         for (const auto& existing : donors) {
-            if (existing.first == dk) return;
+            if (existing.first == donor_key) return;
         }
-        if (auto it = arh_map.find(dk); it != arh_map.end() && it->second.flags == 0) {
-            donors.emplace_back(dk, &it->second);
+        if (auto it = arh_map.find(donor_key); it != arh_map.end() && it->second.flags == 0) {
+            donors.emplace_back(donor_key, &it->second);
         }
     };
-    add_donor("model/" + dir + "/" + stem + ".wismt");
-    add_donor("model/" + dir + "/" + base_stem + ".wismt");
-    const std::string char_prefix = "model/" + dir + "/" + dir;
-    const std::string char_suffix = stem.substr(4) + ".wismt";
-    for (const auto& kv : arh_map) {
-        if (kv.second.flags != 0) continue;
-        if (kv.first.size() != char_prefix.size() + 2 + char_suffix.size()) continue;
-        if (kv.first.compare(0, char_prefix.size(), char_prefix) != 0) continue;
-        if (kv.first.compare(kv.first.size() - char_suffix.size(), char_suffix.size(), char_suffix) != 0) continue;
-        add_donor(kv.first);
+    add_donor("model/" + model_dir + "/" + source_stem + ".wismt");
+    if (source_group < 20) {
+        add_donor("model/" + model_dir + "/" + base_stem + ".wismt");
+        const std::string char_prefix = "model/" + model_dir + "/" + model_dir;
+        const std::string char_suffix = source_stem.substr(4) + ".wismt";
+        for (const auto& kv : arh_map) {
+            if (kv.second.flags != 0) continue;
+            if (kv.first.size() != char_prefix.size() + 2 + char_suffix.size()) continue;
+            if (kv.first.compare(0, char_prefix.size(), char_prefix) != 0) continue;
+            if (kv.first.compare(kv.first.size() - char_suffix.size(), char_suffix.size(), char_suffix) != 0) continue;
+            const char d0 = kv.first[char_prefix.size()];
+            const char d1 = kv.first[char_prefix.size() + 1];
+            if (d0 >= '0' && d0 <= '9' && d1 >= '0' && d1 <= '9' && ((d0 - '0') * 10 + (d1 - '0')) < 20) {
+                add_donor(kv.first);
+            }
+        }
     }
     return donors;
 }
@@ -1021,6 +1039,7 @@ void apply_wardrobe_mods(Node& root, const std::filesystem::path& host_abs,
     std::sort(folders.begin(), folders.end());
 
     std::map<std::string, int> next_slot;
+    std::set<std::string> used_slots;
     unsigned mounted = 0;
     for (const std::string& folder : folders) {
         const auto wimdos = find_wardrobe_wimdos(wdir / folder);
@@ -1033,12 +1052,14 @@ void apply_wardrobe_mods(Node& root, const std::filesystem::path& host_abs,
             if (!to_utf8(wimdo_path.filename().wstring(), filename)) continue;
             const std::string source_stem = lower_ascii(filename).substr(0, 8);
             const std::string model_dir = source_stem.substr(0, 2);
+            const int source_group = (source_stem[2] - '0') * 10 + (source_stem[3] - '0');
             const std::string char_code = source_stem.substr(4);
+            const std::string source_model = model_dir + "/" + source_stem;
 
             std::string slot_stem, slot_id;
-            if (!allocate_wardrobe_slot(model_dir, char_code, arh_map, next_slot, slot_stem, slot_id)) {
-                NXLOG_W("mods", "mods: wardrobe/%s: slot limit reached for %s/%s",
-                        folder.c_str(), model_dir.c_str(), char_code.c_str());
+            if (!allocate_wardrobe_slot(model_dir, source_group, char_code, arh_map, next_slot, used_slots,
+                                        slot_stem, slot_id)) {
+                NXLOG_W("mods", "mods: wardrobe/%s: slot limit reached for %s", folder.c_str(), source_model.c_str());
                 continue;
             }
             const std::string base_stem = model_dir + "00" + char_code;
@@ -1059,7 +1080,7 @@ void apply_wardrobe_mods(Node& root, const std::filesystem::path& host_abs,
                 uint64_t serve_wismt_size = wismt_size;
                 wismt_status = "raw";
                 if (!ec && wismt_size >= 0x40) {
-                    const auto donors = build_character_wismt_donors(model_dir, source_stem, base_stem, arh_map);
+                    const auto donors = build_character_wismt_donors(model_dir, source_group, source_stem, base_stem, arh_map);
                     svc::WismtTransplantResult transplant;
                     std::string reject_reason, matched_donor;
                     bool upgraded = false;
@@ -1117,8 +1138,10 @@ void apply_wardrobe_mods(Node& root, const std::filesystem::path& host_abs,
                 const std::string base_arc_key = "model/" + model_dir + "/" + base_stem + ".arc";
                 if (auto it = arh_map.find(source_arc_key); it != arh_map.end())
                     extract_ard_file(vanilla_ard, it->second, arc_bytes);
-                else if (auto it2 = arh_map.find(base_arc_key); it2 != arh_map.end())
-                    extract_ard_file(vanilla_ard, it2->second, arc_bytes);
+                else if (source_group < 20) {
+                    if (auto it2 = arh_map.find(base_arc_key); it2 != arh_map.end())
+                        extract_ard_file(vanilla_ard, it2->second, arc_bytes);
+                }
             }
             if (!arc_bytes.empty()) {
                 normalize_arc_bytes(arc_bytes, slot_stem);
@@ -1141,7 +1164,7 @@ void apply_wardrobe_mods(Node& root, const std::filesystem::path& host_abs,
                         slot_id.c_str());
             }
 
-            g_wardrobe_mods.emplace_back(slot_id, folder);
+            g_wardrobe_mods.push_back({source_model, slot_id, folder});
             ++mounted;
             NXLOG_I("mods", "mods: wardrobe: '%s' (source %s/%s) -> slot %s [wismt=%s, arc=%s]", folder.c_str(),
                     model_dir.c_str(), source_stem.c_str(), slot_id.c_str(), wismt_status.c_str(),
@@ -2281,6 +2304,6 @@ bool RomfsImage::file_extent(const std::string& path, uint64_t* offset, uint64_t
 // Costume identities enabled mods supply, in overlay order: (model path like "bl/bl150201", mod folder name).
 // Filled while the romfs image is built; read by the wardrobe rows on the first game tick.
 const std::vector<std::pair<std::string, std::string>>& romfs_costume_mods() { return g_costume_mods; }
-const std::vector<std::pair<std::string, std::string>>& romfs_wardrobe_mods() { return g_wardrobe_mods; }
+const std::vector<std::array<std::string, 3>>& romfs_wardrobe_mods() { return g_wardrobe_mods; }
 
 }  // namespace nxrt::services::fs

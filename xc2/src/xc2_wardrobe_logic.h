@@ -221,4 +221,111 @@ inline bool morag_alt_model(uint32_t driver_id, bool alt_flag, std::string_view 
     return driver_id == kMoragDriverId && alt_flag && model == "pc/pc110601";
 }
 
+// ---- dynamic wardrobe rows (any Blade or Driver without stock costumes) ---------------------------------------------
+// Shown in F1 > Gameplay > Wardrobe ONLY when a mod for that character is dropped into wardrobe/.
+// Each row has options: 0 = "game" (Unchanged), 1 + j = mods[j] (no Classic option since there are no stock outfits).
+
+struct ExtraCharacterName {
+    Kind kind;
+    uint16_t id;
+    const char* key;
+    const char* name_en;
+    const char* name_zh;
+};
+
+// Display names and nxrt.ini keys for playable Blades and Drivers outside kCharacters (CHR_Dr / CHR_Bl IDs).
+inline constexpr ExtraCharacterName kExtraCharacterNames[] = {
+    {Kind::Driver, 5, "wardrobe_vandham", "Vandham", "范达姆"},
+    {Kind::Blade, 1003, "wardrobe_pneuma", "Pneuma", "灵"},
+    {Kind::Blade, 1008, "wardrobe_roc", "Roc", "朱雀"},
+    {Kind::Blade, 1014, "wardrobe_aegaeon", "Aegaeon", "绵津见"},
+    {Kind::Blade, 1015, "wardrobe_godfrey", "Godfrey", "红莲"},
+    {Kind::Blade, 1016, "wardrobe_wulfric", "Wulfric", "凛音"},
+    {Kind::Blade, 1017, "wardrobe_perceval", "Perceval", "婆娑罗"},
+    {Kind::Blade, 1018, "wardrobe_vale", "Vale", "式"},
+    {Kind::Blade, 1019, "wardrobe_agate", "Agate", "玛瑙"},
+    {Kind::Blade, 1020, "wardrobe_gorg", "Gorg", "雄黄"},
+    {Kind::Blade, 1021, "wardrobe_boreas", "Boreas", "韦驮天"},
+    {Kind::Blade, 1022, "wardrobe_dagas", "Dagas", "雷鼓"},
+    {Kind::Blade, 1023, "wardrobe_kasandra", "Kasandra", "重音"},
+    {Kind::Blade, 1024, "wardrobe_praxis", "Praxis", "水分"},
+    {Kind::Blade, 1025, "wardrobe_theory", "Theory", "世织"},
+    {Kind::Blade, 1026, "wardrobe_perun", "Perun", "八重切"},
+    {Kind::Blade, 1027, "wardrobe_kora", "Kora", "结"},
+    {Kind::Blade, 1028, "wardrobe_azami", "Azami", "蓟"},
+    {Kind::Blade, 1029, "wardrobe_ursula", "Ursula", "七冰"},
+    {Kind::Blade, 1030, "wardrobe_newt", "Newt", "纽兹"},
+    {Kind::Blade, 1031, "wardrobe_nim", "Nim", "月"},
+    {Kind::Blade, 1032, "wardrobe_sheba", "Sheba", "凛音"},
+    {Kind::Blade, 1033, "wardrobe_vess", "Vess", "鸣"},
+    {Kind::Blade, 1034, "wardrobe_adenine", "Adenine", "式"},
+    {Kind::Blade, 1035, "wardrobe_electra", "Electra", "雷鼓"},
+    {Kind::Blade, 1036, "wardrobe_zenobia", "Zenobia", "八重切"},
+    {Kind::Blade, 1037, "wardrobe_finch", "Finch", "宇迦"},
+    {Kind::Blade, 1038, "wardrobe_floren", "Floren", "萤"},
+    {Kind::Blade, 1039, "wardrobe_kosmos", "KOS-MOS", "KOS-MOS"},
+    {Kind::Blade, 1040, "wardrobe_herald", "Herald", "天威"},
+    {Kind::Blade, 1041, "wardrobe_dahlia", "Dahlia", "月莲"},
+    {Kind::Blade, 1042, "wardrobe_sever", "Sever", "神威"},
+    {Kind::Blade, 1043, "wardrobe_akhos", "Akhos", "义经"},
+    {Kind::Blade, 1044, "wardrobe_patroka", "Patroka", "弁庆"},
+    {Kind::Blade, 1045, "wardrobe_mikhail", "Mikhail", "佐田彦"},
+    {Kind::Blade, 1046, "wardrobe_obrona", "Obrona", "神八"},
+    {Kind::Blade, 1047, "wardrobe_perdido", "Perdido", "罗刹"},
+    {Kind::Blade, 1048, "wardrobe_cressidus", "Cressidus", "灭"},
+    {Kind::Blade, 1104, "wardrobe_telos", "T-elos", "T-elos"},
+    {Kind::Blade, 1105, "wardrobe_poppibuster", "Poppibuster", "花巴斯特"},
+    {Kind::Blade, 1106, "wardrobe_shulk", "Shulk", "修尔克"},
+    {Kind::Blade, 1107, "wardrobe_fiora", "Fiora", "菲奥伦"},
+    {Kind::Blade, 1108, "wardrobe_corvin", "Corvin", "神八"},
+    {Kind::Blade, 1109, "wardrobe_crossette", "Crossette", "火花"},
+    {Kind::Blade, 1111, "wardrobe_elma", "Elma", "艾尔玛"},
+    {Kind::Blade, 1113, "wardrobe_momo", "MOMO", "MOMO"},
+};
+
+inline const ExtraCharacterName* find_extra_character_name(Kind kind, uint32_t id) {
+    for (const ExtraCharacterName& entry : kExtraCharacterNames) {
+        if (entry.kind == kind && entry.id == id) return &entry;
+    }
+    return nullptr;
+}
+
+// Maps a standard story costume model path (group 00..14, e.g. "bl/bl000201" or "pc/pc110201") to its index in
+// kCharacters, or -1 if it belongs to a Rare/Torna/DLC Blade (group >= 20) or an extra character.
+inline int stock_character_index_for_source_model(std::string_view source_model) {
+    const size_t slash = source_model.find_last_of('/');
+    const std::string_view stem = (slash == std::string_view::npos) ? source_model : source_model.substr(slash + 1);
+    if (stem.size() != 8) return -1;
+    for (size_t k = 2; k < 8; ++k) {
+        if (stem[k] < '0' || stem[k] > '9') return -1;
+    }
+    const int group = (stem[2] - '0') * 10 + (stem[3] - '0');
+    if (group >= 20) return -1;  // bl20..bl99 are Common/Rare/Torna/DLC Blades, not story outfits
+    if (stem[6] != '0' || stem[7] != '1') return -1;
+    const uint32_t num = static_cast<uint32_t>((stem[4] - '0') * 10 + (stem[5] - '0'));
+    if (stem.substr(0, 2) == "pc") return find_character(Kind::Driver, num);
+    if (stem.substr(0, 2) == "bl") return find_character(Kind::Blade, 1000u + num);
+    return -1;
+}
+
+constexpr uint8_t kDynamicFirstMod = 1;  // 0 = kPickGame ("game"), 1 + j = mods[j]
+
+inline int dynamic_mod_slot(Mods mods, uint8_t pick) {
+    if (mods.empty() || pick < kDynamicFirstMod) return -1;
+    const size_t idx = static_cast<size_t>(pick - kDynamicFirstMod);
+    return (idx < mods.size()) ? static_cast<int>(idx) : -1;
+}
+
+inline uint8_t parse_dynamic_pick(std::string_view value, Mods mods) {
+    for (size_t j = 0; j < mods.size(); ++j) {
+        if (value == mods[j]) return static_cast<uint8_t>(kDynamicFirstMod + j);
+    }
+    return kPickGame;
+}
+
+inline std::string_view dynamic_pick_value(uint8_t pick, Mods mods) {
+    if (const int slot = dynamic_mod_slot(mods, pick); slot >= 0) return mods[static_cast<size_t>(slot)];
+    return kValueGame;
+}
+
 }  // namespace xc2::wardrobe

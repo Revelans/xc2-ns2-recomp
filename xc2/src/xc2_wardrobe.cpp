@@ -29,8 +29,8 @@
 #include "xc2_wardrobe_logic.h"
 
 namespace nxrt::services::fs {
-const std::vector<std::pair<std::string, std::string>>& romfs_costume_mods();   // (identity path, mod folder)
-const std::vector<std::pair<std::string, std::string>>& romfs_wardrobe_mods();  // (virtual slot path, mod folder)
+const std::vector<std::pair<std::string, std::string>>& romfs_costume_mods();       // (identity path, mod folder)
+const std::vector<std::array<std::string, 3>>& romfs_wardrobe_mods();               // {source_model, slot_model, folder}
 }
 
 namespace xc2::wardrobe {
@@ -57,33 +57,91 @@ struct ModSlot {
     std::string name_zh;
     uint64_t guest = 0;      // guest-memory copy of model_path, what the hooks return
 };
+
+struct DynamicCharacter {
+    Kind kind = Kind::Blade;
+    uint32_t id = 0;
+    std::string key;
+    std::string name_en;
+    std::string name_zh;
+    std::vector<ModSlot> mods;
+    std::vector<std::string_view> mod_views;
+};
+
+constexpr size_t kMaxDynamicCharacters = 32;
+constexpr size_t kTotalCharacterSlots = kCharacterCount + kMaxDynamicCharacters;
+
 std::array<std::vector<ModSlot>, kCharacterCount> g_mods;
 std::array<std::vector<std::string_view>, kCharacterCount> g_mod_views;  // identity spans for the logic helpers
-std::atomic<bool> g_mods_ready{false};  // release-stored only after g_mods and g_mod_views are immutable
+std::array<DynamicCharacter, kMaxDynamicCharacters> g_dynamic_chars;     // appended dynamically for extra Blades/Drivers
+std::atomic<size_t> g_dynamic_count{0};
+std::atomic<bool> g_mods_ready{false};  // release-stored only after g_mods, g_mod_views, and g_dynamic_chars are immutable
 
 constexpr unsigned kOptionHeadroom = 24;  // stock options (<= 7) + mod slots
 
+uint64_t g_main_base = 0;
 void sync_config(bool mark_dirty);
+std::string guest_string(uint64_t addr, size_t max_len = 32);
 
 std::string lower_str(std::string s) {
     for (char& c : s) c = (c >= 'A' && c <= 'Z') ? static_cast<char>(c + 32) : c;
     return s;
 }
 
-// Maps a model path ("bl/bl150201", "pc/pc150101") to its character index in kCharacters, or -1 if unknown.
-int character_index_for_model(const std::string& model_path) {
-    const size_t sl = model_path.find_last_of('/');
-    const std::string tail = (sl == std::string::npos) ? model_path : model_path.substr(sl + 1);
-    if (tail.size() != 8) return -1;
-    if (tail[4] < '0' || tail[4] > '9' || tail[5] < '0' || tail[5] > '9') return -1;
-    if (tail[6] != '0' || tail[7] != '1') return -1;
-    const uint32_t num = static_cast<uint32_t>((tail[4] - '0') * 10 + (tail[5] - '0'));
-    if (tail.compare(0, 2, "pc") == 0) return find_character(Kind::Driver, num);
-    if (tail.compare(0, 2, "bl") == 0) return find_character(Kind::Blade, 1000u + num);
+int find_dynamic_character(Kind kind, uint32_t id) {
+    const size_t count = g_dynamic_count.load(std::memory_order_acquire);
+    for (size_t i = 0; i < count; ++i) {
+        if (g_dynamic_chars[i].kind == kind && g_dynamic_chars[i].id == id) return static_cast<int>(i);
+    }
     return -1;
 }
 
-void ensure_mod_slots() {
+// Resolves any Blade/Driver stock model path (e.g. "bl/bl302501", "bl/bl500201", "pc/pc000501") to its CHR_Bl / CHR_Dr
+// ID by querying XC2's own bdat character-model getters. Only called when an extra-character mod is present in wardrobe/.
+bool resolve_character_from_bdat(::Ctx* ctx, const std::string& source_model, Kind& out_kind, uint32_t& out_id) {
+    if (!ctx || !g_main_base) return false;
+    const uint64_t chr_mgr = deref_ptr2(g_main_base + 0xe67d68ull);
+    if (!chr_mgr) return false;
+
+    const ::Ctx saved = *ctx;
+    bool found = false;
+    if (source_model.compare(0, 3, "bl/") == 0) {
+        for (uint32_t blade_id = 1001; blade_id <= 1115; ++blade_id) {
+            ctx->x[0] = chr_mgr;
+            ctx->x[1] = blade_id;
+            nxrt::dispatch_call(ctx, g_main_base + 0x1f4b20ull);  // CHR_Bl::Model id
+            const uint32_t model_id = static_cast<uint32_t>(ctx->x[0]);
+            if (model_id == 0) continue;
+            ctx->x[0] = chr_mgr;
+            ctx->x[1] = model_id;
+            nxrt::dispatch_call(ctx, g_main_base + 0x1f4d50ull);  // RSC_Model::Model string
+            if (!ctx->x[0]) continue;
+            if (lower_str(guest_string(ctx->x[0], 32)) == source_model) {
+                out_kind = Kind::Blade;
+                out_id = blade_id;
+                found = true;
+                break;
+            }
+        }
+    } else if (source_model.compare(0, 3, "pc/") == 0) {
+        for (uint32_t driver_id = 1; driver_id <= 12; ++driver_id) {
+            ctx->x[0] = chr_mgr;
+            ctx->x[1] = driver_id;
+            nxrt::dispatch_call(ctx, g_main_base + 0x1fade0ull);  // CHR_Dr::Model string
+            if (!ctx->x[0]) continue;
+            if (lower_str(guest_string(ctx->x[0], 32)) == source_model) {
+                out_kind = Kind::Driver;
+                out_id = driver_id;
+                found = true;
+                break;
+            }
+        }
+    }
+    *ctx = saved;
+    return found;
+}
+
+void ensure_mod_slots(::Ctx* ctx = nullptr) {
     if (g_mods_ready.load(std::memory_order_acquire)) return;
     // The F1 menu builds its rows (and calls this) very early; refuse to latch until the config file is actually
     // in (config_load_file sets the path). A latch on an unloaded config would freeze the rows without any slot.
@@ -93,49 +151,104 @@ void ensure_mod_slots() {
     }
     const auto& drop_in = nxrt::services::fs::romfs_wardrobe_mods();
     const auto& supplied = nxrt::services::fs::romfs_costume_mods();
+
+    // If any drop-in mod targets a Blade/Driver outside the 14 stock characters, wait for the first GameApplet tick
+    // so we have a guest Ctx to resolve its exact CHR_Bl / CHR_Dr ID through bdat.
+    if (!ctx) {
+        for (const auto& entry : drop_in) {
+            if (stock_character_index_for_source_model(entry[0]) < 0) return;
+        }
+    }
+
     NXLOG_I("wardrobe", "mod-slot discovery: cfg='%s' wardrobe_dropin=%zu supplied=%zu",
             nxrt::config_file_path().c_str(), drop_in.size(), supplied.size());
 
-    auto add_slot = [&](size_t ci, std::string config_val, std::string model_path, std::string label_en,
-                        std::string label_zh) {
-        const size_t stock_opts = static_cast<size_t>(kPickFirstOutfit + kCharacters[ci].outfit_count);
-        const size_t max_mods = (kOptionHeadroom > stock_opts) ? (kOptionHeadroom - stock_opts) : 0;
-        const bool dup = std::any_of(g_mods[ci].begin(), g_mods[ci].end(),
+    auto append_mod_slot = [](std::vector<ModSlot>& target_vec, size_t max_slots, const char* owner_name,
+                              std::string config_val, std::string model_path,
+                              std::string label_en, std::string label_zh) {
+        const bool dup = std::any_of(target_vec.begin(), target_vec.end(),
                                      [&](const ModSlot& existing) { return existing.identity == config_val; });
         if (dup) return;
-        if (g_mods[ci].size() >= max_mods) {
-            NXLOG_W("wardrobe", "%s: option headroom full, ignored mod slot '%s'", kCharacters[ci].name_en,
-                    config_val.c_str());
+        if (target_vec.size() >= max_slots) {
+            NXLOG_W("wardrobe", "%s: option headroom full, ignored mod slot '%s'", owner_name, config_val.c_str());
             return;
         }
         if (model_path.empty() || model_path.size() > 60) return;
         const uint64_t guest = nxrt::mem::alloc_kernel(64, 16);
         if (!guest) {
-            NXLOG_W("wardrobe", "%s: cannot allocate guest memory for mod slot '%s'", kCharacters[ci].name_en,
-                    config_val.c_str());
+            NXLOG_W("wardrobe", "%s: cannot allocate guest memory for mod slot '%s'", owner_name, config_val.c_str());
             return;
         }
         std::memcpy(reinterpret_cast<void*>(guest), model_path.c_str(), model_path.size() + 1);
-        ModSlot ms;
-        ms.identity = std::move(config_val);
-        ms.model_path = std::move(model_path);
-        ms.name_en = std::move(label_en);
-        ms.name_zh = std::move(label_zh);
-        ms.guest = guest;
-        g_mods[ci].push_back(std::move(ms));
+        ModSlot slot;
+        slot.identity = std::move(config_val);
+        slot.model_path = std::move(model_path);
+        slot.name_en = std::move(label_en);
+        slot.name_zh = std::move(label_zh);
+        slot.guest = guest;
+        target_vec.push_back(std::move(slot));
+    };
+
+    auto add_stock_slot = [&](size_t char_idx, std::string config_val, std::string model_path,
+                              std::string label_en, std::string label_zh) {
+        const size_t stock_opts = static_cast<size_t>(kPickFirstOutfit + kCharacters[char_idx].outfit_count);
+        const size_t max_mods = (kOptionHeadroom > stock_opts) ? (kOptionHeadroom - stock_opts) : 0;
+        append_mod_slot(g_mods[char_idx], max_mods, kCharacters[char_idx].name_en,
+                        std::move(config_val), std::move(model_path), std::move(label_en), std::move(label_zh));
+    };
+
+    size_t dyn_count = 0;
+    auto find_or_create_dynamic = [&](Kind kind, uint32_t id) -> DynamicCharacter* {
+        for (size_t d = 0; d < dyn_count; ++d) {
+            if (g_dynamic_chars[d].kind == kind && g_dynamic_chars[d].id == id) return &g_dynamic_chars[d];
+        }
+        if (dyn_count >= kMaxDynamicCharacters) return nullptr;
+        DynamicCharacter& dc = g_dynamic_chars[dyn_count++];
+        dc.kind = kind;
+        dc.id = id;
+        if (const ExtraCharacterName* meta = find_extra_character_name(kind, id)) {
+            dc.key = meta->key;
+            dc.name_en = meta->name_en;
+            dc.name_zh = meta->name_zh;
+        } else {
+            const char* prefix = (kind == Kind::Driver) ? "dr_" : "bl_";
+            dc.key = std::string("wardrobe_") + prefix + std::to_string(id);
+            dc.name_en = std::string((kind == Kind::Driver) ? "Driver " : "Blade ") + std::to_string(id);
+            dc.name_zh = dc.name_en;
+        }
+        return &dc;
     };
 
     // 1. Auto-discovered drop-in wardrobe/<folder> costumes (keyed directly off the folder name).
-    for (const auto& e : drop_in) {
-        const std::string& slot_path = e.first;
-        const std::string& folder = e.second;
-        const int ci = character_index_for_model(slot_path);
-        if (ci < 0) {
-            NXLOG_W("wardrobe", "wardrobe/%s: slot '%s' does not match any wardrobe character; skipped",
-                    folder.c_str(), slot_path.c_str());
+    for (const auto& entry : drop_in) {
+        const std::string& source_model = entry[0];
+        const std::string& slot_path = entry[1];
+        const std::string& folder = entry[2];
+        const int stock_idx = stock_character_index_for_source_model(source_model);
+        if (stock_idx >= 0) {
+            add_stock_slot(static_cast<size_t>(stock_idx), "mod:" + folder, slot_path, folder, folder);
             continue;
         }
-        add_slot(static_cast<size_t>(ci), "mod:" + folder, slot_path, folder, folder);
+        Kind kind = Kind::Blade;
+        uint32_t char_id = 0;
+        if (!resolve_character_from_bdat(ctx, source_model, kind, char_id)) {
+            NXLOG_W("wardrobe", "wardrobe/%s: source '%s' did not match any CHR_Bl/CHR_Dr model; skipped",
+                    folder.c_str(), source_model.c_str());
+            continue;
+        }
+        // In case a stock character's alternate model resolved back to a stock ID, attach to that stock row.
+        if (const int matched_stock = find_character(kind, char_id); matched_stock >= 0) {
+            add_stock_slot(static_cast<size_t>(matched_stock), "mod:" + folder, slot_path, folder, folder);
+            continue;
+        }
+        DynamicCharacter* dc = find_or_create_dynamic(kind, char_id);
+        if (!dc) {
+            NXLOG_W("wardrobe", "wardrobe/%s: dynamic character limit (%zu) reached; skipped",
+                    folder.c_str(), kMaxDynamicCharacters);
+            continue;
+        }
+        append_mod_slot(dc->mods, kOptionHeadroom - kDynamicFirstMod, dc->name_en.c_str(),
+                        "mod:" + folder, slot_path, folder, folder);
     }
 
     // 2. Manual [xc2] wardrobe_<key>_mods entries (power-user / custom identity paths).
@@ -163,14 +276,22 @@ void ensure_mod_slots() {
                 NXLOG_W("wardrobe", "%s: no enabled mod supplies '%s' in this launch (the slot wears what the game has)",
                         kCharacters[i].name_en, ident.c_str());
             const std::string label = owner.empty() ? ident : owner;
-            add_slot(i, ident, ident, label, label);
+            add_stock_slot(i, ident, ident, label, label);
         }
         g_mod_views[i].reserve(g_mods[i].size());
-        for (const ModSlot& ms : g_mods[i]) g_mod_views[i].push_back(ms.identity);
+        for (const ModSlot& slot : g_mods[i]) g_mod_views[i].push_back(slot.identity);
         if (!g_mods[i].empty())
             NXLOG_I("wardrobe", "%s: %u mod slot(s) after stock", kCharacters[i].name_en,
                     static_cast<unsigned>(g_mods[i].size()));
     }
+    for (size_t d = 0; d < dyn_count; ++d) {
+        DynamicCharacter& dc = g_dynamic_chars[d];
+        dc.mod_views.reserve(dc.mods.size());
+        for (const ModSlot& slot : dc.mods) dc.mod_views.push_back(slot.identity);
+        NXLOG_I("wardrobe", "%s (id=%u): dynamic wardrobe row with %u mod slot(s)",
+                dc.name_en.c_str(), dc.id, static_cast<unsigned>(dc.mods.size()));
+    }
+    g_dynamic_count.store(dyn_count, std::memory_order_release);
     g_mods_ready.store(true, std::memory_order_release);
     sync_config(false);  // pick up any boot-time mod-slot selections cleanly without flagging a spurious reload
     if (g_f1_rows) g_f1_publish_pending = true;  // the tick publishes, not boot (publish() skips if already done)
@@ -178,19 +299,18 @@ void ensure_mod_slots() {
 
 // ---- module state ---------------------------------------------------------------------------------------------------
 
-uint64_t g_main_base = 0;
-std::atomic<bool> g_enabled{false};                       // [xc2] wardrobe (default off)
-std::array<std::atomic<uint8_t>, kCharacterCount> g_pick;  // per character, read by the outfit hooks on any thread
-std::array<std::atomic<uint8_t>, kCharacterCount> g_logged_pick;  // last pick the hook logged (0xff = none yet)
+std::atomic<bool> g_enabled{false};                              // [xc2] wardrobe (default off)
+std::array<std::atomic<uint8_t>, kTotalCharacterSlots> g_pick;   // per character, read by the outfit hooks on any thread
+std::array<std::atomic<uint8_t>, kTotalCharacterSlots> g_logged_pick;  // last pick logged (0xff = none yet)
 std::atomic<bool> g_driver_hook_seen{false};
 std::atomic<bool> g_blade_hook_seen{false};
 
 // Owned by the GameApplet tick.
-uint32_t g_dirty = 0;  // bit i: character i may need its model reloaded
+uint64_t g_dirty = 0;  // bit i: character i (0..13 stock, 14..45 dynamic) may need its model reloaded
 int g_config_countdown = 0;
 nxrt::GuestFn g_orig_game_applet_update = nullptr;
 
-static_assert(kCharacterCount <= 32, "g_dirty is a 32-bit mask");
+static_assert(kTotalCharacterSlots <= 64, "g_dirty is a 64-bit mask");
 
 // ---- outfit models --------------------------------------------------------------------------------------------------
 
@@ -226,7 +346,7 @@ uint64_t outfit_model(::Ctx* c, const Outfit& o, uint32_t owner_id) {
     return model;
 }
 
-std::string guest_string(uint64_t addr, size_t max_len = 32) {
+std::string guest_string(uint64_t addr, size_t max_len) {
     std::string s;
     for (size_t i = 0; i < max_len; ++i) {
         char ch = 0;
@@ -243,17 +363,47 @@ bool is_ira(::Ctx* c) {
 
 void log_pick_once(int idx, uint8_t pick, const char* model) {
     if (g_logged_pick[static_cast<size_t>(idx)].exchange(pick, std::memory_order_relaxed) == pick) return;
-    const Character& ch = kCharacters[idx];
-    const std::string what(pick_value(ch, pick, g_mod_views[static_cast<size_t>(idx)]));
-    NXLOG_I("wardrobe", "%s wears %s (%s)", ch.name_en, what.c_str(), model ? model : "own model");
+    if (idx < static_cast<int>(kCharacterCount)) {
+        const Character& ch = kCharacters[idx];
+        const std::string what(pick_value(ch, pick, g_mod_views[static_cast<size_t>(idx)]));
+        NXLOG_I("wardrobe", "%s wears %s (%s)", ch.name_en, what.c_str(), model ? model : "own model");
+    } else {
+        const DynamicCharacter& dc = g_dynamic_chars[static_cast<size_t>(idx) - kCharacterCount];
+        const std::string what(dynamic_pick_value(pick, dc.mod_views));
+        NXLOG_I("wardrobe", "%s wears %s (%s)", dc.name_en.c_str(), what.c_str(), model ? model : "own model");
+    }
 }
 
 // Shared body of both outfit hooks. Returns 1 with x0 set when the wardrobe answers, 0 to let the game decide.
 int answer_outfit(::Ctx* c, Kind kind) {
     if (!g_enabled.load(std::memory_order_acquire)) return 0;
     const uint32_t id = static_cast<uint32_t>(c->x[0]);
-    const int idx = find_character(kind, id);
-    if (idx < 0) return 0;
+    const int stock_idx = find_character(kind, id);
+    if (stock_idx < 0) {
+        if (!g_mods_ready.load(std::memory_order_acquire)) return 0;
+        const int dyn_idx = find_dynamic_character(kind, id);
+        if (dyn_idx < 0) return 0;
+        const size_t slot_idx = kCharacterCount + static_cast<size_t>(dyn_idx);
+        const uint8_t pick = g_pick[slot_idx].load(std::memory_order_acquire);
+        if (pick == kPickGame) return 0;
+        const ::Ctx saved = *c;
+        if (is_ira(c)) {
+            *c = saved;
+            return 0;
+        }
+        const DynamicCharacter& dc = g_dynamic_chars[static_cast<size_t>(dyn_idx)];
+        const int mod_idx = dynamic_mod_slot(dc.mod_views, pick);
+        if (mod_idx < 0 || static_cast<size_t>(mod_idx) >= dc.mods.size() || !dc.mods[static_cast<size_t>(mod_idx)].guest) {
+            *c = saved;
+            return 0;
+        }
+        const ModSlot& slot = dc.mods[static_cast<size_t>(mod_idx)];
+        *c = saved;
+        c->x[0] = slot.guest;
+        log_pick_once(static_cast<int>(slot_idx), pick, slot.model_path.c_str());
+        return 1;
+    }
+    const int idx = stock_idx;
     const uint8_t pick = g_pick[static_cast<size_t>(idx)].load(std::memory_order_acquire);
     if (pick == kPickGame) return 0;
 
@@ -347,9 +497,21 @@ void sync_config(bool mark_dirty) {
         const uint8_t was = g_pick[i].load(std::memory_order_relaxed);
         const Mods mods = mods_ready ? Mods{g_mod_views[i]} : Mods{};
         const uint8_t now = parse_pick(ch, nxrt::config_get_str("xc2", ch.key, kValueGame), mods);
-        if (mark_dirty && needs_refresh(was_on, was, on, now)) g_dirty |= 1u << i;
+        if (mark_dirty && needs_refresh(was_on, was, on, now)) g_dirty |= 1ull << i;
         g_pick[i].store(now, std::memory_order_release);
         if (now == kPickGame) g_logged_pick[i].store(0xff, std::memory_order_relaxed);
+    }
+    if (mods_ready) {
+        const size_t dyn_count = g_dynamic_count.load(std::memory_order_acquire);
+        for (size_t d = 0; d < dyn_count; ++d) {
+            const size_t slot_idx = kCharacterCount + d;
+            const DynamicCharacter& dc = g_dynamic_chars[d];
+            const uint8_t was = g_pick[slot_idx].load(std::memory_order_relaxed);
+            const uint8_t now = parse_dynamic_pick(nxrt::config_get_str("xc2", dc.key.c_str(), kValueGame), dc.mod_views);
+            if (mark_dirty && needs_refresh(was_on, was, on, now)) g_dirty |= 1ull << slot_idx;
+            g_pick[slot_idx].store(now, std::memory_order_release);
+            if (now == kPickGame) g_logged_pick[slot_idx].store(0xff, std::memory_order_relaxed);
+        }
     }
     if (on != was_on) {
         NXLOG_I("wardrobe", "wardrobe %s%s", on ? "on" : "off",
@@ -379,17 +541,28 @@ void apply_dirty(::Ctx* c) {
     }
 
     game::fill_party_request(c, req);
-    uint32_t in_party = 0;
+    uint64_t in_party = 0;
+    const bool mods_ready = g_mods_ready.load(std::memory_order_acquire);
     for (int s = 0; s < 3; ++s) {
         const uint64_t slot = req + static_cast<uint64_t>(s) * 20ull;
         uint32_t driver = 0;
         read_guest(slot, driver);
         if (driver == 0) break;
-        if (const int i = find_character(Kind::Driver, driver); i >= 0) in_party |= 1u << i;
+        if (const int i = find_character(Kind::Driver, driver); i >= 0) {
+            in_party |= 1ull << i;
+        } else if (mods_ready) {
+            if (const int d = find_dynamic_character(Kind::Driver, driver); d >= 0)
+                in_party |= 1ull << (kCharacterCount + static_cast<size_t>(d));
+        }
         for (int b = 0; b < 3; ++b) {
             uint16_t blade = 0;
             read_guest(slot + 8ull + static_cast<uint64_t>(b) * 2ull, blade);
-            if (const int i = find_character(Kind::Blade, blade); i >= 0) in_party |= 1u << i;
+            if (const int i = find_character(Kind::Blade, blade); i >= 0) {
+                in_party |= 1ull << i;
+            } else if (mods_ready) {
+                if (const int d = find_dynamic_character(Kind::Blade, blade); d >= 0)
+                    in_party |= 1ull << (kCharacterCount + static_cast<size_t>(d));
+            }
         }
     }
 
@@ -397,7 +570,12 @@ void apply_dirty(::Ctx* c) {
     if (g_dirty) {
         // The game's own outfit listeners only run in its main menu, so queue their party reload directly.
         for (size_t i = 0; i < kCharacterCount; ++i) {
-            if (g_dirty & (1u << i)) NXLOG_I("wardrobe", "%s: model reload", kCharacters[i].name_en);
+            if (g_dirty & (1ull << i)) NXLOG_I("wardrobe", "%s: model reload", kCharacters[i].name_en);
+        }
+        const size_t dyn_count = mods_ready ? g_dynamic_count.load(std::memory_order_acquire) : 0;
+        for (size_t d = 0; d < dyn_count; ++d) {
+            if (g_dirty & (1ull << (kCharacterCount + d)))
+                NXLOG_I("wardrobe", "%s: model reload", g_dynamic_chars[d].name_en.c_str());
         }
         g_dirty = 0;
         c->x[0] = req + 0x120ull;
@@ -411,10 +589,9 @@ void apply_dirty(::Ctx* c) {
 
 void wrap_game_applet_update(::Ctx* c) {
     if (c) {
-        // Mod slots are discovered here, not at arm: by the first tick the config file and the romfs mod
-        // overlay (which names the supplying mod for the row labels) both exist. ensure is cheap after that;
-        // the publish runs on the game thread, well after the play overlay finished coming up.
-        ensure_mod_slots();
+        // Mod slots are discovered here, not at arm: by the first tick the config file, romfs mod overlay, and
+        // bdat tables all exist. ensure_mod_slots is cheap after latching; publish runs safely on the game thread.
+        ensure_mod_slots(c);
         if (g_f1_publish_pending) publish_mod_options();
         if (--g_config_countdown <= 0) {
             g_config_countdown = 10;
@@ -456,35 +633,63 @@ void publish_mod_options() {
     unsigned added = 0;
     for (size_t i = 0; i < kCharacterCount; ++i) {
         auto& opts = g_f1_rows->options[i];
-        for (const ModSlot& ms : g_mods[i]) {
+        for (const ModSlot& slot : g_mods[i]) {
             if (opts.size() >= kOptionHeadroom) {
                 NXLOG_W("wardrobe", "%s: option headroom full, dropped mod slot '%s'", kCharacters[i].name_en,
-                        ms.identity.c_str());
+                        slot.identity.c_str());
                 break;
             }
-            opts.push_back({ms.identity.c_str(), ms.name_zh.c_str(), ms.name_en.c_str()});
+            opts.push_back({slot.identity.c_str(), slot.name_zh.c_str(), slot.name_en.c_str()});
             ++added;
         }
         g_f1_rows->rows[i].option_count = static_cast<unsigned>(opts.size());
     }
-    if (added) NXLOG_I("wardrobe", "published %u mod option(s) into the F1 rows", added);
+    // Populate reserved placeholder rows for any extra Blades/Drivers with drop-in mods (unused slots stay hidden at 0).
+    const size_t dyn_count = g_dynamic_count.load(std::memory_order_acquire);
+    for (size_t d = 0; d < dyn_count; ++d) {
+        const size_t row_idx = kCharacterCount + d;
+        const DynamicCharacter& dc = g_dynamic_chars[d];
+        auto& opts = g_f1_rows->options[row_idx];
+        opts.clear();
+        opts.push_back({kValueGame, "不更改", "Unchanged"});
+        for (const ModSlot& slot : dc.mods) {
+            if (opts.size() >= kOptionHeadroom) break;
+            opts.push_back({slot.identity.c_str(), slot.name_zh.c_str(), slot.name_en.c_str()});
+            ++added;
+        }
+        nxrt::play::GameChoice& row = g_f1_rows->rows[row_idx];
+        row.id = dc.key.c_str();
+        row.section = "xc2";
+        row.key = dc.key.c_str();
+        row.parent_key = "wardrobe";
+        row.label_zh = dc.name_zh.c_str();
+        row.label_en = dc.name_en.c_str();
+        row.desc_zh = kRowDescZh;
+        row.desc_en = kRowDescEn;
+        row.options = opts.data();
+        row.option_count = static_cast<unsigned>(opts.size());
+    }
+    if (added || dyn_count) {
+        NXLOG_I("wardrobe", "published %u mod option(s) into the F1 rows (%zu dynamic character row(s))",
+                added, dyn_count);
+    }
 }
 
 F1Rows& f1_rows() {
     static F1Rows r = [] {
-        ensure_mod_slots();  // when config is already in, the mod options ride along on the first build
+        ensure_mod_slots();  // when config is already in, stock-character mod options ride along on the first build
         F1Rows out;
-        out.options.resize(kCharacterCount);
+        out.options.resize(kTotalCharacterSlots);
+        for (size_t i = 0; i < kTotalCharacterSlots; ++i) out.options[i].reserve(kOptionHeadroom);
         for (size_t i = 0; i < kCharacterCount; ++i) {
             const Character& ch = kCharacters[i];
             auto& opts = out.options[i];
-            opts.reserve(kOptionHeadroom);
             opts.push_back({kValueGame, "不更改", "Unchanged"});
             opts.push_back({kValueClassic, "经典造型", "Classic"});
             for (uint8_t k = 0; k < ch.outfit_count; ++k)
                 opts.push_back({ch.outfits[k].value, ch.outfits[k].name_zh, ch.outfits[k].name_en});
         }
-        out.rows.reserve(kCharacterCount);
+        out.rows.reserve(kTotalCharacterSlots);
         for (size_t i = 0; i < kCharacterCount; ++i) {
             const Character& ch = kCharacters[i];
             nxrt::play::GameChoice row;
@@ -499,6 +704,13 @@ F1Rows& f1_rows() {
             row.options = out.options[i].data();
             row.option_count = static_cast<unsigned>(out.options[i].size());
             out.rows.push_back(row);
+        }
+        // Reserved placeholder rows for extra Blades/Drivers: option_count == 0 keeps them invisible in play_ui until populated.
+        for (size_t d = 0; d < kMaxDynamicCharacters; ++d) {
+            nxrt::play::GameChoice placeholder{};
+            placeholder.options = out.options[kCharacterCount + d].data();
+            placeholder.option_count = 0;
+            out.rows.push_back(placeholder);
         }
         return out;
     }();

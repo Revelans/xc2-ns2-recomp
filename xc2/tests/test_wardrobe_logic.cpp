@@ -154,10 +154,48 @@ void test_morag_alt_model() {
     EXPECT_TRUE(!morag_alt_model(1, true, "pc/pc110601"));
 }
 
+void test_dynamic_characters_and_source_models() {
+    // Stock story costumes (group 00..14) resolve directly to kCharacters.
+    EXPECT_EQ(stock_character_index_for_source_model("bl/bl000201"), find_character(Kind::Blade, 1002));
+    EXPECT_EQ(stock_character_index_for_source_model("bl/bl110201"), find_character(Kind::Blade, 1002));
+    EXPECT_EQ(stock_character_index_for_source_model("pc/pc000201"), find_character(Kind::Driver, 2));
+    // Rare/Torna/DLC Blades (group >= 20) MUST NOT collide with story Blades (e.g. bl300101 / bl500101 != Pyra).
+    EXPECT_EQ(stock_character_index_for_source_model("bl/bl300101"), -1);
+    EXPECT_EQ(stock_character_index_for_source_model("bl/bl500101"), -1);
+    EXPECT_EQ(stock_character_index_for_source_model("bl/bl500201"), -1);
+    EXPECT_EQ(stock_character_index_for_source_model("bl/bl400101"), -1);
+    // Story Blades without stock costumes (e.g. Pneuma 1003, Roc 1008) also return -1 so they get dynamic rows.
+    EXPECT_EQ(stock_character_index_for_source_model("bl/bl000301"), -1);
+    EXPECT_EQ(stock_character_index_for_source_model("bl/bl000801"), -1);
+
+    // Extra character name catalog lookup.
+    const ExtraCharacterName* kosmos = find_extra_character_name(Kind::Blade, 1039);
+    EXPECT_TRUE(kosmos != nullptr && std::string_view(kosmos->name_en) == "KOS-MOS");
+    const ExtraCharacterName* fiora = find_extra_character_name(Kind::Blade, 1107);
+    EXPECT_TRUE(fiora != nullptr && std::string_view(fiora->name_en) == "Fiora");
+    EXPECT_TRUE(find_extra_character_name(Kind::Blade, 9999) == nullptr);
+
+    // Dynamic pick helpers: 0 = game, 1 + j = mods[j].
+    const std::string_view mods[] = {"mod:KOS-MOS Alt", "mod:KOS-MOS Casual"};
+    const Mods m{mods};
+    EXPECT_EQ(parse_dynamic_pick("game", m), kPickGame);
+    EXPECT_EQ(parse_dynamic_pick("mod:KOS-MOS Alt", m), 1);
+    EXPECT_EQ(parse_dynamic_pick("mod:KOS-MOS Casual", m), 2);
+    EXPECT_EQ(parse_dynamic_pick("mod:Unknown", m), kPickGame);
+    EXPECT_TRUE(dynamic_pick_value(0, m) == kValueGame);
+    EXPECT_TRUE(dynamic_pick_value(1, m) == "mod:KOS-MOS Alt");
+    EXPECT_TRUE(dynamic_pick_value(2, m) == "mod:KOS-MOS Casual");
+    EXPECT_EQ(dynamic_mod_slot(m, 0), -1);
+    EXPECT_EQ(dynamic_mod_slot(m, 1), 0);
+    EXPECT_EQ(dynamic_mod_slot(m, 2), 1);
+    EXPECT_EQ(dynamic_mod_slot(m, 3), -1);
+}
+
 }  // namespace
 
 int main() {
     test_catalog_is_consistent();
+    test_dynamic_characters_and_source_models();
     test_pyra_and_mythra_are_separate();
     test_nia_has_driver_and_blade_rows();
     test_parse_and_value_round_trip();
