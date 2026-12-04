@@ -4,6 +4,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <span>
 #include <string_view>
 
 namespace xc2::wardrobe {
@@ -139,26 +140,44 @@ inline int find_character(Kind kind, uint32_t id) {
 // ---- picks ---------------------------------------------------------------------------------------------------------
 
 // One character's row as a small number: 0 = game, 1 = classic, 2 + n = outfit n. Also the F1 option index.
+// A mod costume occupies a pick past the stock outfits: 2 + outfit_count + j (j indexes the caller's mod list).
 constexpr uint8_t kPickGame = 0;
 constexpr uint8_t kPickClassic = 1;
 constexpr uint8_t kPickFirstOutfit = 2;
 
-inline uint8_t option_count(const Character& ch) {
-    return static_cast<uint8_t>(kPickFirstOutfit + ch.outfit_count);
+// Model paths a mod pack supplies for this character (e.g. "bl/bl150201"), in slot order. The caller owns the
+// strings; the header only indexes them. Empty span = no mods, every helper reduces to the stock behaviour.
+using Mods = std::span<const std::string_view>;
+
+inline uint8_t option_count(const Character& ch, Mods mods = {}) {
+    return static_cast<uint8_t>(kPickFirstOutfit + ch.outfit_count + mods.size());
 }
 
-// An unknown or empty value reads as "game", so a hand-edited typo never changes a look.
-inline uint8_t parse_pick(const Character& ch, std::string_view value) {
+// j >= 0 when pick addresses mod slot j, -1 otherwise.
+inline int mod_slot(const Character& ch, Mods mods, uint8_t pick) {
+    if (mods.empty()) return -1;
+    const int j = static_cast<int>(pick) - static_cast<int>(kPickFirstOutfit + ch.outfit_count);
+    return (j >= 0 && j < static_cast<int>(mods.size())) ? j : -1;
+}
+
+// An unknown or empty value reads as "game", so a hand-edited typo never changes a look. A mod slot is named by
+// its model path, so the ini value round-trips what the F1 row stores.
+inline uint8_t parse_pick(const Character& ch, std::string_view value, Mods mods = {}) {
     if (value == kValueClassic) return kPickClassic;
     for (uint8_t i = 0; i < ch.outfit_count; ++i) {
         if (value == ch.outfits[i].value) return static_cast<uint8_t>(kPickFirstOutfit + i);
     }
+    for (size_t j = 0; j < mods.size(); ++j) {
+        if (value == mods[j]) return static_cast<uint8_t>(kPickFirstOutfit + ch.outfit_count + j);
+    }
     return kPickGame;
 }
 
-inline const char* pick_value(const Character& ch, uint8_t pick) {
+inline std::string_view pick_value(const Character& ch, uint8_t pick, Mods mods = {}) {
     if (pick == kPickClassic) return kValueClassic;
-    if (pick >= kPickFirstOutfit && pick < option_count(ch)) return ch.outfits[pick - kPickFirstOutfit].value;
+    if (pick >= kPickFirstOutfit && pick < kPickFirstOutfit + ch.outfit_count)
+        return ch.outfits[pick - kPickFirstOutfit].value;
+    if (const int j = mod_slot(ch, mods, pick); j >= 0) return mods[static_cast<size_t>(j)];
     return kValueGame;
 }
 
@@ -169,17 +188,21 @@ inline uint8_t effective_pick(bool enabled, bool ira, uint8_t pick) {
 
 // What the outfit hook does for one call.
 struct Override {
-    enum class Action : uint8_t { Stock, Classic, Outfit } action = Action::Stock;
+    enum class Action : uint8_t { Stock, Classic, Outfit, Mod } action = Action::Stock;
     const Outfit* outfit = nullptr;
+    std::string_view model;  // Action::Mod: the model path the mod pack serves (e.g. "bl/bl150201")
 };
 
-inline Override decide(const Character& ch, uint8_t effective) {
+inline Override decide(const Character& ch, uint8_t effective, Mods mods = {}) {
     Override o;
     if (effective == kPickClassic) {
         o.action = Override::Action::Classic;
-    } else if (effective >= kPickFirstOutfit && effective < option_count(ch)) {
+    } else if (effective >= kPickFirstOutfit && effective < kPickFirstOutfit + ch.outfit_count) {
         o.action = Override::Action::Outfit;
         o.outfit = &ch.outfits[effective - kPickFirstOutfit];
+    } else if (const int j = mod_slot(ch, mods, effective); j >= 0) {
+        o.action = Override::Action::Mod;
+        o.model = mods[static_cast<size_t>(j)];
     }
     return o;
 }

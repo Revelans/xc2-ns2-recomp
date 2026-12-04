@@ -91,7 +91,7 @@ void test_parse_and_value_round_trip() {
         for (uint8_t pick = 0; pick < option_count(ch); ++pick) EXPECT_EQ(parse_pick(ch, pick_value(ch, pick)), pick);
         EXPECT_EQ(parse_pick(ch, ""), kPickGame);
         EXPECT_EQ(parse_pick(ch, "Pro_Swimmer "), kPickGame);  // typos never change a look
-        EXPECT_TRUE(std::strcmp(pick_value(ch, 200), kValueGame) == 0);
+        EXPECT_TRUE(pick_value(ch, 200) == kValueGame);
     }
 }
 
@@ -122,6 +122,31 @@ void test_needs_refresh() {
     EXPECT_TRUE(!needs_refresh(true, 2, true, 2));
 }
 
+void test_mod_slots() {
+    const Character& mythra = character(Kind::Blade, 1002);
+    const std::string_view mods[] = {"bl/bl150201", "bl/bl160201"};
+    const Mods m{mods};
+    EXPECT_EQ(option_count(mythra, m), mythra.outfit_count + kPickFirstOutfit + 2);
+    EXPECT_EQ(parse_pick(mythra, "bl/bl150201", m), kPickFirstOutfit + mythra.outfit_count);
+    EXPECT_EQ(parse_pick(mythra, "bl/bl160201", m), kPickFirstOutfit + mythra.outfit_count + 1);
+    EXPECT_EQ(parse_pick(mythra, "bl/bl170201", m), kPickGame);   // not a slot this launch has
+    EXPECT_EQ(parse_pick(mythra, "BL/BL150201", m), kPickGame);   // paths are lowered by the discoverer
+    for (int j = 0; j < 2; ++j) {  // the row's ini value round-trips to its own pick
+        const uint8_t pick = static_cast<uint8_t>(kPickFirstOutfit + mythra.outfit_count + j);
+        EXPECT_EQ(parse_pick(mythra, pick_value(mythra, pick, m), m), pick);
+    }
+    const Override o = decide(mythra, static_cast<uint8_t>(kPickFirstOutfit + mythra.outfit_count), m);
+    EXPECT_TRUE(o.action == Override::Action::Mod);
+    EXPECT_TRUE(o.model == "bl/bl150201");
+    // Stock outfits are untouched by a mod slot, and an empty Mods degrades every helper to stock behaviour.
+    EXPECT_TRUE(decide(mythra, parse_pick(mythra, "carbon", m), m).action == Override::Action::Outfit);
+    EXPECT_EQ(option_count(mythra), mythra.outfit_count + kPickFirstOutfit);
+    EXPECT_EQ(parse_pick(mythra, "bl/bl150201"), kPickGame);
+    EXPECT_EQ(mod_slot(mythra, m, kPickClassic), -1);
+    EXPECT_EQ(mod_slot(mythra, m, static_cast<uint8_t>(kPickFirstOutfit + mythra.outfit_count + 2)), -1);
+    EXPECT_TRUE(decide(mythra, 200, m).action == Override::Action::Stock);
+}
+
 void test_morag_alt_model() {
     EXPECT_TRUE(morag_alt_model(6, true, "pc/pc110601"));
     EXPECT_TRUE(!morag_alt_model(6, false, "pc/pc110601"));
@@ -139,6 +164,7 @@ int main() {
     test_decide();
     test_effective_pick();
     test_needs_refresh();
+    test_mod_slots();
     test_morag_alt_model();
 
     if (g_failures != 0) {
