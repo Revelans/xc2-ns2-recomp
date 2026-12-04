@@ -303,6 +303,25 @@ struct LooseModFile {
     std::string owner;
 };
 
+// Costume identities a mod supplies, for the F1 wardrobe rows: a .wimdo under /model/ marks one (its rig, mesh and
+// shader set), keyed by the path a model request uses ("bl/bl150201" for /model/bl/bl150201.wimdo, always lowered).
+// Mods apply lowest-priority-first, so the last writer wins: a later mod replaces the earlier one's entry.
+std::vector<std::pair<std::string, std::string>> g_costume_mods;  // (identity path, mod folder name)
+// Drop-in wardrobe/ mods auto-mounted into fresh non-colliding slot identities ("bl/bl500201", mod folder name).
+std::vector<std::pair<std::string, std::string>> g_wardrobe_mods;
+
+void record_costume_mod(const std::string& full_rel, const std::string& mod_name) {
+    constexpr std::string_view kModelPrefix = "/model/", kWimdo = ".wimdo";
+    if (full_rel.compare(0, kModelPrefix.size(), kModelPrefix) != 0) return;
+    if (full_rel.size() <= kModelPrefix.size() + kWimdo.size()) return;
+    if (lower_ascii(full_rel.substr(full_rel.size() - kWimdo.size())) != kWimdo) return;
+    std::string ident = lower_ascii(full_rel.substr(kModelPrefix.size(), full_rel.size() - kModelPrefix.size() - kWimdo.size()));
+    for (auto& e : g_costume_mods) {
+        if (e.first == ident) { e.second = mod_name; return; }   // last writer wins (priority order)
+    }
+    g_costume_mods.emplace_back(std::move(ident), mod_name);
+}
+
 // Lays one mod's tree over dir. A file the game already has replaces it; a file it does not have is added - mods may
 // ship new assets, and tools/mods/mod_check.py is where a wrong game version is diagnosed.
 void overlay_dir(Node& dir, const std::filesystem::path& host, ModStats& st,
@@ -374,6 +393,7 @@ void overlay_dir(Node& dir, const std::filesystem::path& host, ModStats& st,
             st.added++;
         }
         st.files++;
+        record_costume_mod(full_rel, st.name);
     }
     if (ec) NXLOG_W("mods", "mod %s: cannot read %s", st.name.c_str(), host.string().c_str());
 }
@@ -562,6 +582,37 @@ bool read_host_range(const std::wstring& path, uint64_t offset, uint64_t len, st
     return true;
 }
 
+// [mods] wismt_donor = "<served path>=<donor path>" (comma-separated pairs, case-insensitive): graft a mod's
+// NS1 .wismt against the shader table of a DIFFERENT stock identity than its own basename. A wardrobe-slot mod
+// is usually a costume of one identity re-keyed under the identity whose slot it borrows; its materials, textures
+// and shader names belong to the source identity, and the same-basename heuristic would graft the wrong programs.
+const std::map<std::string, std::string>& wismt_donors() {
+    static const std::map<std::string, std::string> m = [] {
+        std::map<std::string, std::string> out;
+        std::string s = config_get_str("mods", "wismt_donor", "");
+        for (char& c : s) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        size_t i = 0;
+        while (i < s.size()) {
+            size_t j = s.find(',', i);
+            if (j == std::string::npos) j = s.size();
+            const std::string pair = s.substr(i, j - i);
+            const size_t eq = pair.find('=');
+            auto trim = [](std::string t) {
+                while (!t.empty() && (t.front() == ' ' || t.front() == '/')) t.erase(t.begin());
+                while (!t.empty() && t.back() == ' ') t.pop_back();
+                return t;
+            };
+            if (eq != std::string::npos) {
+                const std::string k = trim(pair.substr(0, eq)), v = trim(pair.substr(eq + 1));
+                if (!k.empty() && !v.empty()) out[k] = v;
+            }
+            i = j + 1;
+        }
+        return out;
+    }();
+    return m;
+}
+
 // Detects a Switch 1 (.wismt with flags & 0x30 == 0) loose mod overriding a Switch 2 (3.0.1) stock archive entry
 // and transplants the stock SPCH shader chunk on the fly so native 3.0.1 motion vectors and shader cache are used.
 bool try_upgrade_ns1_wismt(const std::wstring& mod_path, uint64_t mod_size,
@@ -591,6 +642,513 @@ bool try_upgrade_ns1_wismt(const std::wstring& mod_path, uint64_t mod_size,
 
     return svc::transplant_wismt_shaders(mod_prefix.data(), mod_prefix.size(),
                                          stock_prefix.data(), stock_prefix.size(), out, reason, strict);
+}
+
+// A wardrobe-slot mod lays a same-basename model in its own romfs folder (model/<slot>/<name>.wismt), a NEW path
+// rather than a stock override, so it skips the archive-override transplant above and the game faults parsing the
+// raw Switch 1 stream. Transplant each such added .wismt against the same-basename Switch 2 archive entry and
+bool write_cached_file(const std::filesystem::path& out_path, const uint8_t* a, size_t a_len,
+                       const uint8_t* b = nullptr, size_t b_len = 0) {
+    std::ofstream of(out_path, std::ios::binary | std::ios::trunc);
+    if (!of.good()) return false;
+    if (a && a_len) of.write(reinterpret_cast<const char*>(a), static_cast<std::streamsize>(a_len));
+    if (b && b_len) of.write(reinterpret_cast<const char*>(b), static_cast<std::streamsize>(b_len));
+    return of.good();
+}
+
+bool sync_wimdo_to_cache(const std::wstring& wimdo_host, const svc::WismtTransplantResult& tr, uint64_t hash,
+                         const std::filesystem::path& cache, std::wstring& out_host, uint64_t& out_size) {
+    std::vector<uint8_t> wbuf;
+    if (!read_whole_host_file(wimdo_host, wbuf)) return false;
+    if (!svc::patch_wimdo_stream_header(wbuf, tr.prefix.data(), tr.prefix.size())) return false;
+    char wnm[80];
+    std::snprintf(wnm, sizeof wnm, "%016llx.wimdo", static_cast<unsigned long long>(hash));
+    const std::filesystem::path wout = cache / wnm;
+    if (!write_cached_file(wout, wbuf.data(), wbuf.size())) return false;
+    out_host = long_path(wout.wstring());
+    out_size = wbuf.size();
+    return true;
+}
+
+// serve the upgraded bytes from a cache file. Never fails the build: on any problem the mod keeps its own file.
+void upgrade_slot_wismt_node(Node& f, const std::map<std::string, ArhEntryInfo>& arh_map,
+                             const std::wstring& vanilla_ard, const std::filesystem::path& cache, bool strict,
+                             Node* parent = nullptr) {
+    if (f.is_dir) {
+        for (Node& k : f.kids) upgrade_slot_wismt_node(k, arh_map, vanilla_ard, cache, strict, &f);
+        return;
+    }
+    if (f.size < 0x40) return;
+    std::string p = f.path;
+    for (char& c : p) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    if (p.size() < 6 || p.compare(p.size() - 6, 6, ".wismt") != 0) return;
+    std::string rel = p;
+    while (!rel.empty() && rel[0] == '/') rel.erase(rel.begin());
+    if (arh_map.count(rel)) return;   // a stock override: handled by the archive-override path
+    const size_t slash = p.rfind('/');
+    const std::string base = (slash == std::string::npos) ? p : p.substr(slash + 1);
+    if (base.empty()) return;
+    // Quick header check: leave already-Switch-2 (or non-DRSM) .wismt files untouched without donor lookup/warning spam.
+    {
+        std::vector<uint8_t> hdr;
+        if (!read_host_range(f.host, 0, std::min<uint64_t>(f.size, 0x40ull), hdr) || hdr.size() < 0x18) return;
+        if (std::memcmp(hdr.data(), "DRSM", 4) != 0) return;
+        const uint32_t main_off = uint32_t(hdr[0x0C]) | (uint32_t(hdr[0x0D]) << 8) |
+                                  (uint32_t(hdr[0x0E]) << 16) | (uint32_t(hdr[0x0F]) << 24);
+        if (main_off + 8u <= hdr.size()) {
+            const uint32_t flags = uint32_t(hdr[main_off + 4]) | (uint32_t(hdr[main_off + 5]) << 8) |
+                                   (uint32_t(hdr[main_off + 6]) << 16) | (uint32_t(hdr[main_off + 7]) << 24);
+            if (!svc::is_ns1_drsm_flags(flags)) return;
+        }
+    }
+    const ArhEntryInfo* donor = nullptr;
+    std::string donor_path;
+    // [mods] wismt_donor override first: a costume re-keyed under a borrowed identity must graft its own
+    // source identity's shader table, not the borrowed one's.
+    const auto& dn = wismt_donors();
+    if (auto it = dn.find(rel); it != dn.end()) {
+        if (auto dh = arh_map.find(it->second); dh != arh_map.end() && dh->second.flags == 0) {
+            donor = &dh->second;
+            donor_path = dh->first;
+        } else {
+            NXLOG_W("mods", "mods: slot wismt %s: wismt_donor target %s not in bf2.arh; falling back to basename",
+                    p.c_str(), it->second.c_str());
+        }
+    }
+    if (!donor) {
+        for (const auto& kv : arh_map) {
+            const size_t s2 = kv.first.rfind('/');
+            const std::string b2 = (s2 == std::string::npos) ? kv.first : kv.first.substr(s2 + 1);
+            if (b2 == base && kv.second.flags == 0) { donor = &kv.second; donor_path = kv.first; break; }
+        }
+    }
+    // Novel wardrobe-slot identity (e.g. bl160201.wismt, pc150101.wismt) has no same-basename entry in bf2.arh:
+    // fall back to the character's base identity (bl000201.wismt / pc000101.wismt), which Switch 1 mods target.
+    if (!donor && base.size() == 14 && (base.compare(0, 2, "bl") == 0 || base.compare(0, 2, "pc") == 0)) {
+        const std::string base_id = base.substr(0, 2) + "00" + base.substr(4);
+        for (const auto& kv : arh_map) {
+            const size_t s2 = kv.first.rfind('/');
+            const std::string b2 = (s2 == std::string::npos) ? kv.first : kv.first.substr(s2 + 1);
+            if (b2 == base_id && kv.second.flags == 0) {
+                donor = &kv.second;
+                donor_path = kv.first;
+                NXLOG_I("mods", "mods: slot wismt %s: using base-identity donor %s", p.c_str(), kv.first.c_str());
+                break;
+            }
+        }
+    }
+    if (!donor) return;
+    svc::WismtTransplantResult tr;
+    std::string reason;
+    if (!try_upgrade_ns1_wismt(f.host, f.size, vanilla_ard, *donor, tr, &reason, strict)) {
+        NXLOG_W("mods", "mods: slot wismt %s not upgraded (%s)", p.c_str(), reason.c_str());
+        return;
+    }
+    const uint64_t tail = f.size - tr.mod_file_skip;
+    std::vector<uint8_t> modtail;
+    if (tail && !read_host_range(f.host, tr.mod_file_skip, tail, modtail)) return;
+    uint64_t h = 1469598103934665603ull;
+    for (wchar_t wc : f.host) { h ^= static_cast<uint64_t>(static_cast<uint16_t>(wc)); h *= 1099511628211ull; }
+    for (unsigned char c : donor_path) { h ^= c; h *= 1099511628211ull; }
+    h ^= f.size ^ (strict ? 1ull : 0ull);
+    h *= 1099511628211ull;
+    char nm[80];
+    std::snprintf(nm, sizeof nm, "%016llx.wismt", static_cast<unsigned long long>(h));
+    const std::filesystem::path out_path = cache / nm;
+    if (!write_cached_file(out_path, tr.prefix.data(), tr.prefix.size(), tail ? modtail.data() : nullptr, tail)) return;
+    f.host = long_path(out_path.wstring());
+    f.src = 0;
+    f.size = tr.prefix.size() + tail;
+    if (parent && base.size() > 6) {
+        const std::string want_wimdo = base.substr(0, base.size() - 6) + ".wimdo";
+        for (Node& sib : parent->kids) {
+            if (sib.is_dir || lower_ascii(sib.name) != want_wimdo) continue;
+            if (sync_wimdo_to_cache(sib.host, tr, h, cache, sib.host, sib.size)) sib.src = 0;
+            break;
+        }
+    }
+    NXLOG_I("mods", "mods: slot wismt %s upgraded to NS2 (%u shaders)", p.c_str(), tr.shader_count);
+}
+
+// Normalizes a 1RAS (SAR1) model .arc buffer in-place for `stem` (e.g. "bl500201"): renames .skl/.skd TOC
+// entries to match `stem` and sets SAR1 version to 257 (0x0101, linear strcmp lookup in f_71007193c0).
+bool normalize_arc_bytes(std::vector<uint8_t>& buf, const std::string& stem) {
+    if (buf.size() < 0x20 || std::memcmp(buf.data(), "1RAS", 4) != 0) return false;
+    auto rd32 = [&](size_t off) -> uint32_t {
+        return uint32_t(buf[off]) | (uint32_t(buf[off + 1]) << 8) |
+               (uint32_t(buf[off + 2]) << 16) | (uint32_t(buf[off + 3]) << 24);
+    };
+    const uint32_t version = rd32(0x08);
+    const uint32_t count = rd32(0x0C);
+    const uint32_t toc_off = rd32(0x10);
+    if (count == 0 || count > 64 || toc_off < 0x20u ||
+        static_cast<uint64_t>(toc_off) + static_cast<uint64_t>(count) * 64ull > buf.size())
+        return false;
+
+    bool changed = false;
+    for (uint32_t i = 0; i < count; ++i) {
+        uint8_t* ent = buf.data() + toc_off + static_cast<size_t>(i) * 64;
+        char ename[53] = {};
+        std::memcpy(ename, ent + 0x0C, 52);
+        std::string s(ename);
+        const size_t dot = s.find('.');
+        if (dot != std::string::npos) {
+            std::string ext = lower_ascii(s.substr(dot));
+            if (ext == ".skl" || ext == ".skd") {
+                const std::string want = stem + ext;
+                if (want.size() < 52 && s != want) {
+                    std::memset(ent + 0x0C, 0, 52);
+                    std::memcpy(ent + 0x0C, want.data(), want.size());
+                    changed = true;
+                }
+            }
+        }
+    }
+    if (version >= 258u) {
+        put32(buf.data() + 0x08, 257u);
+        changed = true;
+    }
+    return changed;
+}
+
+// A wardrobe-slot mod ships a novel-identity .arc (e.g. model/bl/bl150201.arc) copied/re-keyed from another
+// costume. Normalize any added model/*.arc so both .skd and .skl resolve natively at boot. Never fails the build.
+void repair_slot_arc_node(Node& f, const std::map<std::string, ArhEntryInfo>& arh_map,
+                          const std::filesystem::path& cache) {
+    if (f.is_dir) {
+        for (Node& k : f.kids) repair_slot_arc_node(k, arh_map, cache);
+        return;
+    }
+    if (f.size < 0x20 || f.size > (16ull << 20)) return;
+    std::string p = lower_ascii(f.path);
+    if (p.size() < 5 || p.compare(p.size() - 4, 4, ".arc") != 0) return;
+    if (p.find("/model/") == std::string::npos) return;
+    std::string rel = p;
+    while (!rel.empty() && rel[0] == '/') rel.erase(rel.begin());
+    if (arh_map.count(rel)) return;   // stock override: leave untouched
+    const size_t slash = p.rfind('/');
+    const std::string base = (slash == std::string::npos) ? p : p.substr(slash + 1);
+    if (base.size() <= 4) return;
+    const std::string stem = base.substr(0, base.size() - 4);
+
+    std::vector<uint8_t> buf;
+    if (!read_whole_host_file(f.host, buf)) return;
+    if (!normalize_arc_bytes(buf, stem)) return;
+
+    uint64_t h = 1469598103934665603ull;
+    for (wchar_t wc : f.host) { h ^= static_cast<uint64_t>(static_cast<uint16_t>(wc)); h *= 1099511628211ull; }
+    for (unsigned char c : stem) { h ^= c; h *= 1099511628211ull; }
+    h ^= buf.size();
+    h *= 1099511628211ull;
+    char nm[80];
+    std::snprintf(nm, sizeof nm, "%016llx.arc", static_cast<unsigned long long>(h));
+    const std::filesystem::path out_path = cache / nm;
+    if (!write_cached_file(out_path, buf.data(), buf.size())) return;
+    f.host = long_path(out_path.wstring());
+    f.src = 0;
+    f.size = buf.size();
+    NXLOG_I("mods", "mods: slot arc %s normalized for identity '%s' (SAR1 v257)", p.c_str(), stem.c_str());
+}
+
+// Sibling "wardrobe" folder next to [fs] mods: drop any unmodified skin-replacement mod folder here and it is
+// auto-mounted into a fresh non-colliding slot (bl15xxxx..bl39xxxx / pc15xxxx..pc39xxxx) without touching stock.
+std::filesystem::path wardrobe_root_dir() {
+    const std::string mods_s = config_get_str("fs", "mods", "mods");
+    std::filesystem::path p = mods_s.empty() ? std::filesystem::path("wardrobe")
+                                             : (std::filesystem::path(mods_s).parent_path() / "wardrobe");
+    if (p.empty()) p = "wardrobe";
+    return p;
+}
+
+bool has_wardrobe_mods() {
+    std::error_code ec;
+    const std::filesystem::path dir = wardrobe_root_dir();
+    if (!std::filesystem::is_directory(dir, ec)) return false;
+    for (std::filesystem::directory_iterator it(dir, ec), end; !ec && it != end; it.increment(ec)) {
+        std::string name;
+        if (!to_utf8(it->path().filename().wstring(), name) || name.empty() || name[0] == '.') continue;
+        if (std::filesystem::is_directory(it->symlink_status(ec))) return true;
+    }
+    return false;
+}
+
+bool extract_ard_file(const std::wstring& vanilla_ard, const ArhEntryInfo& ent, std::vector<uint8_t>& out) {
+    out.clear();
+    if (ent.comp == 0 || ent.comp > (32ull << 20)) return false;
+    if (ent.flags == 0) return read_host_range(vanilla_ard, ent.offset, ent.comp, out);
+    // Compressed bf2.ard entries start with a 0x30-byte xbc1 header followed by `cmp` bytes of zlib payload
+    // (ent.comp in bf2.arh is `cmp` without the 0x30 header). Read the header first so either convention works.
+    std::vector<uint8_t> hdr;
+    if (!read_host_range(vanilla_ard, ent.offset, 0x30ull, hdr) || hdr.size() < 0x30) return false;
+    if (std::memcmp(hdr.data(), "xbc1", 4) != 0) return false;
+    auto rd32 = [&](size_t off) -> uint32_t {
+        return uint32_t(hdr[off]) | (uint32_t(hdr[off + 1]) << 8) |
+               (uint32_t(hdr[off + 2]) << 16) | (uint32_t(hdr[off + 3]) << 24);
+    };
+    const uint32_t unc = rd32(0x08);
+    const uint32_t cmp = rd32(0x0C);
+    if (unc == 0 || unc > (32u << 20) || cmp == 0 || cmp > (32u << 20)) return false;
+    std::vector<uint8_t> payload;
+    if (!read_host_range(vanilla_ard, ent.offset + 0x30ull, cmp, payload) || payload.size() < cmp) return false;
+    return svc::inflate_zlib(payload.data(), cmp, unc, out);
+}
+
+void insert_virtual_file(Node& root, const std::string& rel_path, const std::wstring& host, uint64_t size) {
+    Node* d = &root;
+    size_t at = 0;
+    for (size_t slash; (slash = rel_path.find('/', at)) != std::string::npos; at = slash + 1) {
+        const std::string seg = rel_path.substr(at, slash - at);
+        Node* hit = find_kid(*d, seg);
+        if (!hit) {
+            Node k;
+            k.name = seg;
+            k.path = d->path + "/" + seg;
+            k.is_dir = true;
+            d->kids.push_back(std::move(k));
+            std::sort(d->kids.begin(), d->kids.end(), [](const Node& a, const Node& b) { return a.name < b.name; });
+            hit = find_kid(*d, seg);
+        }
+        if (!hit || !hit->is_dir) return;
+        d = hit;
+    }
+    const std::string fname = rel_path.substr(at);
+    if (fname.empty()) return;
+    Node* hit = find_kid(*d, fname);
+    if (hit && !hit->is_dir) {
+        hit->host = host;
+        hit->src = 0;
+        hit->size = size;
+        return;
+    }
+    Node k;
+    k.name = fname;
+    k.path = d->path + "/" + fname;
+    k.host = host;
+    k.size = size;
+    d->kids.push_back(std::move(k));
+    std::sort(d->kids.begin(), d->kids.end(), [](const Node& a, const Node& b) { return a.name < b.name; });
+}
+
+// Recursively finds valid 8-char bl/pc .wimdo files inside a drop-in wardrobe mod folder (tolerates any nesting).
+std::vector<std::filesystem::path> find_wardrobe_wimdos(const std::filesystem::path& mod_dir) {
+    std::vector<std::filesystem::path> out;
+    std::error_code ec;
+    for (std::filesystem::recursive_directory_iterator it(mod_dir, ec), end; !ec && it != end; it.increment(ec)) {
+        if (!it->is_regular_file(ec)) continue;
+        std::string fn;
+        if (!to_utf8(it->path().filename().wstring(), fn)) continue;
+        const std::string low = lower_ascii(fn);
+        if (low.size() != 14 || low.compare(8, 6, ".wimdo") != 0) continue;
+        const std::string prefix = low.substr(0, 2);
+        if (prefix != "bl" && prefix != "pc") continue;
+        bool digits_ok = true;
+        for (size_t k = 2; k < 8; ++k) {
+            if (low[k] < '0' || low[k] > '9') { digits_ok = false; break; }
+        }
+        if (digits_ok) out.push_back(it->path());
+    }
+    std::sort(out.begin(), out.end());
+    return out;
+}
+
+// Allocates a non-colliding costume slot in digits 15..39 (above stock 00..14, below special/DLC 40..69).
+bool allocate_wardrobe_slot(const std::string& dir, const std::string& char4,
+                            const std::map<std::string, ArhEntryInfo>& arh_map,
+                            std::map<std::string, int>& next_slot,
+                            std::string& slot_stem, std::string& slot_id) {
+    int& num = next_slot[dir + "/" + char4];
+    if (num == 0) num = 15;
+    while (num <= 39) {
+        char num_s[4];
+        std::snprintf(num_s, sizeof num_s, "%02d", num++);
+        slot_stem = dir + num_s + char4;
+        slot_id = dir + "/" + slot_stem;
+        if (!arh_map.count("model/" + slot_id + ".wimdo") && !arh_map.count("model/" + slot_id + ".arc")) return true;
+    }
+    slot_stem.clear();
+    slot_id.clear();
+    return false;
+}
+
+// Builds an ordered list of stock 3.0.1 .wismt donors for a character: source stem -> base (00) -> all other costumes.
+std::vector<std::pair<std::string, const ArhEntryInfo*>> build_character_wismt_donors(
+    const std::string& dir, const std::string& stem, const std::string& base_stem,
+    const std::map<std::string, ArhEntryInfo>& arh_map) {
+    std::vector<std::pair<std::string, const ArhEntryInfo*>> donors;
+    auto add_donor = [&](const std::string& dk) {
+        for (const auto& existing : donors) {
+            if (existing.first == dk) return;
+        }
+        if (auto it = arh_map.find(dk); it != arh_map.end() && it->second.flags == 0) {
+            donors.emplace_back(dk, &it->second);
+        }
+    };
+    add_donor("model/" + dir + "/" + stem + ".wismt");
+    add_donor("model/" + dir + "/" + base_stem + ".wismt");
+    const std::string char_prefix = "model/" + dir + "/" + dir;
+    const std::string char_suffix = stem.substr(4) + ".wismt";
+    for (const auto& kv : arh_map) {
+        if (kv.second.flags != 0) continue;
+        if (kv.first.size() != char_prefix.size() + 2 + char_suffix.size()) continue;
+        if (kv.first.compare(0, char_prefix.size(), char_prefix) != 0) continue;
+        if (kv.first.compare(kv.first.size() - char_suffix.size(), char_suffix.size(), char_suffix) != 0) continue;
+        add_donor(kv.first);
+    }
+    return donors;
+}
+
+void apply_wardrobe_mods(Node& root, const std::filesystem::path& host_abs,
+                         const std::map<std::string, ArhEntryInfo>& arh_map, const std::wstring& vanilla_ard,
+                         const std::filesystem::path& cache, bool strict) {
+    {
+        std::error_code e;
+        const std::filesystem::path want = std::filesystem::absolute(
+            std::filesystem::path(config_get_str("fs", "romfs", "game/romfs")), e);
+        if (e || !std::filesystem::exists(want, e)) return;
+        if (!std::filesystem::equivalent(want, host_abs, e) || e) return;
+    }
+    std::error_code ec;
+    const std::filesystem::path wdir = wardrobe_root_dir();
+    if (!std::filesystem::is_directory(wdir, ec)) return;
+
+    std::vector<std::string> folders;
+    for (std::filesystem::directory_iterator it(wdir, ec), end; !ec && it != end; it.increment(ec)) {
+        std::string name;
+        if (!to_utf8(it->path().filename().wstring(), name) || name.empty() || name[0] == '.') continue;
+        if (std::filesystem::is_directory(it->symlink_status(ec))) folders.push_back(std::move(name));
+    }
+    if (folders.empty()) return;
+    std::sort(folders.begin(), folders.end());
+
+    std::map<std::string, int> next_slot;
+    unsigned mounted = 0;
+    for (const std::string& folder : folders) {
+        const auto wimdos = find_wardrobe_wimdos(wdir / folder);
+        if (wimdos.empty()) {
+            NXLOG_W("mods", "mods: wardrobe/%s contains no character .wimdo (bl/pc): skipped", folder.c_str());
+            continue;
+        }
+        for (const std::filesystem::path& wimdo_path : wimdos) {
+            std::string filename;
+            if (!to_utf8(wimdo_path.filename().wstring(), filename)) continue;
+            const std::string source_stem = lower_ascii(filename).substr(0, 8);
+            const std::string model_dir = source_stem.substr(0, 2);
+            const std::string char_code = source_stem.substr(4);
+
+            std::string slot_stem, slot_id;
+            if (!allocate_wardrobe_slot(model_dir, char_code, arh_map, next_slot, slot_stem, slot_id)) {
+                NXLOG_W("mods", "mods: wardrobe/%s: slot limit reached for %s/%s",
+                        folder.c_str(), model_dir.c_str(), char_code.c_str());
+                continue;
+            }
+            const std::string base_stem = model_dir + "00" + char_code;
+
+            // 1. Locate .wimdo (synced to cache below if .wismt is upgraded so MXMD+0x24 StreamHeader stays in sync).
+            const uint64_t wimdo_size = std::filesystem::file_size(wimdo_path, ec);
+            if (ec || wimdo_size == 0) continue;
+            std::wstring wimdo_host = long_path(wimdo_path.wstring());
+            uint64_t serve_wimdo_size = wimdo_size;
+
+            // 2. Mount .wismt (auto-upgrading Switch 1 against the character's matching stock 3.0.1 donor).
+            std::filesystem::path wismt_path = wimdo_path;
+            wismt_path.replace_extension(".wismt");
+            std::string wismt_status = "none";
+            if (std::filesystem::is_regular_file(wismt_path, ec)) {
+                const uint64_t wismt_size = std::filesystem::file_size(wismt_path, ec);
+                std::wstring serve_wismt_host = long_path(wismt_path.wstring());
+                uint64_t serve_wismt_size = wismt_size;
+                wismt_status = "raw";
+                if (!ec && wismt_size >= 0x40) {
+                    const auto donors = build_character_wismt_donors(model_dir, source_stem, base_stem, arh_map);
+                    svc::WismtTransplantResult transplant;
+                    std::string reject_reason, matched_donor;
+                    bool upgraded = false;
+                    for (const auto& candidate : donors) {
+                        svc::WismtTransplantResult attempt;
+                        std::string attempt_reason;
+                        if (try_upgrade_ns1_wismt(serve_wismt_host, wismt_size, vanilla_ard, *candidate.second,
+                                                  attempt, &attempt_reason, strict)) {
+                            transplant = std::move(attempt);
+                            matched_donor = candidate.first;
+                            upgraded = true;
+                            break;
+                        }
+                        if (reject_reason.empty()) reject_reason = std::move(attempt_reason);
+                    }
+                    if (upgraded) {
+                        const uint64_t tail_bytes = wismt_size - transplant.mod_file_skip;
+                        std::vector<uint8_t> mod_tail;
+                        if (!tail_bytes || read_host_range(serve_wismt_host, transplant.mod_file_skip, tail_bytes, mod_tail)) {
+                            uint64_t cache_hash = 1469598103934665603ull;
+                            for (wchar_t ch : serve_wismt_host) { cache_hash ^= static_cast<uint64_t>(static_cast<uint16_t>(ch)); cache_hash *= 1099511628211ull; }
+                            for (unsigned char ch : matched_donor) { cache_hash ^= ch; cache_hash *= 1099511628211ull; }
+                            cache_hash ^= wismt_size ^ (strict ? 1ull : 0ull);
+                            cache_hash *= 1099511628211ull;
+                            char cache_name[80];
+                            std::snprintf(cache_name, sizeof cache_name, "%016llx.wismt",
+                                          static_cast<unsigned long long>(cache_hash));
+                            const std::filesystem::path cached_wismt = cache / cache_name;
+                            if (write_cached_file(cached_wismt, transplant.prefix.data(), transplant.prefix.size(),
+                                                  tail_bytes ? mod_tail.data() : nullptr, tail_bytes)) {
+                                serve_wismt_host = long_path(cached_wismt.wstring());
+                                serve_wismt_size = transplant.prefix.size() + tail_bytes;
+                                wismt_status = "ns2(" + std::to_string(transplant.shader_count) + " shd)";
+                                sync_wimdo_to_cache(wimdo_host, transplant, cache_hash, cache,
+                                                    wimdo_host, serve_wimdo_size);
+                            }
+                        }
+                    } else if (!reject_reason.empty()) {
+                        wismt_status = "kept(" + reject_reason + ")";
+                    }
+                }
+                insert_virtual_file(root, "model/" + slot_id + ".wismt", serve_wismt_host, serve_wismt_size);
+            }
+            insert_virtual_file(root, "model/" + slot_id + ".wimdo", wimdo_host, serve_wimdo_size);
+
+            // 3. Mount .arc: use mod's own if present, else extract stock .arc from bf2.ard, then normalize SAR1 TOC.
+            std::vector<uint8_t> arc_bytes;
+            std::filesystem::path arc_path = wimdo_path;
+            arc_path.replace_extension(".arc");
+            bool arc_ok = false;
+            if (std::filesystem::is_regular_file(arc_path, ec)) {
+                read_whole_host_file(long_path(arc_path.wstring()), arc_bytes);
+            } else {
+                const std::string source_arc_key = "model/" + model_dir + "/" + source_stem + ".arc";
+                const std::string base_arc_key = "model/" + model_dir + "/" + base_stem + ".arc";
+                if (auto it = arh_map.find(source_arc_key); it != arh_map.end())
+                    extract_ard_file(vanilla_ard, it->second, arc_bytes);
+                else if (auto it2 = arh_map.find(base_arc_key); it2 != arh_map.end())
+                    extract_ard_file(vanilla_ard, it2->second, arc_bytes);
+            }
+            if (!arc_bytes.empty()) {
+                normalize_arc_bytes(arc_bytes, slot_stem);
+                uint64_t arc_hash = 1469598103934665603ull;
+                for (unsigned char ch : folder) { arc_hash ^= ch; arc_hash *= 1099511628211ull; }
+                for (unsigned char ch : slot_stem) { arc_hash ^= ch; arc_hash *= 1099511628211ull; }
+                arc_hash ^= arc_bytes.size();
+                arc_hash *= 1099511628211ull;
+                char cache_name[80];
+                std::snprintf(cache_name, sizeof cache_name, "%016llx.arc", static_cast<unsigned long long>(arc_hash));
+                const std::filesystem::path cached_arc = cache / cache_name;
+                if (write_cached_file(cached_arc, arc_bytes.data(), arc_bytes.size())) {
+                    insert_virtual_file(root, "model/" + slot_id + ".arc", long_path(cached_arc.wstring()),
+                                        arc_bytes.size());
+                    arc_ok = true;
+                }
+            }
+            if (!arc_ok) {
+                NXLOG_W("mods", "mods: wardrobe: '%s' (%s) could not mount .arc (will T-pose)", folder.c_str(),
+                        slot_id.c_str());
+            }
+
+            g_wardrobe_mods.emplace_back(slot_id, folder);
+            ++mounted;
+            NXLOG_I("mods", "mods: wardrobe: '%s' (source %s/%s) -> slot %s [wismt=%s, arc=%s]", folder.c_str(),
+                    model_dir.c_str(), source_stem.c_str(), slot_id.c_str(), wismt_status.c_str(),
+                    arc_ok ? "ok" : "MISSING");
+        }
+    }
+    if (mounted) NXLOG_I("mods", "mods: wardrobe: %u drop-in costume(s) mounted from %s", mounted, wdir.string().c_str());
 }
 
 std::string normalize_rel_key(std::string rel) {
@@ -980,12 +1538,13 @@ bool make_layout(const std::string& host_dir, Layout& L, std::string* err) {
         ModsResult mr = apply_mods(root, abs);
         L.ard_recs = std::move(mr.recs);
 
-        // Decode vanilla bf2.arh once when we have .rec overrides, multiple arh layers, or loose romfs files.
+        // Decode vanilla bf2.arh once when we have .rec overrides, multiple arh layers, loose romfs files, or drop-in wardrobe mods.
         std::vector<uint8_t> arh_blob;
         bool arh_blob_dirty = false;
         std::map<std::string, ArhEntryInfo> arh_map;
+        const bool any_wardrobe = has_wardrobe_mods();
         if (!vanilla_arh.empty() && vanilla_ard_size > 0 &&
-            (!L.ard_recs.empty() || !mr.loose.empty() || mr.arh_layers.size() > 1)) {
+            (!L.ard_recs.empty() || !mr.loose.empty() || mr.arh_layers.size() > 1 || any_wardrobe)) {
             if (!mr.arh_layers.empty()) {
                 if (compose_arh_layers(vanilla_arh, vanilla_ard_size, mr.arh_layers, arh_blob)) {
                     arh_blob_dirty = (mr.arh_layers.size() > 1);
@@ -1075,10 +1634,27 @@ bool make_layout(const std::string& host_dir, Layout& L, std::string* err) {
                     // [mods] wismt_strict = 0 (default on) swaps shaders on the shader count alone; on, a .wismt whose
                     // shader table does not line up name-for-name with the 3.0.1 one keeps its own shaders instead.
                     static const bool wismt_strict = config_get_bool("mods", "wismt_strict", true);
+                    // [mods] wismt_donor: graft against another stock identity when the basename match is wrong.
+                    const ArhEntryInfo* donor_ent = &ent;
+                    if (is_drsm_wismt) {
+                        const auto& dn = wismt_donors();
+                        if (auto it = dn.find(kv.first); it != dn.end()) {
+                            if (auto dh = arh_map.find(it->second); dh != arh_map.end() && dh->second.flags == 0) {
+                                donor_ent = &dh->second;
+                            } else {
+                                NXLOG_W("mods", "mods: %s: wismt_donor target %s not in bf2.arh; using same-basename donor",
+                                        lf.owner.c_str(), it->second.c_str());
+                            }
+                        }
+                    }
                     svc::WismtTransplantResult tr;
                     std::string tr_reason;
+                    if (is_drsm_wismt && donor_ent != &ent) {
+                        NXLOG_I("mods", "mods: %s: wismt_donor grafts %s against %s",
+                                lf.owner.c_str(), kv.first.c_str(), wismt_donors().at(kv.first).c_str());
+                    }
                     if (is_drsm_wismt &&
-                        try_upgrade_ns1_wismt(lf.path, lf.size, vanilla_ard, ent, tr, &tr_reason, wismt_strict)) {
+                        try_upgrade_ns1_wismt(lf.path, lf.size, vanilla_ard, *donor_ent, tr, &tr_reason, wismt_strict)) {
                         const uint64_t tail_bytes = lf.size - tr.mod_file_skip;
                         const uint64_t new_total = tr.prefix.size() + tail_bytes;
                         if (new_total <= 0xFFFFFFFFull) {
@@ -1170,6 +1746,23 @@ bool make_layout(const std::string& host_dir, Layout& L, std::string* err) {
                 k.is_blob = true;
                 k.size = L.blob.size();
                 break;
+            }
+        }
+
+        // Wardrobe-slot mods add a same-basename model in its own folder (not a stock override); transplant its
+        // Switch 1 .wismt against the same-basename 3.0.1 archive entry and normalize its .arc SAR1 TOC so
+        // both .skd and .skl resolve cleanly at boot.
+        if (!arh_map.empty() && !vanilla_ard.empty()) {
+            std::error_code sce;
+            const std::filesystem::path scache = std::filesystem::current_path(sce) / ".ns2_wismt_cache";
+            if (!sce) {
+                std::filesystem::create_directories(scache, sce);
+                if (!sce) {
+                    const bool wismt_strict = config_get_bool("mods", "wismt_strict", true);
+                    upgrade_slot_wismt_node(root, arh_map, vanilla_ard, scache, wismt_strict);
+                    repair_slot_arc_node(root, arh_map, scache);
+                    apply_wardrobe_mods(root, abs, arh_map, vanilla_ard, scache, wismt_strict);
+                }
             }
         }
     }
@@ -1338,7 +1931,8 @@ struct RomfsImage::Impl {
             read_seen[idx] = 1;
         }
         const std::string& path = l.files[idx].path;
-        NXLOG_D("fs", "romfs: first read of %s", path.c_str());
+        if (path.find("/model/") != std::string::npos) NXLOG_D("fs", "romfs: first read of model asset %s", path.c_str());
+        else NXLOG_D("fs", "romfs: first read of %s", path.c_str());
         diag_note_file("rom", path.c_str());
     }
     mutable std::vector<OpenSlot> cache;    // at most kOpenFiles entries
@@ -1683,5 +2277,10 @@ bool RomfsImage::file_extent(const std::string& path, uint64_t* offset, uint64_t
     if (size) *size = f.size;
     return true;
 }
+
+// Costume identities enabled mods supply, in overlay order: (model path like "bl/bl150201", mod folder name).
+// Filled while the romfs image is built; read by the wardrobe rows on the first game tick.
+const std::vector<std::pair<std::string, std::string>>& romfs_costume_mods() { return g_costume_mods; }
+const std::vector<std::pair<std::string, std::string>>& romfs_wardrobe_mods() { return g_wardrobe_mods; }
 
 }  // namespace nxrt::services::fs
