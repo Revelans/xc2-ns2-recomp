@@ -205,8 +205,15 @@ void init(uint64_t main_base) {
         }
     }
     r.db.seed_mock_entries();
+    // Word-wrap budget: how many lines one card / the bottom bar may use before it truncates. Packs
+    // keep their full dialogue and the renderer fills this many lines instead of shortening the text.
+    int64_t max_lines_cfg = nxrt::config_get_int("xc2", "voice_max_lines", 3);
+    if (max_lines_cfg < 1) max_lines_cfg = 1;
+    if (max_lines_cfg > 6) max_lines_cfg = 6;
+
     r.director.set_database(&r.db);
     r.director.set_density(density);
+    r.director.set_max_lines(static_cast<size_t>(max_lines_cfg));
     r.director.set_ui_lang(ui_lang);
     r.director.set_debug_log_missing(r.debug.load(std::memory_order_relaxed));
     r.poller.reset();
@@ -217,8 +224,9 @@ void init(uint64_t main_base) {
     r.poller.set_debug_capture(r.debug.load(std::memory_order_relaxed), dump_path);
     r.last_frame_ms = now_ms();
 
-    NXLOG_I(kTag, "voice overlay init (enabled=%d density=%s ext_db=%d total_cues=%zu)",
-            r.enabled.load() ? 1 : 0, density_str.c_str(), loaded_ext ? 1 : 0, r.db.cue_count());
+    NXLOG_I(kTag, "voice overlay init (enabled=%d density=%s max_lines=%d ext_db=%d total_cues=%zu)",
+            r.enabled.load() ? 1 : 0, density_str.c_str(), static_cast<int>(max_lines_cfg),
+            loaded_ext ? 1 : 0, r.db.cue_count());
 }
 
 void shutdown() {

@@ -202,7 +202,8 @@ bool load_arh_index(const std::filesystem::path& romfs_dir, ArhIndex& out) {
         // Core button prompt atlases (menus, battle arts diamond, tutorial inline icons, QTE ring & mash buttons).
         const bool is_prompt = (full == "/menu/image/button.wilay" || full == "/menu/image/font_icon.wilay" ||
                                 full == "/menu/image/mnu032_button_icon.wilay" ||
-                                full == "/menu/image/mnu032_button_push_main.wilay");
+                                full == "/menu/image/mnu032_button_push_main.wilay" ||
+                                full == "/menu/image/mnu314_special_base01.wilay");
         if (!is_nav && !is_lvb && !is_gmk && !is_face && !is_prompt) continue;
 
         const uint8_t* ep = ents + static_cast<size_t>(entry_idx) * 24;

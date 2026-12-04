@@ -1402,20 +1402,31 @@ void set_viewports_and_scissors() {
         float x = S.vp[i][0], y = S.vp[i][1], w = S.vp[i][2], h = S.vp[i][3];
         if (!S.nvp) { x = 0; y = 0; w = static_cast<float>(P.extent.width); h = static_cast<float>(P.extent.height); }
         else if (P.scale != 1.0f) { x *= P.scale; y *= P.scale; w *= P.scale; h *= P.scale; }
+        bool sub_vp_unscaled_x = false;
+        bool sub_vp_unscaled_y = false;
         if (center_ui) {
-            if (!S.nvp || (x == 0.0f && y == 0.0f &&
-                           w >= static_cast<float>(P.extent.width) - 1.0f &&
-                           h >= static_cast<float>(P.extent.height) - 1.0f &&
-                           (gvi.base_w < P.extent.width || gvi.base_h < P.extent.height))) {
+            const bool is_full_vp = !S.nvp || (x == 0.0f && y == 0.0f &&
+                                               w >= uw_base_w - 1.0f && h >= uw_base_h - 1.0f);
+            if (is_full_vp) {
                 x = uw_pad_x;
                 y = uw_pad_y;
                 w = uw_ui_w;
                 h = uw_ui_h;
             } else {
-                x = uw_pad_x + x * uw_sx;
-                y = uw_pad_y + y * uw_sy;
-                w = w * uw_sx;
-                h = h * uw_sy;
+                if (is_wide && x >= -1.0f && (x + w) <= uw_ui_w + 1.0f) {
+                    sub_vp_unscaled_x = true;
+                    x = uw_pad_x + x;
+                } else {
+                    x = uw_pad_x + x * uw_sx;
+                    w = w * uw_sx;
+                }
+                if (is_tall && y >= -1.0f && (y + h) <= uw_ui_h + 1.0f) {
+                    sub_vp_unscaled_y = true;
+                    y = uw_pad_y + y;
+                } else {
+                    y = uw_pad_y + y * uw_sy;
+                    h = h * uw_sy;
+                }
             }
         }
         // Upper-left origin: window y is the image row from the top and NDC +y is the top edge of the rectangle (negative height).
@@ -1441,6 +1452,14 @@ void set_viewports_and_scissors() {
                     if (sc[i].offset.x == 0 && sc[i].extent.width >= P.extent.width && gvi.base_w < P.extent.width) {
                         sx0 = pad_x_px;
                         sw = std::max<int32_t>(0, ui_r_px - sx0);
+                    } else if (sub_vp_unscaled_x &&
+                               !(sc[i].offset.x == 0 && sc[i].extent.width >= P.extent.width) &&
+                               sc[i].offset.x + static_cast<int32_t>(sc[i].extent.width) <= ui_w_px + 1) {
+                        sx0 = pad_x_px + sc[i].offset.x;
+                        sw = static_cast<int32_t>(sc[i].extent.width);
+                        const int32_t sx1 = std::min<int32_t>(ui_r_px, sx0 + sw);
+                        sx0 = std::max<int32_t>(pad_x_px, sx0);
+                        sw = std::max<int32_t>(0, sx1 - sx0);
                     } else {
                         sx0 = static_cast<int32_t>(std::lround(uw_pad_x + static_cast<float>(sc[i].offset.x) * uw_sx));
                         sw = static_cast<int32_t>(std::lround(static_cast<float>(sc[i].extent.width) * uw_sx));
@@ -1460,6 +1479,14 @@ void set_viewports_and_scissors() {
                     if (sc[i].offset.y == 0 && sc[i].extent.height >= P.extent.height && gvi.base_h < P.extent.height) {
                         sy0 = pad_y_px;
                         sh = std::max<int32_t>(0, ui_b_px - sy0);
+                    } else if (sub_vp_unscaled_y &&
+                               !(sc[i].offset.y == 0 && sc[i].extent.height >= P.extent.height) &&
+                               sc[i].offset.y + static_cast<int32_t>(sc[i].extent.height) <= ui_h_px + 1) {
+                        sy0 = pad_y_px + sc[i].offset.y;
+                        sh = static_cast<int32_t>(sc[i].extent.height);
+                        const int32_t sy1 = std::min<int32_t>(ui_b_px, sy0 + sh);
+                        sy0 = std::max<int32_t>(pad_y_px, sy0);
+                        sh = std::max<int32_t>(0, sy1 - sy0);
                     } else {
                         sy0 = static_cast<int32_t>(std::lround(uw_pad_y + static_cast<float>(sc[i].offset.y) * uw_sy));
                         sh = static_cast<int32_t>(std::lround(static_cast<float>(sc[i].extent.height) * uw_sy));

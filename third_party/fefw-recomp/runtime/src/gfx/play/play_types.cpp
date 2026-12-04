@@ -115,6 +115,36 @@ bool parse_prompt_style(const std::string& s, PromptStyle* out) {
     return false;
 }
 
+namespace {
+const char* const kConfirmNames[] = {"south", "east"};
+static_assert(sizeof(kConfirmNames) / sizeof(kConfirmNames[0]) == kConfirmButtonCount, "one name per ConfirmButton");
+
+// Every spelling parse_confirm_button accepts: the position, and the face button a player would name instead (South is the Xbox A, the
+// PlayStation Cross; East is the Xbox B, the PlayStation Circle).
+struct ConfirmAlias {
+    const char* name;
+    ConfirmButton button;
+};
+const ConfirmAlias kConfirmAliases[] = {
+    {"south", ConfirmButton::South}, {"bottom", ConfirmButton::South}, {"a", ConfirmButton::South}, {"cross", ConfirmButton::South},
+    {"x", ConfirmButton::South},     {"east", ConfirmButton::East},    {"right", ConfirmButton::East}, {"b", ConfirmButton::East},
+    {"circle", ConfirmButton::East}, {"o", ConfirmButton::East},
+};
+}  // namespace
+
+const char* confirm_button_name(ConfirmButton c) { return kConfirmNames[static_cast<int>(c)]; }
+
+bool parse_confirm_button(const std::string& s, ConfirmButton* out) {
+    const std::string key = name_key(s);
+    for (const ConfirmAlias& a : kConfirmAliases) {
+        if (key == a.name) {
+            if (out) *out = a.button;
+            return true;
+        }
+    }
+    return false;
+}
+
 // ---- pad sources and the counter corner ---------------------------------------------------------------------------------------------
 
 namespace {

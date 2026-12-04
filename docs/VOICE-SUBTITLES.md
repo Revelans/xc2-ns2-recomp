@@ -52,8 +52,10 @@ Players can install a pack in two ways:
 > every other code uses the Latin labels.
 >
 > **Text width follows the script, not the language code.** A CJK ideograph, kana or Hangul syllable counts as
-> two half-width units and everything else as one, so a combat card holds 28 ideographs or 56 Latin letters
-> whichever pack is active.
+> two half-width units and everything else as one. Long lines are **word-wrapped, not cut**: a card uses up to
+> `[xc2] voice_max_lines` lines (default `3`) and grows to fit them, so a combat card holds roughly 210 units
+> (about 100 ideographs, or 210 Latin letters) and the bottom bar roughly 270. Only a line that still overflows
+> is truncated with `...`.
 
 ---
 
@@ -183,8 +185,9 @@ Keys are Wwise event names (e.g. `voice_01050101_Play`) or decimal cue ID string
 > `mypack.json` 都能加载。启动器的「语音字幕语言」下拉框会**自动列出** `voice_subtitles/` 里已有的所有包，
 > 不必手改 `nxrt.ini`。只有 `en`、`ja` 与 `zh` 开头的码会切换覆盖层自己的界面标签语言，其余一律用拉丁标签。
 >
-> **文本宽度跟着文字走，不跟语言码走。** 汉字/假名/谚文一个算两个半宽单位，其余算一个，所以无论加载哪份包，
-> 战斗卡都装得下 28 个汉字或 56 个拉丁字母。
+> **文本宽度跟着文字走，不跟语言码走。** 汉字/假名/谚文一个算两个半宽单位，其余算一个。超长台词会自动**换行**
+> 而不是被砍掉：卡片最多使用 `[xc2] voice_max_lines` 行（默认 `3` 行）并自动加高，所以战斗卡大约能装 210
+> 单位（约 100 个汉字，或 210 个拉丁字母），底栏约 270 单位。只有仍然放不下的行才会用 `...` 截断。
 
 ---
 

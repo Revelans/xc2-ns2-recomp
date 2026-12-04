@@ -99,6 +99,20 @@ The scale is `raw = PFM / 2.78`; a tonemapped PNG is not a number.
 | `ard_get.py` | extract a record from `bf2.ard` by name |
 | `nup_extract.py` | list, verify or unpack a `.nup` package |
 
+## prompts/
+
+The two instruments of the keyboard/mouse prompt work: a wrong badge has two unrelated causes, and these tell
+them apart without starting the game.
+
+| file | what |
+|---|---|
+| `dump_wilay.cpp` | decode a `.wilay` prompt atlas into a contact sheet PNG with a cell grid, so one cell can be identified offline |
+| `controls_probe.cpp` | parse a real `controls.ini` and print what each prompt resolves to (binding, wheel axis, badge label) |
+| `build.ps1` | build both into `build\tools`; `controls_probe` links the runtime |
+
+[prompts/README.md](prompts/README.md) has the atlas sizes and offsets, and the Switch 1 GOB order that a
+decoded sheet depends on.
+
 ## build/
 
 | file | what |

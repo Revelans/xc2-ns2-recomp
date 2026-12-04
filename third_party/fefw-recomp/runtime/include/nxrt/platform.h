@@ -28,6 +28,7 @@ void* native_window();                        // SDL_Window*
 void* native_hinstance();                     // Win32 HINSTANCE from SDL window properties
 void* native_hwnd();                          // the Win32 HWND of the window (null when there is none)
 void set_window_title(const char* title);
+const char* window_title();                   // the last title set on the window ("" before create_window)
 void pixel_size(int* w, int* h);              // client size in pixels (0, 0 while minimised)
 bool set_window_size(int w, int h);           // windowed size in screen coordinates
 bool minimized();

@@ -401,6 +401,204 @@ void draw_portrait_medallion(const nxrt::gfx::HudCanvas& c, float cx, float cy, 
     }
 }
 
+// ---- Subtitle word wrap ------------------------------------------------------------------------
+// The overlay used to draw a single hard-truncated line, which is why pack authors had to shorten
+// their text to fit. These helpers fill the card/bar instead: CJK breaks between any two characters,
+// Latin breaks at spaces, closing punctuation may not start a line and opening punctuation may not
+// end one. Widths come from HudCanvas::measure_text, i.e. the same metrics that are drawn.
+bool is_wrap_space(uint32_t cp) { return cp == 0x20u || cp == 0x09u || cp == 0x3000u; }
+
+bool is_closing_punct(uint32_t cp) {
+    switch (cp) {
+        case 0x3001u: case 0x3002u: case 0xFF0Cu: case 0xFF0Eu: case 0xFF01u: case 0xFF1Fu:
+        case 0xFF1Au: case 0xFF1Bu: case 0xFF09u: case 0xFF3Du: case 0xFF5Du: case 0x3009u:
+        case 0x300Bu: case 0x300Du: case 0x300Fu: case 0x3011u: case 0x2026u: case 0x30FCu:
+        case 0x3005u: case 0x30FBu: case 0x2019u: case 0x201Du: case 0x00BBu:
+            return true;
+        default: break;
+    }
+    return cp == ',' || cp == '.' || cp == '!' || cp == '?' || cp == ':' || cp == ';' ||
+           cp == ')' || cp == ']' || cp == '}' || cp == '%';
+}
+
+bool is_opening_punct(uint32_t cp) {
+    switch (cp) {
+        case 0xFF08u: case 0xFF3Bu: case 0xFF5Bu: case 0x3008u: case 0x300Au: case 0x300Cu:
+        case 0x300Eu: case 0x3010u: case 0x2018u: case 0x201Cu: case 0x00ABu:
+            return true;
+        default: break;
+    }
+    return cp == '(' || cp == '[' || cp == '{';
+}
+
+size_t prev_cp_start(const std::string& s, size_t end) {
+    size_t i = end - 1;
+    while (i > 0 && (static_cast<unsigned char>(s[i]) & 0xC0u) == 0x80u) --i;
+    return i;
+}
+
+size_t next_cp_end(const std::string& s, size_t i) {
+    if (i >= s.size()) return s.size();
+    uint32_t cp = 0;
+    const size_t n = utf8_decode(s, i, cp);
+    return std::min(s.size(), i + n);
+}
+
+// Tokens keep their trailing space so joining two tokens reproduces the source text.
+std::vector<std::string> wrap_tokens(const std::string& s) {
+    std::vector<std::string> out;
+    std::string word;
+    bool pending_space = false;
+    auto emit = [&](std::string tok) {
+        if (pending_space && !out.empty()) tok.insert(tok.begin(), ' ');
+        pending_space = false;
+        out.push_back(std::move(tok));
+    };
+    for (size_t i = 0; i < s.size();) {
+        uint32_t cp = 0;
+        const size_t n = utf8_decode(s, i, cp);
+        if (is_wrap_space(cp)) {
+            if (!word.empty()) { emit(std::move(word)); word.clear(); }
+            pending_space = true;
+            i += n;
+            continue;
+        }
+        if (is_wide_codepoint(cp)) {
+            if (!word.empty()) { emit(std::move(word)); word.clear(); }
+            emit(s.substr(i, n));
+            i += n;
+            continue;
+        }
+        word.append(s, i, n);
+        i += n;
+    }
+    if (!word.empty()) emit(std::move(word));
+    return out;
+}
+
+std::string truncate_fit(const nxrt::gfx::HudCanvas& c, float size, const std::string& s, float max_w,
+                         bool rtl) {
+    auto mw = [&](const std::string& t) {
+        float w = 0.f, h = 0.f;
+        c.measure_text(size, t.c_str(), &w, &h);
+        return w;
+    };
+    const std::string ell = "...";
+    if (mw(s) <= max_w) return s;
+    if (!rtl) {
+        size_t cut = s.size();
+        while (cut > 0) {
+            cut = prev_cp_start(s, cut);
+            const std::string cand = s.substr(0, cut) + ell;
+            if (mw(cand) <= max_w) return cand;
+        }
+        return ell;
+    }
+    // Right-to-left packs are stored in visual order, so the cut belongs on the left.
+    size_t start = 0;
+    while (start < s.size()) {
+        start = next_cp_end(s, start);
+        const std::string cand = ell + s.substr(start);
+        if (mw(cand) <= max_w) return cand;
+    }
+    return ell;
+}
+
+void wrap_text(const nxrt::gfx::HudCanvas& c, float size, const std::string& text, float max_w,
+               size_t max_lines, ActiveVoiceCard::WrapCache* cache) {
+    cache->src = text;
+    cache->max_w = max_w;
+    cache->max_lines = max_lines;
+    cache->lines.clear();
+    if (text.empty()) {
+        cache->lines.emplace_back();
+        return;
+    }
+    if (max_w <= 0.f || max_lines == 0) {
+        cache->lines.push_back(text);
+        return;
+    }
+    auto mw = [&](const std::string& t) {
+        float w = 0.f, h = 0.f;
+        c.measure_text(size, t.c_str(), &w, &h);
+        return w;
+    };
+    const bool rtl = is_rtl_text(text);
+    const std::vector<std::string> toks = wrap_tokens(text);
+    std::vector<std::string> lines;
+    std::string line;
+    for (const std::string& raw : toks) {
+        std::string tok = raw;
+        if (line.empty()) {
+            while (!tok.empty() && tok.front() == ' ') tok.erase(0, 1);
+            if (tok.empty()) continue;
+        }
+        const std::string cand = line + tok;
+        if (line.empty() || mw(cand) <= max_w) {
+            line = cand;
+            continue;
+        }
+        uint32_t cp0 = 0;
+        if (!tok.empty()) utf8_decode(tok, 0, cp0);
+        if (is_closing_punct(cp0)) {  // hang the punctuation instead of starting the next line with it
+            line = cand;
+            continue;
+        }
+        // An opening bracket or quote may not end a line: carry it down to the next one.
+        std::string carry;
+        while (!line.empty()) {
+            const size_t st = prev_cp_start(line, line.size());
+            uint32_t cpl = 0;
+            utf8_decode(line, st, cpl);
+            if (is_opening_punct(cpl)) {
+                carry.insert(0, line.substr(st));
+                line.erase(st);
+            } else {
+                break;
+            }
+        }
+        while (!line.empty() && line.back() == ' ') line.pop_back();
+        lines.push_back(line);
+        line = carry + tok;
+    }
+    if (!line.empty()) {
+        while (!line.empty() && line.back() == ' ') line.pop_back();
+        lines.push_back(line);
+    }
+    if (lines.empty()) lines.emplace_back();
+    if (lines.size() > max_lines) {
+        if (rtl) {
+            const size_t drop = lines.size() - max_lines;
+            lines.erase(lines.begin(), lines.begin() + static_cast<std::ptrdiff_t>(drop));
+            lines.front() = "..." + lines.front();
+        } else {
+            std::string tail = lines[max_lines - 1];
+            for (size_t i = max_lines; i < lines.size(); ++i) tail += lines[i];
+            lines.resize(max_lines);
+            lines.back() = truncate_fit(c, size, tail, max_w, false);
+        }
+    }
+    if (rtl) std::reverse(lines.begin(), lines.end());
+    cache->lines = std::move(lines);
+}
+
+const std::vector<std::string>& wrapped_lines(const nxrt::gfx::HudCanvas& c, float size,
+                                             const std::string& text, float max_w, size_t max_lines,
+                                             ActiveVoiceCard::WrapCache* cache, float* out_widest) {
+    if (cache->src != text || cache->max_w != max_w || cache->max_lines != max_lines ||
+        cache->lines.empty()) {
+        wrap_text(c, size, text, max_w, max_lines, cache);
+    }
+    float widest = 0.f;
+    for (const auto& l : cache->lines) {
+        float w = 0.f, h = 0.f;
+        c.measure_text(size, l.c_str(), &w, &h);
+        if (w > widest) widest = w;
+    }
+    if (out_widest) *out_widest = widest;
+    return cache->lines;
+}
+
 }  // namespace
 
 VoiceRenderer::SafeRect VoiceRenderer::compute_safe_rect(uint32_t vp_w, uint32_t vp_h) {
@@ -429,7 +627,7 @@ void VoiceRenderer::render_combat_strip(const nxrt::gfx::HudCanvas& c, const Saf
     const float base_x   = sr.x + sr.w * 0.022f;
     const float base_y   = sr.y + sr.h * 0.39f;
     const float min_w    = sr.w * 0.285f;
-    const float max_w    = sr.w * 0.425f;
+    const float max_w    = sr.w * 0.52f;
     const float row_h    = sr.h * 0.068f;  // ~73px @ 1080p (up from 52px)
     const float gap      = sr.h * 0.014f;
     const float chamfer  = 11.0f * sr.scale;
@@ -441,19 +639,36 @@ void VoiceRenderer::render_combat_strip(const nxrt::gfx::HudCanvas& c, const Saf
         if (a <= 0.005f) continue;
 
         const bool merged = (card.partner_speaker_id != 0 && !card.text_line2.empty());
-        const float card_h = merged ? (row_h * 1.44f) : row_h;
         const float y0 = cur_y + card.y_offset * (row_h + gap);
-        const float y1 = y0 + card_h;
 
         const float name_sz = std::max(14.0f, 17.5f * sr.scale);
         const float body_sz = std::max(16.0f, 21.0f * sr.scale);
+        const size_t max_lines = std::max<size_t>(1, st.max_lines);
 
-        // Dynamically size card width to fit text cleanly without truncation
-        float l1_w = 0.f, l1_h = 0.f, l2_w = 0.f, l2_h = 0.f;
-        c.measure_text(body_sz, card.text_line1.c_str(), &l1_w, &l1_h);
-        if (merged) c.measure_text(body_sz * 0.94f, card.text_line2.c_str(), &l2_w, &l2_h);
+        // Wrap into the card's inner width, then size the card to the widest resulting line: a long
+        // line grows the card downwards instead of running off the plate.
         const float text_left_pad = (merged ? 92.0f : 78.0f) * sr.scale;
-        const float card_w = std::clamp(text_left_pad + std::max(l1_w, l2_w) + 56.0f * sr.scale, min_w, max_w);
+        const float text_right_pad = 56.0f * sr.scale;
+        const float text_max_w = std::max(60.0f, max_w - text_left_pad - text_right_pad);
+        float l1_widest = 0.f, l2_widest = 0.f;
+        const auto& lines1 = wrapped_lines(c, body_sz, card.text_line1, text_max_w, max_lines,
+                                           &card.wrap1, &l1_widest);
+        const std::vector<std::string> no_second;
+        const auto& lines2 = merged
+                                 ? wrapped_lines(c, body_sz * 0.94f, card.text_line2, text_max_w, max_lines,
+                                                 &card.wrap2, &l2_widest)
+                                 : no_second;
+        const float card_w =
+            std::clamp(text_left_pad + std::max(l1_widest, l2_widest) + text_right_pad, min_w, max_w);
+        const float line_h1 = body_sz * 1.30f;
+        const float line_h2 = body_sz * 0.94f * 1.30f;
+        const float header_block = 8.0f * sr.scale + name_sz + 3.0f * sr.scale + 6.0f * sr.scale;
+        const float content_h = header_block + static_cast<float>(lines1.size()) * line_h1 +
+                                (merged ? 2.0f * sr.scale + static_cast<float>(lines2.size()) * line_h2
+                                        : 0.f) +
+                                10.0f * sr.scale;
+        const float card_h = std::max(merged ? (row_h * 1.44f) : row_h, content_h);
+        const float y1 = y0 + card_h;
 
         const float x0 = base_x + 12.0f * sr.scale;  // room for overlapping portrait medallion
         const float x1 = x0 + card_w;
@@ -552,20 +767,40 @@ void VoiceRenderer::render_combat_strip(const nxrt::gfx::HudCanvas& c, const Saf
         c.rect_filled_hgrad(tx, sep_y, x1 - 24.0f * sr.scale, sep_y + 1.0f,
                             with_alpha(stroke_col, a * 0.38f), with_alpha(stroke_col, 0.f));
 
-        // Line 1 text
+        // Line 1 text (wrapped; right-aligned when the pack stores a right-to-left line)
         const float l1_y = sep_y + 6.0f * sr.scale;
-        c.text_outlined(tx, l1_y, body_sz,
-                        with_alpha(0xF8FAFCFFu, a),
-                        with_alpha(0x000000E8u, a),
-                        card.text_line1.c_str());
+        const bool rtl1 = is_rtl_text(card.text_line1);
+        for (size_t j = 0; j < lines1.size(); ++j) {
+            const float ly = l1_y + static_cast<float>(j) * line_h1;
+            float lx = tx;
+            if (rtl1) {
+                float lw = 0.f, lh = 0.f;
+                c.measure_text(body_sz, lines1[j].c_str(), &lw, &lh);
+                lx = x1 - text_right_pad - lw;
+            }
+            c.text_outlined(lx, ly, body_sz,
+                            with_alpha(0xF8FAFCFFu, a),
+                            with_alpha(0x000000E8u, a),
+                            lines1[j].c_str());
+        }
 
         // Line 2 text (Driver + Blade merged response)
         if (merged) {
-            const float l2_y = l1_y + 27.0f * sr.scale;
-            c.text_outlined(tx, l2_y, body_sz * 0.94f,
-                            with_alpha(0xFDE68AFFu, a),
-                            with_alpha(0x000000E8u, a),
-                            card.text_line2.c_str());
+            const float l2_y = l1_y + static_cast<float>(lines1.size()) * line_h1 + 2.0f * sr.scale;
+            const bool rtl2 = is_rtl_text(card.text_line2);
+            for (size_t j = 0; j < lines2.size(); ++j) {
+                const float ly = l2_y + static_cast<float>(j) * line_h2;
+                float lx = tx;
+                if (rtl2) {
+                    float lw = 0.f, lh = 0.f;
+                    c.measure_text(body_sz * 0.94f, lines2[j].c_str(), &lw, &lh);
+                    lx = x1 - text_right_pad - lw;
+                }
+                c.text_outlined(lx, ly, body_sz * 0.94f,
+                                with_alpha(0xFDE68AFFu, a),
+                                with_alpha(0x000000E8u, a),
+                                lines2[j].c_str());
+            }
         }
 
         if (!card.exiting) {
@@ -583,22 +818,31 @@ void VoiceRenderer::render_exploration_bar(const nxrt::gfx::HudCanvas& c, const 
     if (cur_a <= 0.005f) return;
 
     const float cx = sr.x + sr.w * 0.5f;
-    // Native XC2 bottom dialogue band (lifts slightly if bottom nav hint is active)
-    const float box_h = 84.0f * sr.scale;
-    const float y0 = sr.y + sr.h * (st.nav_bottom_busy ? 0.74f : 0.80f);
-    const float y1 = y0 + box_h;
-
+    // Native XC2 bottom dialogue band. It keeps its bottom edge and grows upwards for wrapped lines
+    // (lifts slightly if the bottom nav hint is active).
     const float name_sz = std::max(15.5f, 19.5f * sr.scale);
     const float body_sz = std::max(18.0f, 23.5f * sr.scale);
-
-    // Measure dialogue width so the XC2 dialogue plate hugs the text naturally
-    float bw = 0.f, bh = 0.f, nw = 0.f, nh = 0.f;
-    c.measure_text(body_sz, cur_line.text_line1.c_str(), &bw, &bh);
-    c.measure_text(name_sz, cur_line.primary_name.c_str(), &nw, &nh);
+    const size_t max_lines = std::max<size_t>(1, st.max_lines);
     const float portrait_space = 96.0f * sr.scale;
-    const float content_w = std::max(bw, nw + 40.0f * sr.scale);
+    const float right_pad = 27.0f * sr.scale;
+    const float plate_max_w = sr.w * 0.66f;
+    const float text_max_w = std::max(120.0f, plate_max_w - portrait_space - 54.0f * sr.scale);
+
+    float widest = 0.f;
+    const auto& lines = wrapped_lines(c, body_sz, cur_line.text_line1, text_max_w, max_lines,
+                                      &cur_line.wrap1, &widest);
+    float nw = 0.f, nh = 0.f;
+    c.measure_text(name_sz, cur_line.primary_name.c_str(), &nw, &nh);
+    const float content_w = std::max(widest, nw + 40.0f * sr.scale);
     const float plate_w = std::clamp(portrait_space + content_w + 54.0f * sr.scale,
-                                     sr.w * 0.38f, sr.w * 0.60f);
+                                     sr.w * 0.38f, plate_max_w);
+    const float line_h = body_sz * 1.30f;
+    const float header_block = 11.0f * sr.scale + name_sz + 3.0f * sr.scale + 8.0f * sr.scale;
+    const float box_h = std::max(84.0f * sr.scale,
+                                 header_block + static_cast<float>(lines.size()) * line_h +
+                                     12.0f * sr.scale);
+    const float y1 = sr.y + sr.h * (st.nav_bottom_busy ? 0.74f : 0.80f) + 84.0f * sr.scale;
+    const float y0 = y1 - box_h;
     const float x0 = cx - plate_w * 0.5f;
     const float x1 = cx + plate_w * 0.5f;
     const float wing_w = 48.0f * sr.scale;
@@ -641,7 +885,7 @@ void VoiceRenderer::render_exploration_bar(const nxrt::gfx::HudCanvas& c, const 
     // 3. Real in-game character portrait medallion on the left (breaking slightly above top rail!)
     const float av_r  = 36.0f * sr.scale;  // 72px diameter @ 1080p
     const float av_cx = x0 + 44.0f * sr.scale;
-    const float av_cy = y0 + box_h * 0.44f;
+    const float av_cy = y0 + std::min(box_h * 0.44f, 46.0f * sr.scale);
     draw_portrait_medallion(c, av_cx, av_cy, av_r, cur_line.primary_speaker_id,
                             st.rex_master_driver,
                             cur_line.primary_color_rgba,
@@ -652,9 +896,7 @@ void VoiceRenderer::render_exploration_bar(const nxrt::gfx::HudCanvas& c, const 
     // of the portrait: right-align the name and the body, and mirror the underline so it still fades
     // away from the text.
     const bool rtl = is_rtl_text(cur_line.text_line1);
-    const float right_pad = 27.0f * sr.scale;
     const float tx = rtl ? std::max(x0 + portrait_space, x1 - right_pad - nw) : x0 + portrait_space;
-    const float bx = rtl ? std::max(x0 + portrait_space, x1 - right_pad - bw) : x0 + portrait_space;
     const float name_y = y0 + 11.0f * sr.scale;
     c.text_outlined(tx, name_y, name_sz,
                     with_alpha(cur_line.primary_color_rgba, cur_a),
@@ -673,10 +915,18 @@ void VoiceRenderer::render_exploration_bar(const nxrt::gfx::HudCanvas& c, const 
     }
 
     const float body_y = ul_y + 8.0f * sr.scale;
-    c.text_outlined(bx, body_y, body_sz,
-                    with_alpha(0xF8FAFCFFu, cur_a),
-                    with_alpha(0x000000ECu, cur_a),
-                    cur_line.text_line1.c_str());
+    for (size_t j = 0; j < lines.size(); ++j) {
+        float lx = x0 + portrait_space;
+        if (rtl) {
+            float lw = 0.f, lh = 0.f;
+            c.measure_text(body_sz, lines[j].c_str(), &lw, &lh);
+            lx = std::max(x0 + portrait_space, x1 - right_pad - lw);
+        }
+        c.text_outlined(lx, body_y + static_cast<float>(j) * line_h, body_sz,
+                        with_alpha(0xF8FAFCFFu, cur_a),
+                        with_alpha(0x000000ECu, cur_a),
+                        lines[j].c_str());
+    }
 
     // 5. Previous banter line (two-character post-battle exchange) floating cleanly above the top rail
     if (st.exploration_lines.size() >= 2) {
@@ -688,6 +938,13 @@ void VoiceRenderer::render_exploration_bar(const nxrt::gfx::HudCanvas& c, const 
             float pnw = 0.f, pnh = 0.f, pbw = 0.f, pbh = 0.f;
             c.measure_text(prev_sz, p_name.c_str(), &pnw, &pnh);
             c.measure_text(prev_sz, prev.text_line1.c_str(), &pbw, &pbh);
+            // The floating previous line has no plate of its own: keep it inside the safe width.
+            std::string ptext = prev.text_line1;
+            const float p_avail = std::max(80.0f, sr.w * 0.9f - pnw - 48.0f * sr.scale);
+            if (pbw > p_avail) {
+                ptext = truncate_fit(c, prev_sz, ptext, p_avail, is_rtl_text(ptext));
+                c.measure_text(prev_sz, ptext.c_str(), &pbw, &pbh);
+            }
             const float total_pw = pnw + pbw + 24.0f * sr.scale;
             const float px0 = cx - total_pw * 0.5f;
             const float py0 = y0 - pbh - 14.0f * sr.scale;
@@ -702,7 +959,7 @@ void VoiceRenderer::render_exploration_bar(const nxrt::gfx::HudCanvas& c, const 
                             with_alpha(0x000000D0u, pa), p_name.c_str());
             c.text_outlined(px0 + 12.0f * sr.scale + pnw, py0, prev_sz,
                             with_alpha(0xE2E8F0FFu, pa),
-                            with_alpha(0x000000D0u, pa), prev.text_line1.c_str());
+                            with_alpha(0x000000D0u, pa), ptext.c_str());
         }
     }
 }

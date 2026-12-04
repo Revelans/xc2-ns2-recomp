@@ -14,6 +14,10 @@ void arm_301(uint64_t main_base);
 // Live master switch for the whole feature ([xc2] party_switch, default off). On enables LB+face chords,
 // keyboard cycles, and the diamond HUD; off keeps stock input so cheats that use those buttons are not masked.
 bool enabled();
+
+// True while the game's own main menu (+ menu) is up. Updated once per GameApplet tick, but only while something asks for it:
+// [xc2] party_switch, or the keyboard/mouse prompt style (which uses it to pick the binding context).
+bool main_menu_open();
 void sync_enabled();  // re-read [xc2] party_switch (F1 writes it live)
 
 // Queues a leader-cycle request from the input thread to execute safely on the next GameApplet::update tick.

@@ -19,7 +19,7 @@ param(
     [string]$Log = '',
     [int]$Retries = 2,
     [int]$RetryDelay = 2,
-    [hashtable]$Env = @{}
+    [object]$Env = @{}
 )
 $ErrorActionPreference = 'Stop'
 $repo = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)   # tools\run -> the checkout
@@ -83,7 +83,23 @@ try {
 foreach ($k in $cfg.Keys) {
     if ($k.StartsWith('env/')) { Set-Item -Path ('env:' + $k.Substring(4)) -Value $cfg[$k] }
 }
-foreach ($k in $Env.Keys) { Set-Item -Path ('env:' + $k) -Value $Env[$k] }
+# -Env is a hashtable when the script is called with & (or dot-sourced), but `pwsh -File` passes every argument as a string, which used
+# to fail with "cannot convert String to Hashtable". Accept "KEY=VALUE;KEY2=VALUE2" too, so both spellings work.
+$envPairs = @{}
+if ($Env -is [System.Collections.IDictionary]) {
+    foreach ($k in $Env.Keys) { $envPairs[[string]$k] = [string]$Env[$k] }
+} elseif ($Env -is [string]) {
+    foreach ($pair in ($Env -split '[;,]')) {
+        $t = $pair.Trim()
+        if (-not $t) { continue }
+        $eq = $t.IndexOf('=')
+        if ($eq -lt 1) { throw "-Env expects KEY=VALUE, KEY2=VALUE2 (or a hashtable), got '$t'" }
+        $envPairs[$t.Substring(0, $eq).Trim()] = $t.Substring($eq + 1).Trim()
+    }
+} elseif ($null -ne $Env) {
+    throw "-Env expects a hashtable or 'KEY=VALUE;KEY2=VALUE2', got $($Env.GetType().Name)"
+}
+foreach ($k in $envPairs.Keys) { Set-Item -Path ('env:' + $k) -Value $envPairs[$k] }
 $env:NXRT_XC2_FPS = "$fps"
 $env:NXRT_NVN_PRESENT_INTERVAL_HZ = "$hz"
 $env:NXRT_FS_ROMFS = $romfs

@@ -25,6 +25,7 @@ constexpr Uint64 kFullscreenWaitMs = 2000;
 bool g_inited = false;
 bool g_quit = false;
 SDL_Window* g_window = nullptr;
+char g_title[192] = {};   // the last title set on the window (window_title()); the overlay's title note reads it back
 
 struct OpenPad {
     SDL_JoystickID id;
@@ -377,6 +378,7 @@ bool create_window(const WindowDesc& desc) {
         NXLOG_E(kTag, "SDL_CreateWindow failed: %s", SDL_GetError());
         return false;
     }
+    std::snprintf(g_title, sizeof g_title, "%s", desc.title ? desc.title : "nxrt");
     int pw = 0, ph = 0;
     current_pixel_size(&pw, &ph);
     NXLOG_I(kTag, "window %dx%d, pixels %dx%d, density %.2f%s", desc.width, desc.height, pw, ph,
@@ -405,8 +407,12 @@ void* native_hwnd() {
 }
 
 void set_window_title(const char* title) {
-    if (g_window && title) SDL_SetWindowTitle(g_window, title);
+    if (!g_window || !title) return;
+    SDL_SetWindowTitle(g_window, title);
+    std::snprintf(g_title, sizeof g_title, "%s", title);
 }
+
+const char* window_title() { return g_title; }
 
 void pixel_size(int* w, int* h) { current_pixel_size(w, h); }
 

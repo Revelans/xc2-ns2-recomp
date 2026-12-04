@@ -19,6 +19,7 @@ struct DirectorRenderState {
     float                        global_alpha      = 1.0f;
     bool                         nav_bottom_busy   = false;
     bool                         rex_master_driver = false;
+    size_t                       max_lines         = 3;  // word-wrap budget per card / bottom bar ([xc2] voice_max_lines)
     std::vector<ActiveVoiceCard> combat_cards;       // Up to 3 active + exiting cards
     std::vector<ActiveVoiceCard> exploration_lines;  // Up to 2 lines (prev + current)
 };
@@ -28,6 +29,7 @@ public:
     void set_database(const VoiceDatabase* db) { db_ = db; }
     void set_density(VoiceDensity d) { density_ = d; }
     VoiceDensity density() const { return density_; }
+    void set_max_lines(size_t n) { state_.max_lines = (n < 1 ? 1 : (n > 6 ? 6 : n)); }
     void set_ui_lang(VoiceUILang lang) { state_.ui_lang = lang; }
     VoiceUILang ui_lang() const { return state_.ui_lang; }
     void set_debug_log_missing(bool v) { debug_log_missing_ = v; }
@@ -49,6 +51,10 @@ private:
     static constexpr size_t kMaxHistory        = 30;
     static constexpr float  kSemanticDedupSec  = 0.8f;
     static constexpr float  kAmbientP2CdSec    = 1.2f;
+    // Battle vocalisations (P3) fire ~0.6-1.1 times a second in a real fight and carry no semantic tag,
+    // so without pacing the same "Hah!" would queue a card every few frames. One bark per speaker per
+    // 2.5 s keeps the strip readable and stops barks from displacing tactical callouts.
+    static constexpr float  kBarkP3CdSec       = 2.5f;
     static constexpr float  kPartnerMergeSec   = 2.0f;
     static constexpr float  kExitFadeSec       = 0.15f;
     static constexpr float  kSlideDurSec       = 0.15f;
@@ -70,6 +76,7 @@ private:
     std::array<double, 16> last_tag_time_{};
     std::unordered_map<uint32_t, double> last_sp_tag_time_;
     std::unordered_map<uint16_t, double> last_sp_p2_time_;
+    std::unordered_map<uint16_t, double> last_sp_p3_time_;
 
     UIVisibilityMode last_non_hidden_mode_ = UIVisibilityMode::Exploration;
     DirectorRenderState state_;

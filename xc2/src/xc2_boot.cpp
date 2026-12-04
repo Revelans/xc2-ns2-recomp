@@ -99,8 +99,8 @@ Return = btn_a
 Space = btn_b
 Backspace = btn_b
 Escape = btn_b
-# lock-on (R): right click. SDL numbers the buttons 1 left, 2 middle, 3 right, so Mouse3 is the right one.
-Mouse3 = btn_r
+# lock-on (R): F. It used to be the right mouse button, but that button is the natural cancel in a menu (see [bindings.menu] in the
+# settings file), and one button cannot be both without a menu/field context this game did not have.
 # the face buttons on the number row; Q/R page the arts palette (ZL/ZR)
 1 = btn_y
 2 = btn_a
@@ -108,9 +108,9 @@ Mouse3 = btn_r
 4 = btn_x
 Q = btn_zl
 R = btn_zr
-# the shoulders
-F = btn_l
-G = btn_r
+# the shoulders; F is the lock-on above, so the left shoulder sits on G
+G = btn_l
+F = btn_r
 # menu (Tab), map / minus (V); Esc stays cancel (B), which is what people expect. M carries the left-stick click.
 Tab = btn_plus
 V = btn_minus
@@ -127,6 +127,19 @@ Left Ctrl = btn_rstick
 ] = set_a_2
 ; = set_a_3
 ' = set_a_4
+
+[bindings.menu]
+# Keyboard/mouse only: play mode picks this context from the game's own menu state, and a pad never sees it. One physical key then
+# means two things - A/D select in a menu and move in the field, the right button cancels in a menu and does nothing in the field
+# (lock-on is F) - and the wheel sends both axes, because a vertical list ignores left/right and a horizontal row ignores up/down.
+# Both wheel directions are listed here: a binding of this section replaces the [bindings.all] one for the same input.
+WheelUp = dpad_up
+WheelUp = dpad_left
+WheelDown = dpad_down
+WheelDown = dpad_right
+A = dpad_left
+D = dpad_right
+Mouse3 = btn_b
 
 [mouse]
 # The mouse drives the camera and its buttons are bound above, so it must not also act as a menu pointer: with
@@ -504,12 +517,43 @@ void LiveInput::live(nxrt::hid::InputSnapshot &out) {
     if (off) return;
     int kx = 0, ky = 0, klx = 0, kly = 0;       // keyboard sticks (full deflection)
     uint64_t kb = 0;
+    bool mouse_moved = false;                   // the mouse counts moved this poll (for [prompts] style = auto)
     // Keys belong to the window that has the focus. SDL's own focus flag never changes here (nothing pumps its event
     // queue), so ask Win32 for the foreground window: the same answer without needing an event pump.
     const HWND own = static_cast<HWND>(nxrt::platform::native_hwnd());
     const HWND fg = ::GetForegroundWindow();
     const bool focused = own && fg == own;
     const bool menu_blocked = nxrt::play::overlay_blocks_game();
+    // [xc2] frame_boundary = 1 gives play mode a frame clock (frame_boundary_tick), which is the only one XC2 has: the game
+    // names no frame_update site, so play's own Update hook never runs and stats().frames stays 0. One line two seconds in,
+    // so a scripted run shows the period the mouse camera normalises with - the camera itself needs the focus and does not
+    // run in one (issue #69).
+    {
+        // Two lines: 2 s in (still the boot's shader compiles, so it is the pessimistic number) and 8 s later (steady state,
+        // the one the normalisation converges on). Then silent.
+        static int stage = 0;
+        static uint64_t clock0_ns = 0, clock0_frames = 0;
+        if (stage < 2) {
+            const nxrt::play::FrameClock c = nxrt::play::frame_clock();
+            if (c.ns != 0) {
+                if (clock0_ns == 0) {
+                    clock0_ns = c.ns;
+                    clock0_frames = c.frames;
+                } else {
+                    const uint64_t want = stage == 0 ? 2000000000ull : 8000000000ull;
+                    if (c.ns - clock0_ns > want && c.frames > clock0_frames) {
+                        const double s = static_cast<double>(c.ns - clock0_ns) * 1e-9;
+                        const double ms = s * 1000.0 / static_cast<double>(c.frames - clock0_frames);
+                        NXLOG_I("input", "frame clock: %llu frames in %.2f s = %.2f ms per frame (%.1f fps)",
+                                static_cast<unsigned long long>(c.frames - clock0_frames), s, ms, 1000.0 / ms);
+                        ++stage;
+                        clock0_ns = c.ns;
+                        clock0_frames = c.frames;
+                    }
+                }
+            }
+        }
+    }
     // Mouse camera: capture the pointer (relative mode, raw and unaccelerated counts) while the game has the focus and no
     // page is open, and turn the counts into right-stick deflection for this frame. The game's own camera curve runs on top,
     // which is why this drives the stick instead of a yaw angle. [xc2] mouse_capture = 0 leaves the pointer to the game.
@@ -556,13 +600,60 @@ void LiveInput::live(nxrt::hid::InputSnapshot &out) {
             // instead of handing the game only the last 5 ms of it (which is what made the camera crawl).
             static double acc_x = 0.0, acc_y = 0.0;
             const nxrt::input::MouseDelta d = nxrt::input::mouse_delta_take();
+            if (d.dx != 0.0 || d.dy != 0.0) mouse_moved = true;
             acc_x += d.dx;
             acc_y += d.dy;
             const double full = (std::max)(1.0, static_cast<double>(nxrt::play::live_pad_config().mouse_stick_scale));
-            if (acc_x != 0.0 || acc_y != 0.0) {
-                const double dy = mouse_invert_y ? -acc_y : acc_y;
-                klx += static_cast<int>(std::lround(std::clamp(acc_x / full, -1.0, 1.0) * 32767.0));
-                kly += static_cast<int>(std::lround(std::clamp(-dy / full, -1.0, 1.0) * 32767.0));
+
+            // The game adds "stick * speed" to the camera every frame without a delta time, so a stick fed from a time-based
+            // accumulator turns the view faster the higher the frame rate (issue #69: "above 30 fps the view turns faster").
+            // Normalise the stick to a 60 Hz frame, the rate the default sensitivity was tuned at, so 30, 60 and 120 fps all turn
+            // the same amount for the same mouse movement. The period comes from play mode's frame clock - frame_boundary_tick,
+            // one tick per presented frame, the only frame counter XC2 has (stats().frames counts Update hook calls and never
+            // moves here) - smoothed, and falls back to 1.0 while it is unknown.
+            static uint64_t last_frame = ~0ull;
+            static uint64_t last_frame_ns = 0;
+            static double frame_s = 1.0 / 60.0;
+            const nxrt::play::FrameClock clock = nxrt::play::frame_clock();
+            const uint64_t frame = clock.frames;
+            const uint64_t now = clock.ns != 0 ? clock.ns : nxrt::FrameLimiter::now_ns();
+            if (frame != last_frame) {
+                if (last_frame != ~0ull && last_frame_ns != 0 && now > last_frame_ns) {
+                    const double measured = static_cast<double>(now - last_frame_ns) * 1e-9;
+                    // Ignore stalls (loading, a shader compile) and impossible values: they are not the frame rate.
+                    if (measured > 0.002 && measured < 0.2) frame_s = frame_s * 0.8 + measured * 0.2;
+                }
+                last_frame = frame;
+                last_frame_ns = now;
+            }
+            // The bounds are a guard against a nonsense measurement, not a design choice, so they sit at the edges of what a
+            // playable frame rate is: 0.25..3.0 covers 20..240 fps, and 20 is where a scene that slow has other problems. The
+            // ceiling was 2.0 (= exactly 30 fps) until an in-game 30 fps run settled at 35.5 ms and saturated it.
+            const double frame_scale = std::clamp(frame_s * 60.0, 0.25, 3.0);
+
+            // Counts past full deflection used to be clamped away, which is what "a fast flick stops early" is: keep the excess and
+            // hand it out over the next few frames instead (at most two, so a flick never feels like it keeps sliding).
+            static double carry_x = 0.0, carry_y = 0.0;
+            const double dy = mouse_invert_y ? -acc_y : acc_y;
+            const double want_x = acc_x * frame_scale / full + carry_x;
+            const double want_y = -dy * frame_scale / full + carry_y;
+            const double out_x = std::clamp(want_x, -1.0, 1.0);
+            const double out_y = std::clamp(want_y, -1.0, 1.0);
+            carry_x = std::clamp(want_x - out_x, -2.0, 2.0);
+            carry_y = std::clamp(want_y - out_y, -2.0, 2.0);
+            if (out_x != 0.0 || out_y != 0.0) {
+                klx += static_cast<int>(std::lround(out_x * 32767.0));
+                kly += static_cast<int>(std::lround(out_y * 32767.0));
+            }
+            // XC2_MOUSE_DEBUG=1: twice a second, what the camera actually got. The instrument for the 30/60/120 fps A/B.
+            static const bool mouse_dbg = std::getenv("XC2_MOUSE_DEBUG") != nullptr;
+            if (mouse_dbg) {
+                static uint64_t said_ns = 0;
+                if (now - said_ns > 500000000ull) {
+                    said_ns = now;
+                    NXLOG_I("input", "mouse: frame %.2f ms scale %.2f counts %.1f,%.1f stick %.2f,%.2f carry %.2f,%.2f",
+                            frame_s * 1000.0, frame_scale, acc_x, acc_y, out_x, out_y, carry_x, carry_y);
+                }
             }
             acc_x *= 0.55;      // ~10 ms of memory: a frame's worth at 60 fps, and no leftover after a stop
             acc_y *= 0.55;
@@ -885,6 +976,18 @@ void LiveInput::live(nxrt::hid::InputSnapshot &out) {
         if (face & btn(kBtnB)) pb |= btn(kBtnDown);
         if (face & btn(kBtnX)) pb |= btn(kBtnLeft);
         if (face & btn(kBtnY)) pb |= btn(kBtnRight);
+    }
+    // [prompts] style = auto follows the device used last. The play layer tracks that from its own frame hook, which this game does not
+    // have, so it would stay "keyboard" for the whole session once a key had been pressed; report it from here instead.
+    {
+        static int last = -1;
+        const bool pad_now = (pb != 0) || px != 0 || py != 0 || prx != 0 || pry != 0;
+        const bool kbm_now = (kb != 0) || mouse_moved;
+        const int dev = pad_now ? 2 : (kbm_now ? 1 : last);
+        if (dev >= 0 && dev != last) {
+            last = dev;
+            xc2::prompts::note_last_device(dev);
+        }
     }
     const uint64_t b_all = kb | pb;
     const int sx = kx ? kx : px, sy = ky ? ky : py, rx = klx ? klx : prx, ry = kly ? kly : pry;

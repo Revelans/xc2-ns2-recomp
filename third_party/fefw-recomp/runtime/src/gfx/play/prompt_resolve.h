@@ -70,10 +70,32 @@ std::string resolve_icon(const ResolveIn& in, Icon icon);
 // Keyboard and mouse: the input that presses this Switch button in the given context, following the bindings of the settings.
 // Looks at actions whose [switch] output is exactly that button (confirm and back before the raw btn_ actions), in the bindings that
 // apply in ctx (a binding of the context beats the `all` layer for the same input), then in the other contexts. False: nothing is bound.
-bool input_for_button(const Settings& s, Ctx ctx, Btn b, InputId* out);
+// Which binding a prompt should name when a button has several. The file order is whatever the player happened to bind first (the
+// settings page appends), so a label asks for the most readable binding instead:
+//   kLabelFileOrder - the first binding that applies (the icon pack path: unchanged behaviour);
+//   kLabelKeyFirst  - a digit key ("1".."9"), then any other key, then the mouse. The number row is where a four-button diamond
+//                     naturally lands on a keyboard, and a short glyph reads better than "LMB";
+//   kLabelMouseFirst- a mouse button, then the same order as kLabelKeyFirst. For the confirm/cancel pair, where a PC player looks for
+//                     a left and a right mouse button rather than a letter.
+enum LabelPrefer : int { kLabelFileOrder = 0, kLabelKeyFirst = 1, kLabelMouseFirst = 2 };
+bool input_for_button(const Settings& s, Ctx ctx, Btn b, InputId* out, LabelPrefer prefer = kLabelFileOrder);
+
+// The input bound to an action in the given context: the first key that applies, then any other input (mouse, wheel). This is the
+// axis side of input_for_button: a stick or a d-pad is not a button, so a prompt for one has to name the key that drives it.
+bool input_for_act(const Settings& s, Ctx ctx, Act act, InputId* out);
+
+// True when a wheel notch drives this action in the given context. A wheel moves an axis as one control, so a prompt for that axis should
+// name the wheel rather than the two keys that also happen to be bound to its two sides - and input_for_act() cannot answer this, because
+// it prefers a key and would never reach the wheel.
+bool act_has_wheel_binding(const Settings& s, Ctx ctx, Act act);
 
 // Pack entry name of an input: "kbm/w", "kbm/left ctrl", "kbm/mouse1", "kbm/wheelup".
 std::string kbm_pack_name(const InputId& id);
+
+// A short label for an input, for games that draw their own prompt glyphs instead of the pack (XC2): "E", "SPC", "ENT", "CTL",
+// "LMB", "RMB", "WUP", "WDN", "F1". Uppercase letters and digits only, at most three of them, so it fits a small badge; "" for
+// an input that has no name.
+std::string kbm_short_label(const InputId& id);
 
 // Pad styles (Xbox, PlayStation): the pack entry of the physical button that presses Switch button b ("ps/cross", "xbox/lb"), following the
 // pad remap and the label question, as resolve_icon does for an icon. "" when nothing presses it or the source has no icon (a stick click).

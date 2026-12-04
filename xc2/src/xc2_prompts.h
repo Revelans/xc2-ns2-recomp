@@ -23,6 +23,14 @@ bool is_active();
 // Switch is always false.
 bool swap_confirm_active();
 
+// True while the effective prompt style is keyboard/mouse (the style that draws key labels). The binding context is only driven from
+// here, so a gamepad user never sees a different context than before.
+bool keyboard_style_active();
+
+// Which device the player used last, for [prompts] style = auto: 1 keyboard/mouse, 2 pad. The play layer tracks this itself, but only
+// from its own frame hook, which this game does not have - so without this the style would stay "keyboard" for the whole session.
+void note_last_device(int device);
+
 // Called once per rendered frame from the HUD callback (low-cost: only scans periodically or when style/battle state changes).
 void tick();
 

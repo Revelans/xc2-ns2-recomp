@@ -80,6 +80,8 @@ void set_external_mouse_capture(bool on);
 struct LivePadConfig {
     bool label_abxy = false;
     int prompt_style = 4;                   // 0=Switch, 1=Xbox, 2=PlayStation, 3=Keyboard, 4=Auto (matches PromptStyle enum)
+    int prompt_confirm = 0;                 // [prompts] confirm: 0=South (Xbox A, PlayStation Cross), 1=East (Xbox B, PlayStation Circle)
+    int last_device = 0;                    // the device used last, for [prompts] style auto: 0 none, 1 keyboard/mouse, 2 pad (LastDevice)
     float stick_deadzone = 0.10f;
     float right_deadzone = 0.10f;
     float stick_max = 1.0f;                 // left stick outer-range scale (0.5..1.0; issue #76)
@@ -95,6 +97,30 @@ struct LivePadConfig {
     float rumble_scale = 1.0f;
 };
 LivePadConfig live_pad_config();
+
+// The binding context, for a game that knows better than the play layer when it is in a menu. Play mode normally decides this once per
+// frame from its own frame hook (GamePlay::frame_update); a game without that hook can report it here instead, once per rendered frame.
+// Nothing else changes: a binding of the given context applies, an `all` binding still applies unless the same input has a binding of
+// that context. Call it only while the game is running, from the render thread. Values are nxrt::play::Ctx (All 0, Play 1, Alt 2, Map 3,
+// Menu 4, Inspect 5); an out-of-range value is ignored.
+void set_external_context(int ctx);
+int external_context();
+
+// [prompts] style keyboard, for games that draw their own prompt glyphs (XC2): the short label of the input bound to each prompt
+// slot, in the order the game patches its button cells: A, B, X, Y, Minus, Plus, L, R, ZL, ZR, ZL2, ZR2. "" when nothing is bound.
+// Recomputed when the bindings change; `epoch` is the settings epoch it was computed for, so a caller can skip its own work while it
+// stays the same. Any thread (takes the settings lock briefly).
+struct PromptKeyLabels {
+    uint64_t epoch = 0;
+    // 0..11: the twelve button cells of the game's prompt atlases, in the order it patches them.
+    // 12..15: the axis prompts, which are not buttons: the left stick's horizontal pair, the right stick's, the d-pad's horizontal
+    // pair and its vertical pair, each written as one character per side ("AD", "JL", "ZC").
+    char label[16][16] = {};
+};
+PromptKeyLabels live_prompt_key_labels();
+// The epoch of the bindings the labels above were computed for, as a lock-free atomic: a caller that caches the labels can compare this
+// every frame and only take the (locked) snapshot above when it actually changed.
+uint64_t live_prompt_key_epoch();
 // Publishes the external input source's mapped Switch state (buttons + sticks -32767..32767) so the F1 menu's
 // gamepad navigation (- + + chord, A/B/D-pad) and Live Switch Pad Monitor work live. Returns the Switch button mask
 // currently held back from the game by the overlay (e.g. buttons still held right after closing the menu).
@@ -114,5 +140,14 @@ struct Stats {
     bool pump_thread_mismatch = false;      // the Update hook ran on another thread than start() was called on
 };
 Stats stats();
+
+// The frame clock of a game that drives the frame boundary itself (StartOptions::external_frame_boundary, one
+// frame_boundary_tick per presented frame). Stats::frames counts Update hook calls and such a game makes none, so this is
+// the pair a caller measures a frame period with. Both stay 0 until the first boundary.
+struct FrameClock {
+    uint64_t frames = 0;                    // boundary ticks, one per presented frame
+    uint64_t ns = 0;                        // when the last of them ran
+};
+FrameClock frame_clock();
 
 }  // namespace nxrt::play

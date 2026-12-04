@@ -43,6 +43,11 @@ struct Bc7Match {
 // Returns how many were written. Reads the storage of every texture of that size and format not checked before: call it now and then.
 int texture_patch_bc7_matching(const Bc7Match& m, const uint8_t* rgba, std::vector<uint32_t>* checked);
 
+// Writes the raw tiled storage of every live texture whose width and height are both <= max_dim into `dir` as
+// tex_<id>_<w>x<h>_<format>.bin (plus a manifest.txt). For working out which of the game's many small textures a prompt is drawn
+// from: the bytes are exactly what the tile decoder expects, so they can be decoded offline. Returns how many were written.
+int texture_dump_small(const char* dir, uint32_t max_dim);
+
 // The BC7 blocks of a whole level (layer 0, row-major, 16 bytes each) and its size in texels (multiples of 4). Debug dumps.
 bool texture_read_bc7_level(const void* guest, uint32_t level, std::vector<uint8_t>* blocks, uint32_t* width, uint32_t* height);
 
@@ -67,6 +72,8 @@ bool texture_write_blocks(uint32_t id, uint32_t layer, uint32_t x, uint32_t y, u
 bool encode_bc3_rgba(uint32_t w, uint32_t h, const uint8_t* rgba, std::vector<uint8_t>* out);
 // Encodes straight-alpha RGBA8 (w * h, storage row order) to the live texture's native block format (BC7 or BC3/DXT5)
 // and writes it into level 0, layer `layer` at (x, y, w, h) (multiples of 4), marking the texture for GPU re-upload.
-bool texture_patch_rgba(uint32_t id, uint32_t layer, uint32_t x, uint32_t y, uint32_t w, uint32_t h, const uint8_t* rgba);
+// bc7_quality: the bc7e preset for the BC7 encode (-1 = the library default, 5 "veryslow"). Flat, procedurally drawn art - a UI glyph
+// or a badge - looks the same at 2 "fast" and encodes in a fraction of the time; photographic content should keep the default.
+bool texture_patch_rgba(uint32_t id, uint32_t layer, uint32_t x, uint32_t y, uint32_t w, uint32_t h, const uint8_t* rgba, int bc7_quality = -1);
 
 }  // namespace nxrt::gfx

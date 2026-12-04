@@ -390,6 +390,13 @@ bool apply_fixed(Sec sec, const std::string& k, const std::string& v, Settings* 
                 }
                 return true;
             }
+            if (k == "confirm") {
+                if (!parse_confirm_button(v, &s->prompts.confirm)) {
+                    *msg = "confirm must be south (the Xbox A, the PlayStation Cross) or east (the Xbox B, the PlayStation Circle), got '" + v + "'";
+                    return false;
+                }
+                return true;
+            }
             break;
         case Sec::Fps:
             if (k == "show") return set_bool(&s->fps.show);
@@ -1037,6 +1044,7 @@ std::string format_settings(const Settings& s) {
     kv("gamma", num_exact(s.extras.picture.gamma));
     o += "\n[prompts]\n";
     kv("style", prompt_style_name(s.prompts.style));
+    kv("confirm", confirm_button_name(s.prompts.confirm));
 
     o += "\n[fps]\n";
     kv("show", flag(s.fps.show));

@@ -180,7 +180,15 @@ void Engine::wheel(int dir, uint64_t now) {
         BindRt& r = rt_[b];
         if (bind.trig == Trig::Toggle) r.toggled = !r.toggled;
         else if (is_select(bind.act)) on_activate(b, now);     // every notch is an edge, however fast the wheel turns
-        else r.pulse_until = now + static_cast<uint64_t>(st_.timing.pulse_ms) * kMs;
+        else {
+            // A notch is a discrete event, not a hold. With the full [timing] pulse_ms (80 by default) two notches a few tens of
+            // milliseconds apart leave the button pressed the whole time, so the game sees one long press and falls back to its own
+            // key repeat - which is what "the wheel feels sticky" is. Short enough that a release falls between two notches at a normal
+            // scroll rate, long enough to survive a 60 Hz frame.
+            constexpr uint64_t kWheelPulseMs = 40;
+            const uint64_t ms = std::min<uint64_t>(static_cast<uint64_t>(st_.timing.pulse_ms), kWheelPulseMs);
+            r.pulse_until = now + ms * kMs;
+        }
     }
     step(now);
 }

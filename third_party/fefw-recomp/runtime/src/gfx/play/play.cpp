@@ -262,6 +262,11 @@ struct G {
 
     // button prompts: the device the player used last (Auto style) and a counter that changes with the bindings
     LastDevice last_dev = LastDevice::None;
+    // [prompts] style keyboard: the short label per prompt slot, and the settings epoch it was computed for (guarded by mu).
+    // key_labels_pub lets a per-frame caller skip the lock while the bindings have not changed.
+    uint64_t key_labels_epoch = ~0ull;
+    std::atomic<uint64_t> key_labels_pub{0};
+    char key_labels[12][16] = {};
     int last_pad_kind = 0;
     uint64_t settings_epoch = 1;
 
@@ -278,6 +283,7 @@ struct G {
     // external input source bridge (xc2_boot's LiveInput): lock-free pad config & pad state -> F1 menu/monitor
     std::atomic<bool> pad_cfg_label_abxy{false};
     std::atomic<int> pad_cfg_prompt_style{static_cast<int>(PromptStyle::Auto)};
+    std::atomic<int> pad_cfg_prompt_confirm{static_cast<int>(ConfirmButton::South)};
     std::atomic<float> pad_cfg_ls_dz{0.10f};
     std::atomic<float> pad_cfg_rs_dz{0.10f};
     std::atomic<float> pad_cfg_stick_max{1.0f};
@@ -312,6 +318,9 @@ struct G {
     // counters
     std::atomic<uint64_t> frames{0}, pi_calls{0}, aim_frames{0}, events{0}, counts{0};
     std::atomic<bool> thread_mismatch{false};
+    // the external frame boundary (frame_boundary_tick), which is the only frame clock a game without a frame_update
+    // site has: one tick per presented frame, and the time it ran
+    std::atomic<uint64_t> boundary_frames{0}, boundary_ns{0};
 };
 
 SelfTestHost* selftest_host();      // defined after the settings page host
@@ -955,6 +964,7 @@ void apply_pending_settings(uint64_t now) {
     if (st.engine) st.engine->set_settings(s, now);
     publish_live_pad_config(s.pad);
     st.pad_cfg_prompt_style.store(static_cast<int>(s.prompts.style), std::memory_order_relaxed);
+    st.pad_cfg_prompt_confirm.store(static_cast<int>(s.prompts.confirm), std::memory_order_relaxed);
     publish_live_mouse_config(s.mouse);
     apply_frame_cap(s);
     display_tuning(s.display);
@@ -1498,6 +1508,7 @@ bool load() {
     st.settings.game3d = hydrate_game3d_from_config();
     publish_live_pad_config(st.settings.pad);
     st.pad_cfg_prompt_style.store(static_cast<int>(st.settings.prompts.style), std::memory_order_relaxed);
+    st.pad_cfg_prompt_confirm.store(static_cast<int>(st.settings.prompts.confirm), std::memory_order_relaxed);
     publish_live_mouse_config(st.settings.mouse);
     extras::set_settings(st.settings.extras);
     // S38 GPU paths: the file's choice becomes [nvn] pool_mirror / pass_barriers unless mpr.ini or the environment set them. The replay
@@ -1738,11 +1749,82 @@ uint64_t act_activations(int act) {
     return st.engine->activations(static_cast<Act>(act));
 }
 
+PromptKeyLabels live_prompt_key_labels() {
+    G& st = g();
+    PromptKeyLabels out;
+    std::lock_guard<std::mutex> lk(st.mu);
+    out.epoch = st.settings_epoch;
+    if (st.key_labels_epoch != st.settings_epoch) {
+        st.key_labels_epoch = st.settings_epoch;
+        // The order the game's prompt atlases are patched in: A, B, X, Y, Minus, Plus, L, R, ZL, ZR, then the two ZL/ZR copies.
+        static const Btn kOrder[12] = {Btn::A, Btn::B, Btn::X, Btn::Y, Btn::Minus, Btn::Plus,
+                                       Btn::L, Btn::R, Btn::ZL, Btn::ZR, Btn::ZL, Btn::ZR};
+        for (int i = 0; i < 12; ++i) {
+            st.key_labels[i][0] = 0;
+            InputId id;
+            // Confirm and cancel name the mouse buttons a PC player looks for; the rest name the key that is bound.
+            const LabelPrefer pref = (i < 2) ? kLabelMouseFirst : kLabelKeyFirst;
+            if (!input_for_button(st.settings, Ctx::Menu, kOrder[i], &id, pref)) continue;
+            const std::string s = kbm_short_label(id);
+            std::snprintf(st.key_labels[i], sizeof st.key_labels[i], "%s", s.c_str());
+        }
+        // The axis prompts: a stick or a d-pad is not a button, so these name the key on each side of the axis. One character per
+        // side keeps the label inside a small badge ("AD", "JL", "ZC"); a side nothing is bound to contributes nothing.
+        static const Act kAxis[4][2] = {
+            {Act::MoveLeft, Act::MoveRight},   // 12: left stick, horizontal
+            {Act::LookLeft, Act::LookRight},   // 13: right stick, horizontal
+            {Act::DpadLeft, Act::DpadRight},   // 14: d-pad, horizontal
+            {Act::DpadUp, Act::DpadDown},      // 15: d-pad, vertical
+        };
+        for (int a = 0; a < 4; ++a) {
+            // The sticks are used in play, the d-pad in menus, and a config can bind them differently per context (that is the point of
+            // [bindings.menu]): ask where the prompt actually appears.
+            const Ctx where = (a < 2) ? Ctx::Play : Ctx::Menu;
+            char side[2] = {0, 0};
+            // The wheel has to be asked for separately: input_for_act() prefers a key, so it would answer A/D and never the wheel.
+            const bool wheel = act_has_wheel_binding(st.settings, where, kAxis[a][0]) ||
+                               act_has_wheel_binding(st.settings, where, kAxis[a][1]);
+            for (int k = 0; k < 2; ++k) {
+                InputId id;
+                if (!input_for_act(st.settings, where, kAxis[a][k], &id)) continue;
+                const std::string s = kbm_short_label(id);
+                side[k] = s.empty() ? 0 : s[0];
+            }
+            // The wheel drives an axis as one control, not as two keys: name it once so the prompt can draw a mouse wheel instead of "WU".
+            std::snprintf(st.key_labels[12 + a], sizeof st.key_labels[12 + a], "%s", wheel ? "WHEEL" : "");
+            if (!wheel) {
+                st.key_labels[12 + a][0] = side[0];
+                st.key_labels[12 + a][1] = side[1];
+                st.key_labels[12 + a][2] = 0;
+            }
+        }
+    }
+    std::memcpy(out.label, st.key_labels, sizeof out.label);
+    st.key_labels_pub.store(out.epoch, std::memory_order_release);
+    return out;
+}
+
+uint64_t live_prompt_key_epoch() { return g().key_labels_pub.load(std::memory_order_acquire); }
+
+void set_external_context(int ctx) {
+    if (ctx <= static_cast<int>(Ctx::All) || ctx >= static_cast<int>(Ctx::kCount)) return;
+    G& st = g();
+    if (!st.engine) return;
+    st.engine->set_context(static_cast<Ctx>(ctx), now_ns());
+}
+
+int external_context() {
+    G& st = g();
+    return st.engine ? static_cast<int>(st.engine->context()) : static_cast<int>(Ctx::Menu);
+}
+
 LivePadConfig live_pad_config() {
     const G& st = g();
     LivePadConfig c;
     c.label_abxy = st.pad_cfg_label_abxy.load(std::memory_order_relaxed);
     c.prompt_style = st.pad_cfg_prompt_style.load(std::memory_order_relaxed);
+    c.prompt_confirm = st.pad_cfg_prompt_confirm.load(std::memory_order_relaxed);
+    c.last_device = static_cast<int>(st.last_dev);
     c.stick_deadzone = st.pad_cfg_ls_dz.load(std::memory_order_relaxed);
     c.right_deadzone = st.pad_cfg_rs_dz.load(std::memory_order_relaxed);
     c.stick_max = st.pad_cfg_stick_max.load(std::memory_order_relaxed);
@@ -1778,6 +1860,10 @@ void frame_boundary_tick() {
     G& st = g();
     if (!st.started) return;
     if (!extras::pace_boundary_due()) return;
+    // One tick per presented frame: pace_boundary_due is true only after a present the last boundary has not seen, which is
+    // what makes the count below a frame count and not a count of calls into this function.
+    st.boundary_frames.fetch_add(1, std::memory_order_relaxed);
+    st.boundary_ns.store(now_ns(), std::memory_order_relaxed);
     extras::LowLatency* ll = extras::lowlat();
     if (extras::pace_in_main()) {
         if (ll) ll->wait_in_flight();
@@ -1788,6 +1874,14 @@ void frame_boundary_tick() {
         ll->sim_begin();
         ll->input_sample();
     }
+}
+
+FrameClock frame_clock() {
+    G& st = g();
+    FrameClock c;
+    c.frames = st.boundary_frames.load(std::memory_order_relaxed);
+    c.ns = st.boundary_ns.load(std::memory_order_relaxed);
+    return c;
 }
 
 Stats stats() {

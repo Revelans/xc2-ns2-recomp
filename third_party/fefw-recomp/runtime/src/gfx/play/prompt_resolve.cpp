@@ -2,7 +2,11 @@
 #include "prompt_resolve.h"
 #include "nxrt/host_device.h"
 
+#include <SDL3/SDL_scancode.h>
+
 #include <cctype>
+#include <string>
+#include <utility>
 #include <vector>
 
 #include "nxrt/game.h"
@@ -110,9 +114,64 @@ const char* icon_asset_uuid(Icon i) { const PromptIcon* p = icon_of(i); return p
 const char* icon_pak_file(Icon i) { const PromptIcon* p = icon_of(i); return p ? p->pak : ""; }
 const char* icon_front_uuid(Icon i) { const PromptIcon* p = icon_of(i); return p ? p->front_uuid : nullptr; }
 
+bool input_for_act(const Settings& s, Ctx ctx, Act act, InputId* out) {
+    if (act == Act::None) return false;
+    const Ctx order[] = {ctx, Ctx::Play, Ctx::Menu, Ctx::Alt, Ctx::Map, Ctx::Inspect, Ctx::All};
+    // Within one context a binding written for that context beats an `all` one that also applies. File order must not decide: a
+    // [bindings.menu] entry would otherwise only win when it happens to be written before the [bindings.all] one, which is exactly
+    // how A/D lost to Z/C.
+    for (int pass = 0; pass < 2; ++pass)
+        for (Ctx c : order)
+            for (int layer = 0; layer < 2; ++layer)
+                for (const Binding& bd : s.bindings) {
+                    if (bd.act != act || !binding_applies(s, bd, c)) continue;
+                    if (layer == 0 ? bd.ctx != c : bd.ctx == c) continue;
+                    if (pass == 0 && bd.in.kind != InKind::Key) continue;
+                    *out = bd.in;
+                    return true;
+                }
+    return false;
+}
+
+bool act_has_wheel_binding(const Settings& s, Ctx ctx, Act act) {
+    if (act == Act::None) return false;
+    const Ctx order[] = {ctx, Ctx::Play, Ctx::Menu, Ctx::Alt, Ctx::Map, Ctx::Inspect, Ctx::All};
+    for (Ctx c : order)
+        for (const Binding& bd : s.bindings)
+            if (bd.act == act && bd.in.kind == InKind::Wheel && binding_applies(s, bd, c)) return true;
+    return false;
+}
+
 std::string kbm_pack_name(const InputId& id) {
     const std::string n = lower_ascii(input_name(id));
     return n.empty() ? std::string() : "kbm/" + n;
+}
+
+std::string kbm_short_label(const InputId& id) {
+    const std::string key = lower_ascii(input_name(id));
+    if (key.empty()) return {};
+    // The names SDL and input_name() produce, cut down to what a badge can show. Only capital letters and digits, so a game that
+    // draws these with a stroke font needs no other shapes.
+    static const std::pair<const char*, const char*> kNames[] = {
+        {"return", "ENT"},     {"keypad enter", "ENT"}, {"space", "SPC"},      {"left shift", "SHF"},  {"right shift", "SHF"},
+        {"tab", "TAB"},        {"backspace", "BSP"},    {"escape", "ESC"},     {"left ctrl", "CTL"},   {"right ctrl", "CTL"},
+        {"left alt", "ALT"},   {"right alt", "ALT"},    {"delete", "DEL"},     {"insert", "INS"},      {"home", "HOM"},
+        {"end", "END"},        {"page up", "PGU"},      {"page down", "PGD"},  {"caps lock", "CAP"},   {"print screen", "PRT"},
+        {"mouse1", "LMB"},     {"mouse2", "MMB"},       {"mouse3", "RMB"},     {"mouse4", "M4"},       {"mouse5", "M5"},
+        {"wheelup", "WUP"},    {"wheeldown", "WDN"},
+    };
+    for (const auto& n : kNames)
+        if (key == n.first) return n.second;
+    if (key.size() == 1 && std::isalnum(static_cast<unsigned char>(key[0]))) return std::string(1, static_cast<char>(std::toupper(key[0])));
+    if (key.size() <= 3 && key[0] == 'f' && key.size() > 1) {   // f1 .. f24
+        bool digits = true;
+        for (size_t i = 1; i < key.size(); ++i) digits &= std::isdigit(static_cast<unsigned char>(key[i])) != 0;
+        if (digits) return "F" + key.substr(1);
+    }
+    std::string out;
+    for (char c : key)
+        if (std::isalnum(static_cast<unsigned char>(c)) && out.size() < 3) out += static_cast<char>(std::toupper(c));
+    return out;
 }
 
 std::string pad_button_name(PromptStyle style, const PadSettings& pad, bool label_abxy, Btn b) {
@@ -120,7 +179,7 @@ std::string pad_button_name(PromptStyle style, const PadSettings& pad, bool labe
     return pad_name(style, pad, label_abxy, b);
 }
 
-bool input_for_button(const Settings& s, Ctx ctx, Btn b, InputId* out) {
+bool input_for_button(const Settings& s, Ctx ctx, Btn b, InputId* out, LabelPrefer prefer) {
     const uint64_t bit = button_bit(b);
     if (!bit) return false;
     // actions that do exactly this button: the named game actions first, the raw btn_ ones last
@@ -134,14 +193,30 @@ bool input_for_button(const Settings& s, Ctx ctx, Btn b, InputId* out) {
         }
     // the current context first, then the others (a menu button is still worth showing while playing)
     const Ctx order[] = {ctx, Ctx::Menu, Ctx::Play, Ctx::Alt, Ctx::Map, Ctx::Inspect, Ctx::All};
-    for (Ctx c : order)
-        for (Act a : cands)
-            for (const Binding& bd : s.bindings)
-                if (bd.act == a && binding_applies(s, bd, c)) {
-                    *out = bd.in;
-                    return true;
-                }
-    return false;
+    // pass 0: a digit key (the number row, where a four-button diamond lands on a keyboard); 1: any other key; 2: anything, mouse
+    // buttons and the wheel included.
+    auto find = [&](int pass) {
+        for (Ctx c : order)
+            for (Act a : cands)
+                for (int layer = 0; layer < 2; ++layer)   // a binding of this context beats an all one (see input_for_act)
+                    for (const Binding& bd : s.bindings) {
+                        if (bd.act != a || !binding_applies(s, bd, c)) continue;
+                        if (layer == 0 ? bd.ctx != c : bd.ctx == c) continue;
+                        const bool key = bd.in.kind == InKind::Key;
+                        const bool digit = key && bd.in.code >= SDL_SCANCODE_1 && bd.in.code <= SDL_SCANCODE_9;
+                        // pass 0 is the most wanted kind for this preference, pass 1 the fallback, pass 2 anything.
+                        if (pass == 0) {
+                            if (prefer == kLabelMouseFirst ? bd.in.kind != InKind::Mouse : !digit) continue;
+                        } else if (pass == 1 && !key && !(prefer == kLabelMouseFirst && bd.in.kind == InKind::Mouse)) {
+                            continue;
+                        }
+                        *out = bd.in;
+                        return true;
+                    }
+        return false;
+    };
+    if (prefer != kLabelFileOrder && (find(0) || find(1))) return true;
+    return find(2);
 }
 
 std::string resolve_icon(const ResolveIn& in, Icon icon) {

@@ -3,6 +3,7 @@
 #pragma once
 #include <cstdint>
 #include <string>
+#include <vector>
 
 namespace xc2::voice {
 
@@ -10,7 +11,7 @@ enum class VoicePriority : uint8_t {
     P0_StoryAndBanter = 0,  // Post-battle banter, field chatter, field skills (always shown)
     P1_Tactical       = 1,  // Break/Topple/Launch/Smash, Special ready, Aggro/LowHP, Heal potion
     P2_AmbientCombat  = 2,  // Praise, heal thanks, encouragement (global cooldown)
-    P3_Blacklist      = 3,  // Pure art names, attack grunts (dropped immediately)
+    P3_Blacklist      = 3,  // Art names and short battle vocalisations (shown at density=full only)
 };
 
 enum class VoiceDensity : uint8_t {
@@ -102,6 +103,19 @@ struct ActiveVoiceCard {
     std::string partner_glyph;
     std::string text_line1;
     std::string text_line2;
+
+    // Lazy word-wrap cache. The renderer owns the glyph metrics, so it wraps the first time a card is
+    // drawn and reuses the result while the text and the available width stay the same. Mutable because
+    // the render state is passed as const; only the render thread ever touches it.
+    struct WrapCache {
+        std::string              src;
+        float                    max_w     = -1.f;
+        size_t                   max_lines = 0;
+        std::vector<std::string> lines;
+    };
+    mutable WrapCache wrap1;
+    mutable WrapCache wrap2;
+
     float       elapsed_sec        = 0.f;
     float       target_duration_sec = 2.0f;
     float       alpha              = 0.f;  // 0..1 eased opacity

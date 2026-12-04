@@ -3,6 +3,7 @@
 #include <SDL3/SDL_keyboard.h>
 #include <SDL3/SDL_scancode.h>
 
+#include <cctype>
 #include <cmath>
 #include <filesystem>
 #include <fstream>
@@ -15,6 +16,7 @@
 #include "nxrt/input_source.h"
 #include "nxrt/render_quality.h"
 #include "play/play_types.h"
+#include "play/prompt_resolve.h"
 #include "test_framework.h"
 NXTEST_GROUP(play_config)
 
@@ -122,7 +124,7 @@ bool same_settings(const Settings& a, const Settings& b) {
           ea.upscale.frame_generation == eb.upscale.frame_generation))
         return false;
     if (!(ea.latency.mode == eb.latency.mode && ea.latency.log_timings == eb.latency.log_timings && ea.latency.frames_ahead == eb.latency.frames_ahead)) return false;
-    if (a.prompts.style != b.prompts.style) return false;
+    if (a.prompts.style != b.prompts.style || a.prompts.confirm != b.prompts.confirm) return false;
     const FpsSettings &fa = a.fps, &fb = b.fps;
     if (!(fa.show == fb.show && fa.key == fb.key && fa.corner == fb.corner && fa.detail == fb.detail && fa.in_screenshots == fb.in_screenshots))
         return false;
@@ -1300,6 +1302,41 @@ NXTEST(prompt_style_bad_value_names_the_key) {
     CHECK(err.find("line 2") != std::string::npos);
 }
 
+// The keyboard style's badge text (issue #134): what a game that draws its own glyphs gets to render, so it must be short, upper
+// case and made only of shapes a stroke font can draw.
+NXTEST(keyboard_short_labels_fit_a_badge) {
+    struct Case {
+        InKind kind;
+        int code;
+        const char* want;
+    };
+    const Case cases[] = {
+        {InKind::Key, SDL_SCANCODE_E, "E"},
+        {InKind::Key, SDL_SCANCODE_W, "W"},
+        {InKind::Key, SDL_SCANCODE_4, "4"},
+        {InKind::Key, SDL_SCANCODE_SPACE, "SPC"},
+        {InKind::Key, SDL_SCANCODE_RETURN, "ENT"},
+        {InKind::Key, SDL_SCANCODE_TAB, "TAB"},
+        {InKind::Key, SDL_SCANCODE_ESCAPE, "ESC"},
+        {InKind::Key, SDL_SCANCODE_BACKSPACE, "BSP"},
+        {InKind::Key, SDL_SCANCODE_LCTRL, "CTL"},
+        {InKind::Key, SDL_SCANCODE_LSHIFT, "SHF"},
+        {InKind::Key, SDL_SCANCODE_F1, "F1"},
+        {InKind::Mouse, 1, "LMB"},
+        {InKind::Mouse, 3, "RMB"},
+        {InKind::Wheel, 1, "WUP"},
+        {InKind::Wheel, -1, "WDN"},
+    };
+    for (const Case& c : cases) {
+        const InputId id{c.kind, c.code};
+        CHECK_EQ(kbm_short_label(id), std::string(c.want));
+        const std::string s = kbm_short_label(id);
+        CHECK(!s.empty() && s.size() <= 3);
+        for (char ch : s) CHECK(std::isupper(static_cast<unsigned char>(ch)) || std::isdigit(static_cast<unsigned char>(ch)));
+    }
+    CHECK_EQ(kbm_short_label(InputId{}), std::string());
+}
+
 NXTEST(prompt_style_round_trip_every_style) {
     for (int i = 0; i < kPromptStyleCount; ++i) {
         Settings s = default_settings();
@@ -1309,6 +1346,100 @@ NXTEST(prompt_style_round_trip_every_style) {
         std::string err;
         REQUIRE_MSG(parse_settings(text, &r, &err), err);
         CHECK(r.prompts.style == s.prompts.style);
+        CHECK(same_settings(s, r));
+        CHECK_EQ(format_settings(r), text);
+    }
+}
+
+// Which binding a prompt names when a button has several (issue #134 follow-up). The settings page appends, so file order is "whatever
+// was bound first" and would hide a number-row diamond added later; the label instead asks for the most readable binding.
+NXTEST(keyboard_label_prefers_a_digit_key) {
+    Settings s = default_settings();
+    s.out[static_cast<int>(Act::BtnA)] = make_out(btn(kBtnA));
+    s.out[static_cast<int>(Act::BtnB)] = make_out(btn(kBtnB));
+    s.bindings.clear();
+    s.bindings.push_back(Binding{key_id(SDL_SCANCODE_E), Ctx::All, Act::BtnA, Trig::Press, 0});
+    s.bindings.push_back(Binding{InputId{InKind::Mouse, 1}, Ctx::All, Act::BtnA, Trig::Press, 0});
+    InputId out;
+    // No digit bound: a key beats the mouse button even though the mouse comes first in the file.
+    REQUIRE(input_for_button(s, Ctx::Menu, Btn::A, &out, kLabelKeyFirst));
+    CHECK(out == key_id(SDL_SCANCODE_E));
+    // The number row lands later in the file and still wins: that is the diamond a player can read.
+    s.bindings.push_back(Binding{key_id(SDL_SCANCODE_1), Ctx::All, Act::BtnA, Trig::Press, 0});
+    REQUIRE(input_for_button(s, Ctx::Menu, Btn::A, &out, kLabelKeyFirst));
+    CHECK(out == key_id(SDL_SCANCODE_1));
+    // Without the preference the file order decides, so the icon pack path is unchanged.
+    REQUIRE(input_for_button(s, Ctx::Menu, Btn::A, &out, kLabelFileOrder));
+    CHECK(out == key_id(SDL_SCANCODE_E));
+    // A button bound only to the mouse still answers with the mouse.
+    s.bindings.clear();
+    s.bindings.push_back(Binding{InputId{InKind::Mouse, 3}, Ctx::All, Act::BtnB, Trig::Press, 0});
+    REQUIRE(input_for_button(s, Ctx::Menu, Btn::B, &out, kLabelKeyFirst));
+    CHECK(out == (InputId{InKind::Mouse, 3}));
+    // Nothing bound at all: no label, the game keeps its own icon.
+    CHECK(!input_for_button(s, Ctx::Menu, Btn::X, &out, kLabelKeyFirst));
+}
+
+NXTEST(confirm_button_default_is_south) {
+    Settings s;
+    CHECK(s.prompts.confirm == ConfirmButton::South);
+    CHECK(default_settings().prompts.confirm == ConfirmButton::South);
+}
+
+NXTEST(confirm_button_names_and_aliases) {
+    const char* names[] = {"south", "east"};
+    for (int i = 0; i < kConfirmButtonCount; ++i) {
+        const ConfirmButton c = static_cast<ConfirmButton>(i);
+        CHECK(std::string(confirm_button_name(c)) == names[i]);
+        ConfirmButton back = ConfirmButton::South;
+        REQUIRE_MSG(parse_confirm_button(names[i], &back), names[i]);
+        CHECK(back == c);
+    }
+    ConfirmButton c = ConfirmButton::South;
+    REQUIRE(parse_confirm_button("EAST", &c));
+    CHECK(c == ConfirmButton::East);
+    REQUIRE(parse_confirm_button("circle", &c));
+    CHECK(c == ConfirmButton::East);
+    REQUIRE(parse_confirm_button("o", &c));
+    CHECK(c == ConfirmButton::East);
+    REQUIRE(parse_confirm_button("cross", &c));
+    CHECK(c == ConfirmButton::South);
+    REQUIRE(parse_confirm_button("bottom", &c));
+    CHECK(c == ConfirmButton::South);
+    CHECK(!parse_confirm_button("north", &c));
+    CHECK(!parse_confirm_button("", &c));
+}
+
+NXTEST(confirm_button_parses_and_round_trips) {
+    Settings s;
+    std::string err;
+    REQUIRE_MSG(parse_settings("[prompts]\nconfirm = east\n", &s, &err), err);
+    CHECK(s.prompts.confirm == ConfirmButton::East);
+    const std::string text = format_settings(s);
+    CHECK(text.find("confirm = east") != std::string::npos);
+    Settings r;
+    REQUIRE_MSG(parse_settings(text, &r, &err), err);
+    CHECK(r.prompts.confirm == ConfirmButton::East);
+    CHECK(same_settings(s, r));
+    CHECK_EQ(format_settings(r), text);
+}
+
+NXTEST(confirm_button_rejects_unknown_value) {
+    Settings s;
+    std::string err;
+    CHECK(!parse_settings("[prompts]\nconfirm = north\n", &s, &err));
+    CHECK(err.find("confirm") != std::string::npos);
+}
+
+NXTEST(confirm_button_round_trip_every_value) {
+    for (int i = 0; i < kConfirmButtonCount; ++i) {
+        Settings s = default_settings();
+        s.prompts.confirm = static_cast<ConfirmButton>(i);
+        const std::string text = format_settings(s);
+        Settings r;
+        std::string err;
+        REQUIRE_MSG(parse_settings(text, &r, &err), err);
+        CHECK(r.prompts.confirm == s.prompts.confirm);
         CHECK(same_settings(s, r));
         CHECK_EQ(format_settings(r), text);
     }

@@ -8,7 +8,7 @@ This directory is a **modified fork** of `Goldoire/fefw-recomp` (the original Gi
 | licence | GPL-3.0-or-later (see [LICENSE](LICENSE) and [LEGAL.md](LEGAL.md)) |
 | fork base commit in this repository | `6f1d964` (2026-11-12, baseline: 26 rounds of XC2 NS2 recomp) |
 | unused upstream directory | `third_party/fefw-recomp/launcher/` is kept strictly as an upstream reference snapshot and is **deprecated/unused** — the active XC2 launcher lives in the repository root `launcher/` |
-| files changed since the base | 208 |
+| files changed since the base | 228 |
 | generated from | `git diff --name-only 6f1d964..HEAD -- third_party/fefw-recomp` |
 
 > **Why this file and not per-file headers.** GPL-3.0 section 5(a) requires the work to carry prominent notices
@@ -21,6 +21,10 @@ This directory is a **modified fork** of `Goldoire/fefw-recomp` (the original Gi
 
 | `file` | date | change |
 |---|---|---|
+| `runtime/docs/CONFIG.md` | 2026-12-03 | regenerated from `config/keys.tsv`: new `[xc2] voice_max_lines` row (word-wrap budget for subtitle cards and the bottom dialogue bar). |
+| `runtime/src/gfx/nvn/nvn_replay.cpp` | 2026-12-03 | in `set_viewports_and_scissors()`, translate already-16:9-space UI sub-viewports and matching sub-scissors by `uw_pad_x` / `uw_pad_y` without multiplying by `uw_sx` / `uw_sy` (fixes #169 minimap terrain/icon displacement and horizontal squashing in 21:9), while keeping fullscreen UI viewports/scissors centered and scaled to the 16:9 box. |
+| `runtime/include/nxrt/platform.h` + `runtime/src/gfx/platform.cpp` | 2026-12-03 | add `window_title()`: the last title set on the window is remembered (`create_window` records `WindowDesc::title`, `set_window_title` records every later one) so the overlay can put a temporary progress note in the title bar and restore the game's name afterwards. |
+| `runtime/src/gfx/overlay.cpp` + `runtime/docs/CONFIG.md` | 2026-12-03 | the shader-preparation progress moves to the window title bar by default (issue #161): new `[nvn] compile_note_title` (default on) sets `<game title> - Preparing Shaders (N left)` while the background shader queue is non-empty and restores the name when it empties; the bottom-of-screen note (`[nvn] compile_note`) now defaults off. |
 | `runtime/src/gfx/nvn/nvn_gpu_texture.cpp` + `runtime/tests/gfx/test_nvn_texgpu.cpp` | 2026-12-03 | keep all power-of-two render targets (`(w & (w - 1)) == 0 && (h & (h - 1)) == 0`, not only square `w == h`) at `1.0x` scale in `compute_attachment_scale()` and add regression coverage in `gfx_nvn_texgpu`; prevents rectangular power-of-two LUTs such as XC2's `512x256` toon ramp targets (`t158`/`t159`) from scaling to non-integer dimensions (e.g. `683x341` at `1.333x` Quality) where the rightmost column (`x=682`, `u=1.0`) stayed unwritten `[0,0,0]` and turned `NdotL == 1.0` character hair/skin highlights into pitch-black ovals/slits (issue #115). |
 | `runtime/src/gfx/nvn/nvn_replay.cpp` | 2026-12-02 | copy small (`1x1`) CPU-accessible uncompressed colour render targets back to their guest pool storage (`t->mem`) at end-of-submission via a 2 KiB `MemoryUse::Readback` ring + `defer_destroy` + `invalidate_buffer()`, with zero GPU stalls; fixes games on unified Switch memory (XC2's ping-pong `1x1 R16F` auto-exposure luminance targets `143`/`144`) that read `t->mem` directly on the CPU without calling `nvnTextureReadTexels` / `nvnTextureInvalidateTexels` (issues #149, #168). |
 | `runtime/src/gfx/extras/lowlat.cpp` | 2026-12-02 | guard `vkLatencySleepNV`, `vkSetLatencyMarkerNV`, `vkGetLatencyTimingsNV`, and `vkAntiLagUpdateAMD` with `dev->device_lost()` and hold `queue_mutex` + `mu` across swapchain handle reads/calls (strictly in `queue -> mu` order) so swapchain recreation cannot race with `sim_begin()` / `marker()` / `poll_reports()` and a lost device disables Reflex instead of hanging `thread main` inside `nvoglv64.dll` (issue #128). |
@@ -395,3 +399,40 @@ git log --oneline 6f1d964..HEAD -- third_party/fefw-recomp
   - `runtime/src/gfx/play/play_ui.cpp`: F1 > Gameplay "Save backups" toggle, writes `[fs] save_backups`, live.
   - `runtime/tests/test_svc_save_backup.cpp`: folder names and scope, keep policy, dated folders that mirror the save folder with the save byte-identical to a volume without backups, restoring by copying a folder back, a failing backup, a backup folder inside the save, deletions, a leftover partial folder, and an optional run on a copy of a real save folder (`NXRT_TEST_REAL_SAVE`).
   - `runtime/docs/CONFIG.md`: `[fs] save_backups`, `save_backups_recent`, `save_backups_days`, generated from `config/keys.tsv`.
+
+- **2026-12-03 (`[prompts] confirm`: which button confirms on a pad that is not a Switch pad; issue #146):**
+  - `runtime/src/gfx/play/{play_types.h,play_types.cpp,play_config.cpp,play_ui.cpp}`, `runtime/include/nxrt/play.h`, `runtime/src/gfx/play/play.cpp`: new `[prompts] confirm = south | east` (`ConfirmButton`). `south` is the Xbox A / PlayStation Cross and the behaviour every build had; `east` is the Xbox B / PlayStation Circle of the Japanese convention. The value is published live through `live_pad_config()` (`prompt_confirm`) and offered in the F1 Controls page (hidden for the Switch style, where the diamond is the console's own). The pad mapping and the on-screen glyphs both read the one flag, so a prompt always names the button that works; the battle arts diamond and QTE stay positional either way.
+  - `runtime/tests/gfx/test_play_config.cpp`: names and aliases (`a`, `cross`, `circle`, `o`, ...), a rejected value that names the key, a settings round trip, and every value round-tripped through `format_settings`.
+
+- **2026-12-03 (keyboard and mouse button prompts; issue #134):**
+  - `runtime/src/gfx/play/prompt_resolve.{h,cpp}`: `kbm_short_label()` returns a three-character upper-case label for a bound input ("E", "SPC", "ENT", "CTL", "LMB", "RMB", "WUP", "WDN", "F1"), for a game that draws its own prompt glyphs with a stroke font instead of the icon pack.
+  - `runtime/include/nxrt/play.h`, `runtime/src/gfx/play/play.cpp`: `live_prompt_key_labels()` publishes the label of the input bound to each of the twelve prompt slots (A, B, X, Y, Minus, Plus, L, R, ZL, ZR and the two ZL/ZR copies) together with the settings epoch it was computed for, so a game can repaint on a rebind. `LivePadConfig` gains `last_device`, so an `auto` prompt style can follow the device used last.
+  - `runtime/src/gfx/play/play_ui.cpp`: the F1 Controls prompt selector gains "Keyboard & Mouse" (five entries) and the confirm-button row is hidden for that style.
+  - `runtime/tests/gfx/test_play_config.cpp`: `keyboard_short_labels_fit_a_badge` pins the label vocabulary (one to three capital letters or digits, never empty) for keys, mouse buttons and the wheel.
+
+- **2026-12-03 (prompt label stability and a lock-free label epoch):**
+  - `runtime/src/gfx/play/prompt_resolve.{h,cpp}`: `input_for_button()` gains `prefer_key` (default false, so the icon pack path is unchanged). A prompt that names a key is stable and unambiguous; with a mouse button also bound to the same Switch button, the label used to flip between the two depending on which binding came first in the file.
+  - `runtime/include/nxrt/play.h`, `runtime/src/gfx/play/play.cpp`: `live_prompt_key_epoch()` publishes the label epoch as a lock-free atomic, so a caller that caches the labels does not take the play layer's state lock on every frame.
+  - `runtime/src/gfx/play/prompt_resolve.cpp`: with `prefer_key`, a digit key wins over any other binding, then any key, then the mouse. The settings page appends a new binding to the end of the file, so "first in the file" would hide a number-row diamond the player adds later; the number row is where a four-button diamond naturally lands on a keyboard.
+  - `runtime/tests/gfx/test_play_config.cpp`: `keyboard_label_prefers_a_digit_key` covers the digit-over-letter, key-over-mouse and mouse-only cases, and that the default (icon pack) path still follows file order.
+
+- **2026-12-03 (axis prompts: a stick and a d-pad are not buttons):**
+  - `runtime/src/gfx/play/prompt_resolve.{h,cpp}`: `input_for_act()` answers the input bound to an action (a key first, then the mouse), which is what a prompt for an axis needs - `input_for_button()` only knows buttons, and a stick or a d-pad has none.
+  - `runtime/include/nxrt/play.h`, `runtime/src/gfx/play/play.cpp`: `PromptKeyLabels::label` grows to sixteen entries. 12..15 are the axis prompts, written as one character per side ("AD", "JL", "ZC"): the left stick's horizontal pair, the right stick's, the d-pad's horizontal pair and its vertical pair.
+
+- **2026-12-03 (a wheel notch is a tap, not a hold):**
+  - `runtime/src/gfx/play/play_engine.cpp`: a wheel notch held its bound action for the whole `[timing] pulse_ms` (80 by default). Two notches a few tens of milliseconds apart therefore left the button pressed throughout, the game saw one long press and fell back to its own key repeat, and the wheel read as sticky. A notch now pulses for at most 40 ms: long enough to survive a 60 Hz frame, short enough that a release falls between two notches at a normal scroll rate.
+
+- **2026-12-03 (which binding a prompt names, and mouse glyphs):**
+  - `runtime/src/gfx/play/prompt_resolve.{h,cpp}`: `input_for_button()` takes a `LabelPrefer` instead of `prefer_key`: file order (the icon pack path, unchanged), key first (a digit key, then any key, then the mouse), or mouse first (a mouse button, then the same). The confirm/cancel pair uses mouse first, because a PC player looks for a left and a right mouse button there rather than a letter.
+  - `runtime/src/gfx/play/play.cpp`: slots A and B ask with `kLabelMouseFirst`; the rest keep `kLabelKeyFirst`.
+
+- **2026-12-03 (external binding context for a game without a frame hook):**
+  - `runtime/include/nxrt/play.h`, `runtime/src/gfx/play/play.cpp`: `set_external_context(int)` / `external_context()`. Play mode normally picks the binding context once per frame from `GamePlay::frame_update`, a hook a game without a per-frame site does not have; such a game can now report it itself once per rendered frame. Nothing else changes: a binding of the given context applies, an `all` binding still applies unless the same input has a binding of that context.
+
+- **2026-12-03 (BC7 preset per patch call; prompt atlases stop using the photographic one):**
+  - `runtime/include/nxrt/tex_patch.h`, `runtime/src/gfx/nvn/nvn_tex_patch.cpp`: `texture_patch_rgba()` takes an optional `bc7_quality` (bc7e preset, -1 = the library default 5 "veryslow"). Procedurally drawn art does not need the preset meant for photographs: measured on a 64x64 badge, one cell encodes in 6.86 ms at preset 5 and 1.61 ms at preset 2, and a full twelve-cell 512x256 atlas was the 160 ms hitch when a game switched its prompt style. Existing callers keep the default.
+
+- **2026-12-03 (a frame clock for a game that drives its own frame boundary; issue #69):**
+  - `runtime/include/nxrt/play.h`, `runtime/src/gfx/play/play.cpp`: new `frame_clock()` returns `{frames, ns}`, counted inside `frame_boundary_tick()`. `Stats::frames` counts Update hook calls, and a game that names no `GamePlay::frame_update` - the case `StartOptions::external_frame_boundary` exists for - makes none, so the only frame counter play mode published never moved for exactly the games that drive the boundary themselves. A caller that needed a frame period therefore measured nothing and fell back to a fixed 60 Hz (XC2's mouse camera did). The tick is counted after `pace_boundary_due()`, which is true only once per present: that is what makes the pair a frame count rather than a count of calls into the function. Measured on a 25 s scripted XC2 run: 53 frames in 2.02 s (38.10 ms, the boot's shader compiles) and 449 frames in 8.01 s (17.84 ms, 56.0 fps) once they finish.
+

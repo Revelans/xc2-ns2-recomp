@@ -489,6 +489,12 @@ struct Overlay::Impl {
     int note_peak = 0;
     bool note_visible(double now_s);
     void draw_note(const FrameInfo& f);
+    // The same progress in the window title ([nvn] compile_note_title, on by default): the bottom note is opt-in.
+    bool title_note_read = false;
+    bool title_note_enabled = true;
+    std::string title_base;      // the window title before the first progress update
+    std::string title_shown;     // the title this class last set
+    void update_title_note();
 
     // The on-screen keyboard (services_api.h swkbdui). kb_mu guards the question and its text: key events edit it on the game's main thread,
     // the pad and the mouse in draw() on the presenting thread. Lock order: mu (ImGui), then kb_mu, then the swkbdui question's own lock.
@@ -1945,7 +1951,7 @@ void Overlay::Impl::draw_counter(const FrameInfo& f, double now_s) {
 bool Overlay::Impl::note_visible(double now_s) {
     if (!note_read) {
         note_read = true;
-        note_enabled = nxrt::config_get_bool("nvn", "compile_note", true);
+        note_enabled = nxrt::config_get_bool("nvn", "compile_note", false);   // opt-in: the window title carries it by default
     }
     const int pending = shader_backlog();
     if (!note_enabled) return false;
@@ -1977,8 +1983,31 @@ void Overlay::Impl::draw_note(const FrameInfo& f) {
     dl->AddText(font, size, ImVec2(x0 + pad, y0 + pad), IM_COL32(255, 255, 255, 220), text);
 }
 
+void Overlay::Impl::update_title_note() {
+    if (!title_note_read) {
+        title_note_read = true;
+        title_note_enabled = nxrt::config_get_bool("nvn", "compile_note_title", true);
+    }
+    if (!title_note_enabled) return;
+    if (title_base.empty()) {
+        title_base = nxrt::platform::window_title();
+        if (title_base.empty()) return;   // no window yet: try again next frame
+    }
+    const int pending = shader_backlog();
+    std::string want = title_base;
+    if (pending > 0) {
+        char buf[256];
+        std::snprintf(buf, sizeof buf, "%s - Preparing Shaders (%d left)", title_base.c_str(), pending);
+        want = buf;
+    }
+    if (want == title_shown) return;
+    nxrt::platform::set_window_title(want.c_str());
+    title_shown = want;
+}
+
 void Overlay::draw(const FrameInfo& f) {
     Impl& s = *impl_;
+    s.update_title_note();
     if (s.want_hide.exchange(false)) set_visible(false);   // the menu asked to close during the last frame (mu is not held here)
     if (s.want_picker_close.exchange(false) && s.picker_open.load(std::memory_order_relaxed)) toggle_picker();
     const bool p_open = s.picker_open.load(std::memory_order_relaxed);
