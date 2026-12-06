@@ -255,9 +255,17 @@ void main() {
         return;
     }
 
+    vec4 etc = textureLod(u_gbuf_etc, uv, 0.0);
+    vec2 nom_rg = textureLod(u_gbuf_nom, uv, 0.0).rg;
+    uint mat_id = uint(etc.a * 255.0 + 0.1) & 3u;
+    if (mat_id == 0u || (nom_rg.x + nom_rg.y) < 0.002) {
+        imageStore(u_gi_raw, hp, vec4(0.0, 0.0, 0.0, 1.0));
+        return;
+    }
+
     vec3 view_pos = uv_to_view(uv, center_z);
     vec3 view_dir = normalize(-view_pos);
-    vec3 normal_vs = unpack_normal(textureLod(u_gbuf_nom, uv, 0.0).rg);
+    vec3 normal_vs = unpack_normal(nom_rg);
 
     float radius = max(pc.params0.x, 0.1);
     float screen_radius_px = (radius / max(center_z * pc.proj_xy.x, 0.01)) * 0.5 * pc.dims.x;
@@ -340,11 +348,9 @@ void main() {
 
             float h_angle = acos(clamp(c_horizon, -1.0, 1.0));
             if (side == 0) {
-                h_angle = min(h_angle, n_angle + PI * 0.5);
-                h1 = h_angle;
+                h1 = n_angle + clamp(h_angle - n_angle, -PI * 0.5, PI * 0.5);
             } else {
-                h_angle = min(-h_angle, n_angle - PI * 0.5);
-                h0 = h_angle;
+                h0 = n_angle + clamp(-h_angle - n_angle, -PI * 0.5, PI * 0.5);
             }
         }
 
@@ -355,7 +361,7 @@ void main() {
     }
 
     float ao = clamp(vis_sum / float(kSlices), 0.0, 1.0);
-    float dist_fade = 1.0 - smoothstep(350.0, 1400.0, center_z);
+    float dist_fade = (1.0 - smoothstep(350.0, 1400.0, center_z)) * smoothstep(1.5, 4.5, screen_radius_px);
     ao = mix(1.0, ao, dist_fade);
     vec3 gi_rgb = do_gi ? (gi_sum * (2.2 / float(kSlices)) * dist_fade) : vec3(0.0);
     imageStore(u_gi_raw, hp, vec4(gi_rgb, ao));
@@ -415,6 +421,12 @@ void main() {
     vec2 uv = (vec2(hp) + 0.5) * pc.dims.zw;
     float center_z = textureLod(u_lin_depth, uv, 0.0).r;
     if (center_z <= 0.01 || center_z > 1500.0) {
+        imageStore(u_shadow_raw, hp, vec4(1.0, 0.0, 0.0, 0.0));
+        return;
+    }
+
+    uint mat_id = uint(textureLod(u_gbuf_etc, uv, 0.0).a * 255.0 + 0.1) & 3u;
+    if (mat_id == 0u) {
         imageStore(u_shadow_raw, hp, vec4(1.0, 0.0, 0.0, 0.0));
         return;
     }
@@ -931,6 +943,10 @@ void main() {
 
     uint flags = uint(getc.a * 255.0 + 0.1);
     uint mat_id = flags & 3u;
+    if (mat_id == 0u && dbg != 11 && dbg != 12) {
+        imageStore(u_out, p, scene);
+        return;
+    }
     bool is_clay = (dbg == 13);
     bool is_relink = (ubo.cfg5.w > 0.5) && !is_clay;
     float char_scale = (mat_id == 2u) ? clamp(1.0 - ubo.cfg0.z, 0.0, 1.0) : 1.0;
