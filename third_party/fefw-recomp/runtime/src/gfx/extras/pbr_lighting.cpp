@@ -1364,7 +1364,7 @@ VkImageView pbr_evaluate(void* gfx_device, VkCommandBuffer cb,
     ubo.cfg7[2] = std::clamp(cfg.relink_rough_floor, 0.04f, 0.75f);
     ubo.cfg7[3] = std::clamp(cfg.relink_metal_boost, 0.5f, 2.5f);
     ubo.cfg8[0] = std::clamp(cfg.relink_foliage_sss, 0.0f, 1.5f);
-    ubo.cfg8[1] = std::clamp(cfg.relink_black_lift, 0.0f, 0.05f);
+    ubo.cfg8[1] = std::clamp(cfg.relink_black_lift, 0.0f, 0.01f);
     ubo.cfg8[2] = 0.0f;
     ubo.cfg8[3] = 0.0f;
 

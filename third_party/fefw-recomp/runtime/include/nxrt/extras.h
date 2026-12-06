@@ -227,7 +227,7 @@ struct PbrLightingLive {
     float relink_rough_floor = 0.38f;
     float relink_metal_boost = 1.40f;
     float relink_foliage_sss = 0.55f;
-    float relink_black_lift = 0.008f;
+    float relink_black_lift = 0.0f;
 };
 PbrLightingLive pbr_lighting_live();
 void set_pbr_lighting_live(const PbrLightingLive& s);

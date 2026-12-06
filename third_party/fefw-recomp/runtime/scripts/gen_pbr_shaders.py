@@ -979,14 +979,17 @@ void main() {
     float est_lit = clamp(raw_scene_luma / raw_albedo_luma, 0.0, 2.0);
     vec3 out_rgb = is_clay ? vec3(0.42 * clamp(est_lit, 0.15, 1.35)) : scene.rgb;
 
+    vec3 sky_tint_src = mix(zen, hor, 0.35) + vec3(0.04, 0.08, 0.20);
+    vec3 cool_hue = sky_tint_src / max(dot(sky_tint_src, luma_w), 1e-4);
+    cool_hue = clamp(cool_hue, vec3(0.72), vec3(1.28));
+
     // 1) Multi-bounce XeGTAO & Screen-Space Contact Shadows
     if (ubo.cfg1.y > 0.5 && ubo.cfg0.x > 0.001) {
         float ao_char = (is_relink && mat_id == 2u) ? (char_scale * 0.25) : char_scale;
         float eff_ao = mix(1.0, ao, clamp(ubo.cfg0.x * ao_char, 0.0, 1.0));
         vec3 mb_ao = multi_bounce_ao(is_clay ? vec3(0.5) : gcol.rgb, eff_ao);
         if (is_relink && ubo.cfg6.x > 0.001) {
-            vec3 ao_cool = normalize(mix(zen, hor, 0.35) + vec3(0.08, 0.12, 0.22)) * 1.25;
-            vec3 tinted_ao = mix(mb_ao, mix(mb_ao, ao_cool * max(eff_ao, 0.35), 1.0 - eff_ao), clamp(ubo.cfg6.x, 0.0, 1.0));
+            vec3 tinted_ao = mix(mb_ao, mb_ao * cool_hue, clamp((1.0 - eff_ao) * ubo.cfg6.x, 0.0, 1.0));
             out_rgb *= tinted_ao;
         } else {
             out_rgb *= mb_ao;
@@ -1009,8 +1012,7 @@ void main() {
     if (is_relink && (ubo.cfg6.y > 0.001 || abs(ubo.cfg6.z - 1.0) > 0.005)) {
         float lit_cs = est_lit * mix(1.0, cs, 0.5);
         float shadow_w = (1.0 - smoothstep(0.18, 0.78, lit_cs)) * ((mat_id == 2u) ? 0.65 : 1.0);
-        vec3 cool_shadow = normalize(mix(zen, hor, 0.45) + vec3(0.06, 0.10, 0.20)) * 1.18;
-        out_rgb *= mix(vec3(1.0), cool_shadow, clamp(shadow_w * ubo.cfg6.y * 0.55, 0.0, 0.65));
+        out_rgb *= mix(vec3(1.0), cool_hue, clamp(shadow_w * ubo.cfg6.y * 0.45, 0.0, 0.50));
         float sh_luma = dot(max(out_rgb, vec3(0.0)), luma_w);
         out_rgb = max(mix(vec3(sh_luma), out_rgb, mix(1.0, ubo.cfg6.z, shadow_w)), vec3(0.0));
     }
@@ -1137,7 +1139,7 @@ void main() {
 
     if (is_relink && ubo.cfg8.y > 0.0001) {
         float out_luma = dot(max(out_rgb, vec3(0.0)), luma_w);
-        out_rgb = max(out_rgb, vec3(0.0)) + vec3(ubo.cfg8.y) * vec3(0.92, 0.95, 1.08) * (1.0 - smoothstep(0.0, 0.25, out_luma));
+        out_rgb = max(out_rgb, vec3(0.0)) + vec3(ubo.cfg8.y) * vec3(0.92, 0.95, 1.08) * (1.0 - smoothstep(0.0, 0.04, out_luma));
     }
 
     imageStore(u_out, p, vec4(max(out_rgb, vec3(0.0)), scene.a));

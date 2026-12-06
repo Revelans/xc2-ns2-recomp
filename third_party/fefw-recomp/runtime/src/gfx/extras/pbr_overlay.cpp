@@ -145,7 +145,7 @@ PbrLightingLive clamped_pbr(PbrLightingLive s) {
     s.relink_rough_floor = std::clamp(s.relink_rough_floor, 0.04f, 0.75f);
     s.relink_metal_boost = std::clamp(s.relink_metal_boost, 0.5f, 2.5f);
     s.relink_foliage_sss = std::clamp(s.relink_foliage_sss, 0.0f, 1.5f);
-    s.relink_black_lift = std::clamp(s.relink_black_lift, 0.0f, 0.05f);
+    s.relink_black_lift = std::clamp(s.relink_black_lift, 0.0f, 0.01f);
     return s;
 }
 
@@ -491,10 +491,10 @@ PbrLightingLive make_relink_preset() {
     s.skylight_strength = 0.35f;
     s.shadow_contrast = 0.15f;
     s.atmo_enable = true;
-    s.atmo_strength = 0.50f;
+    s.atmo_strength = 0.22f;
     s.atmo_density = 0.65f;
-    s.atmo_sun_halo = 0.85f;
-    s.atmo_start_dist = 50.0f;
+    s.atmo_sun_halo = 0.55f;
+    s.atmo_start_dist = 70.0f;
     s.relink_ao_tint = 0.65f;
     s.relink_shadow_tint = 0.45f;
     s.relink_shadow_sat = 1.18f;
@@ -504,7 +504,7 @@ PbrLightingLive make_relink_preset() {
     s.relink_rough_floor = 0.38f;
     s.relink_metal_boost = 1.40f;
     s.relink_foliage_sss = 0.55f;
-    s.relink_black_lift = 0.008f;
+    s.relink_black_lift = 0.0f;
     return s;
 }
 
@@ -514,15 +514,15 @@ PbrLightingLive make_relink_daylight_preset() {
     s.ssgi_strength = 0.70f;
     s.ssgi_saturation = 1.20f;
     s.ibl_strength = 0.95f;
-    s.atmo_strength = 0.62f;
-    s.atmo_sun_halo = 1.05f;
+    s.atmo_strength = 0.32f;
+    s.atmo_sun_halo = 0.75f;
     s.relink_ao_tint = 0.75f;
     s.relink_shadow_tint = 0.55f;
     s.relink_shadow_sat = 1.24f;
     s.relink_terminator_sss = 0.68f;
     s.relink_rim_strength = 0.78f;
     s.relink_foliage_sss = 0.75f;
-    s.relink_black_lift = 0.012f;
+    s.relink_black_lift = 0.001f;
     return s;
 }
 
@@ -762,7 +762,7 @@ void pbr_overlay_draw(bool* open, uint32_t viewport_w, uint32_t viewport_h, floa
                     if (ue_slider("rl_rough_fl", "非金属粗糙度下限", &pbr.relink_rough_floor, 0.04f, 0.75f, 0.38f, "%.2f")) changed = true;
                     if (ue_slider("rl_metal", "脆金属镜面/IBL 增益", &pbr.relink_metal_boost, 0.50f, 2.50f, 1.40f, "%.2f")) changed = true;
                     if (ue_slider("rl_foliage", "植被逆光透射 (Mat=3)", &pbr.relink_foliage_sss, 0.0f, 1.50f, 0.55f, "%.2f")) changed = true;
-                    if (ue_slider("rl_black", "插画空气感黑位抬升", &pbr.relink_black_lift, 0.0f, 0.050f, 0.008f, "%.3f")) changed = true;
+                    if (ue_slider("rl_black", "插画空气感黑位抬升", &pbr.relink_black_lift, 0.0f, 0.010f, 0.0f, "%.4f")) changed = true;
                 }
             }
 
