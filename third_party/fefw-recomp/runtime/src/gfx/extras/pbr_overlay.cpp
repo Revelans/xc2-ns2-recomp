@@ -108,7 +108,7 @@ bool parse_json_float(const std::string& json, const char* key, float& out) {
 }
 
 PbrLightingLive clamped_pbr(PbrLightingLive s) {
-    s.debug_view = std::clamp(s.debug_view, 0, 14);
+    s.debug_view = std::clamp(s.debug_view, 0, 15);
     s.gtao_strength = std::clamp(s.gtao_strength, 0.0f, 2.0f);
     s.gtao_radius = std::clamp(s.gtao_radius, 0.2f, 4.0f);
     s.contact_shadows_strength = std::clamp(s.contact_shadows_strength, 0.0f, 1.0f);
@@ -744,7 +744,8 @@ void pbr_overlay_draw(bool* open, uint32_t viewport_w, uint32_t viewport_h, floa
             "11 Sky IBL + 探针色卡",
             "12 大气散射与空气透视",
             "13 灰模校准 (Clay)",
-            "14 全光源诊断 (Lights)"
+            "14 全光源诊断 (Lights)",
+            "15 阴影遮罩 (ShadowMask)"
         };
         {
             const float orig_x = ImGui::GetCursorPosX();

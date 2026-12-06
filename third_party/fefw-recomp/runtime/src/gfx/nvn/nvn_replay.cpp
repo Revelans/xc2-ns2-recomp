@@ -3006,9 +3006,12 @@ Ref<Texture> g_tsr_depth;                   // temporal upscaling: the depth tar
 Ref<Texture> g_scene_depth;                 // latest 3D G-buffer depth target for read-only overlay occlusion (nav ribbon)
 int g_scene_depth_mode = 0;                 // 0=fwd [0,1], 1=rev [0,1], 2=fwd [-1,1], 3=rev [-1,1]
 Ref<Texture> g_pbr_col, g_pbr_etc, g_pbr_nom, g_pbr_depth;
+Ref<Texture> g_pbr_shadow_mask;
 int g_pbr_depth_mode = 0;
 bool g_pbr_gbuf_seen = false;
 bool g_pbr_gbuf_captured = false;
+bool g_pbr_shadow_mask_seen = false;
+bool g_pbr_shadow_mask_captured = false;
 uint32_t g_pbr_frame = 0;
 uint32_t g_pbr_gbuf_draws = 0;
 uint32_t g_pbr_gbuf_draws_after = 0;
@@ -4890,6 +4893,29 @@ void pbr_capture_now(const char* trigger) {
     g_pbr_gbuf_captured = true;
 }
 
+void pbr_capture_shadow_mask_now(const char* trigger) {
+    if (!g_pbr_shadow_mask_seen || g_pbr_shadow_mask_captured) return;
+    if (g_pbr_gbuf_seen && !g_pbr_gbuf_captured) pbr_capture_now("before_shadow_mask");
+    Texture* sm = g_pbr_shadow_mask.get();
+    if (!sm || !tex_gpu(sm) || !tex_copy_source_ok(sm)) return;
+    const VkExtent3D se = tex_image_extent(sm, 0);
+    if (se.width < 16 || se.height < 16) return;
+    end_pass();
+    tex_ensure_current(sm, *F);
+    tex_transition(sm, *F, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+    extras::pbr_capture_shadow_mask(&device(), F->cb,
+                                    tex_image(sm), tex_vk_format(sm),
+                                    VkExtent2D{se.width, se.height});
+    g_dirty = kAllDirty;
+    g_pbr_shadow_mask_captured = true;
+    static bool s_logged_sm = false;
+    if (!s_logged_sm) {
+        s_logged_sm = true;
+        NXLOG_I(kTag, "pbr: captured SunShadowMask t%u (%ux%u fmt=%d trigger=%s)",
+                sm->id, se.width, se.height, static_cast<int>(tex_vk_format(sm)), trigger ? trigger : "-");
+    }
+}
+
 // The tone-map draw with a temporal mode: the largest 2D colour input is the HDR scene; the SDK's result (target size) replaces it for this draw.
 void temporal_for_draw(const ProgLayout& pl, Texture* pbr_tex = nullptr, VkImageView pbr_view = VK_NULL_HANDLE, VkImage pbr_img = VK_NULL_HANDLE) {
     ++g_tsr_frame;                                                        // one tone-map draw per frame: the next frame's jitter phase
@@ -4990,6 +5016,9 @@ void scene_upscale_for_draw(const ProgLayout& pl) {
         if (g_pbr_gbuf_seen && !g_pbr_gbuf_captured) {
             pbr_capture_now("tonemap");
         }
+        if (g_pbr_shadow_mask_seen && !g_pbr_shadow_mask_captured) {
+            pbr_capture_shadow_mask_now("tonemap");
+        }
         if (!g_pbr_gbuf_captured) {
             extras::pbr_note_diag_skip("tm_no_gbuf");
         } else {
@@ -5036,8 +5065,11 @@ void scene_upscale_for_draw(const ProgLayout& pl) {
             }
         }
     }
+    g_pbr_shadow_mask = Ref<Texture>{};
     g_pbr_gbuf_seen = false;
     g_pbr_gbuf_captured = false;
+    g_pbr_shadow_mask_seen = false;
+    g_pbr_shadow_mask_captured = false;
     g_pbr_gbuf_draws = 0;
     g_pbr_gbuf_draws_after = 0;
 
@@ -5281,6 +5313,46 @@ bool begin_draw(int mode, bool indexed, int index_type, VkPrimitiveTopology* top
                 if (ct == g_pbr_nom.get()) { trig = "overwrite_nom"; break; }
             }
             if (trig) pbr_capture_now(trig);
+        }
+        if (g_pbr_shadow_mask_seen && !g_pbr_shadow_mask_captured) {
+            if (S.ncolor == 0 || S.color_tex[0].get() != g_pbr_shadow_mask.get()) {
+                pbr_capture_shadow_mask_now("next_pass");
+            }
+        } else if (g_pbr_gbuf_seen && !g_pbr_shadow_mask_seen && S.ncolor == 1 && S.color_tex[0] && !S.ds.depth_write) {
+            Texture* ct = S.color_tex[0].get();
+            if (tex_gpu(ct) && tex_vk_format(ct) == VK_FORMAT_R8G8B8A8_UNORM && g_pbr_col) {
+                const uint32_t gw = g_pbr_col->b.width;
+                const uint32_t gh = g_pbr_col->b.height;
+                const bool full_match = (ct->b.width == gw && ct->b.height == gh);
+                const bool half_match = (std::abs(static_cast<int>(ct->b.width) - static_cast<int>(gw / 2)) <= 1 &&
+                                         std::abs(static_cast<int>(ct->b.height) - static_cast<int>(gh / 2)) <= 1);
+                if (full_match || half_match) {
+                    uint32_t d16_sq = 0;
+                    Texture* seen_d16[8] = {};
+                    for (uint32_t bi : pl->sampler_binding_idx) {
+                        const BindingDesc& d = pl->bindings[bi];
+                        if (d.nvn_stage != kFragment) continue;
+                        const DescriptorBinding& b = d.shader->refl.bindings[d.index];
+                        if (view_type_for(b) != VK_IMAGE_VIEW_TYPE_2D) continue;
+                        const TexResolved r = resolve_texture(d);
+                        if (!r.tex || !tex_gpu(r.tex)) continue;
+                        if (tex_vk_format(r.tex) != VK_FORMAT_D16_UNORM) continue;
+                        const VkExtent3D ext = tex_image_extent(r.tex, 0);
+                        if (ext.width != ext.height || ext.width < 256) continue;
+                        bool dup = false;
+                        for (uint32_t k = 0; k < d16_sq; ++k) {
+                            if (seen_d16[k] == r.tex) { dup = true; break; }
+                        }
+                        if (!dup && d16_sq < 8) {
+                            seen_d16[d16_sq++] = r.tex;
+                        }
+                    }
+                    if (d16_sq >= 2) {
+                        g_pbr_shadow_mask = S.color_tex[0];
+                        g_pbr_shadow_mask_seen = true;
+                    }
+                }
+            }
         }
     }
     rs_mark(kRsHead);
@@ -7290,6 +7362,12 @@ void do_clear_color(const P_ClearColor& p) {
             pbr_capture_now("clear_color");
         }
     }
+    if (g_pbr_shadow_mask_seen && !g_pbr_shadow_mask_captured && extras::pbr_lighting_wanted()) {
+        Texture* ct = S.color_tex[p.target].get();
+        if (ct == g_pbr_shadow_mask.get()) {
+            pbr_capture_shadow_mask_now("clear_color");
+        }
+    }
     if (!ensure_pass()) return;
     if (!P.color_fmt[p.target]) return;
     if (p.mask != 0xf) {
@@ -7381,6 +7459,11 @@ void do_clear_texture(const P_ClearTexture& p) {
     if (g_pbr_gbuf_seen && !g_pbr_gbuf_captured && extras::pbr_lighting_wanted()) {
         if (t == g_pbr_col.get() || t == g_pbr_etc.get() || t == g_pbr_nom.get()) {
             pbr_capture_now("clear_tex");
+        }
+    }
+    if (g_pbr_shadow_mask_seen && !g_pbr_shadow_mask_captured && extras::pbr_lighting_wanted()) {
+        if (t == g_pbr_shadow_mask.get()) {
+            pbr_capture_shadow_mask_now("clear_tex");
         }
     }
     end_pass();
@@ -9031,8 +9114,11 @@ void replay_shutdown() {
     g_pbr_etc = Ref<Texture>{};
     g_pbr_nom = Ref<Texture>{};
     g_pbr_depth = Ref<Texture>{};
+    g_pbr_shadow_mask = Ref<Texture>{};
     g_pbr_gbuf_seen = false;
     g_pbr_gbuf_captured = false;
+    g_pbr_shadow_mask_seen = false;
+    g_pbr_shadow_mask_captured = false;
     g_pbr_gbuf_draws = 0;
     g_pbr_gbuf_draws_after = 0;
     extras::pbr_shutdown();
@@ -9051,8 +9137,11 @@ ReplayGauges g_replay_gauges;
 }  // namespace
 
 Ref<Texture> take_scene_depth(int* out_depth_mode) {
+    g_pbr_shadow_mask = Ref<Texture>{};
     g_pbr_gbuf_seen = false;
     g_pbr_gbuf_captured = false;
+    g_pbr_shadow_mask_seen = false;
+    g_pbr_shadow_mask_captured = false;
     g_pbr_gbuf_draws = 0;
     g_pbr_gbuf_draws_after = 0;
     if (out_depth_mode) *out_depth_mode = g_scene_depth_mode;

@@ -31,6 +31,10 @@ void pbr_capture_gbuffer(void* gfx_device, VkCommandBuffer cb,
                          VkImageView depth_view, VkImageLayout depth_layout,
                          VkExtent2D extent, int depth_mode);
 
+void pbr_capture_shadow_mask(void* gfx_device, VkCommandBuffer cb,
+                             VkImage src_image, VkFormat src_format,
+                             VkExtent2D extent);
+
 // Runs half-res XeGTAO + half-res Contact Shadows + full-res bilateral composite / debug visualization.
 // Must be called outside any active render pass. `scene_color` must be in `scene_layout`.
 // Returns an RGBA16F VkImageView in VK_IMAGE_LAYOUT_GENERAL (or VK_NULL_HANDLE on failure / if G-Buffer wasn't captured).

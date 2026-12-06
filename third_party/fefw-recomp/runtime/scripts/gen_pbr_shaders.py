@@ -792,9 +792,10 @@ layout(set = 0, binding = 5) uniform sampler2D u_gi_hist;
 layout(set = 0, binding = 6) uniform sampler2D u_shadow_raw;
 layout(set = 0, binding = 7) uniform sampler2D u_ssr_hist;
 layout(set = 0, binding = 8) uniform sampler2D u_sky_probe;
-layout(set = 0, binding = 9, rgba16f) writeonly uniform image2D u_out;
+layout(set = 0, binding = 9) uniform sampler2D u_shadow_mask;
+layout(set = 0, binding = 10, rgba16f) writeonly uniform image2D u_out;
 
-layout(set = 0, binding = 10, std140) uniform CompUbo {
+layout(set = 0, binding = 11, std140) uniform CompUbo {
     vec4 dims;             // x: w, y: h, z: 1/w, w: 1/h
     vec4 proj_xy;          // x: |p32|/p00, y: |p32|/|p11|, z: jit_x, w: jit_y
     vec4 inv_v_row0;       // xyz: row 0 of inv(view) rotation, w: cam_valid
@@ -816,7 +817,7 @@ layout(set = 0, binding = 10, std140) uniform CompUbo {
     vec4 cfg5;             // x: atmo_density, y: atmo_sun_halo, z: atmo_start_dist, w: relink_mode
     vec4 cfg6;             // x: relink_ao_tint, y: relink_shadow_tint, z: relink_shadow_sat, w: relink_terminator_sss
     vec4 cfg7;             // x: relink_rim_strength, y: relink_rim_width, z: relink_rough_floor, w: relink_metal_boost
-    vec4 cfg8;             // x: relink_foliage_sss, y: relink_black_lift, z: unused, w: unused
+    vec4 cfg8;             // x: relink_foliage_sss, y: relink_black_lift, z: shadow_mask_valid, w: unused
 } ubo;
 
 // Activision GTAO multi-bounce approximation (Jimenez et al.) ported from CS
@@ -925,6 +926,9 @@ void main() {
     float cs = 1.0;
     bilateral_sample(uv, center_z, gi_sample, ssr_sample, cs);
     float ao = clamp(gi_sample.a, 0.0, 1.0);
+    vec4 sm = textureLod(u_shadow_mask, uv, 0.0);
+    bool have_sm = (ubo.cfg8.z > 0.5);
+    float sun_vis = have_sm ? clamp(min(sm.r, min(sm.g, sm.b)), 0.0, 1.0) : 1.0;
 
     vec3 zen = max(texelFetch(u_sky_probe, ivec2(0, 0), 0).rgb, vec3(0.02));
     vec3 hor = max(texelFetch(u_sky_probe, ivec2(1, 0), 0).rgb, vec3(0.05));
@@ -973,6 +977,22 @@ void main() {
             vis = vec3(clamp(log2(1.0 + center_z) / 10.0, 0.0, 1.0));
         }
         imageStore(u_out, p, vec4(pow(max(vis, vec3(0.0)), vec3(2.2)) * 0.35, 1.0));
+        return;
+    }
+
+    if (dbg == 15) {
+        if (p.y >= 16 && p.y < 52 && p.x >= 16 && p.x < 88) {
+            int rel_x = p.x - 16;
+            if ((rel_x % 36) < 32) {
+                int slot = rel_x / 36;
+                vec3 st_col = (slot == 0)
+                    ? (have_sm ? vec3(0.05, 0.85, 0.20) : vec3(0.85, 0.05, 0.05))
+                    : vec3(sun_vis);
+                imageStore(u_out, p, vec4(hdr_debug_map(st_col), 1.0));
+                return;
+            }
+        }
+        imageStore(u_out, p, vec4(pow(max(sm.rgb, vec3(0.0)), vec3(2.2)) * 0.35, 1.0));
         return;
     }
 
@@ -1105,7 +1125,8 @@ void main() {
         out_rgb = out_rgb * sky_mod * shadow_tint;
     }
     if (is_relink && (ubo.cfg6.y > 0.001 || abs(ubo.cfg6.z - 1.0) > 0.005)) {
-        float lit_cs = est_lit * mix(1.0, cs, 0.5);
+        float est_cs = est_lit * mix(1.0, cs, 0.5);
+        float lit_cs = (have_sm && engine_sun_on) ? mix(sun_vis * mix(1.0, cs, 0.5), est_cs, 0.20) : est_cs;
         float shadow_w = (1.0 - smoothstep(0.18, 0.78, lit_cs)) * ((mat_id == 2u) ? 0.65 : 1.0);
         out_rgb *= mix(vec3(1.0), cool_hue, clamp(shadow_w * ubo.cfg6.y * 0.45, 0.0, 0.50));
         float sh_luma = dot(max(out_rgb, vec3(0.0)), luma_w);
@@ -1140,6 +1161,9 @@ void main() {
         ? mix(hor, zen, pow(clamp(R_ws.y, 0.0, 1.0), 0.65))
         : mix(hor, gnd, pow(clamp(-R_ws.y, 0.0, 1.0), 0.55));
     float sun_glint = pow(max(dot(R_ws, sun_dir_ws), 0.0), mix(128.0, 8.0, eff_rough)) * (smooth_f * smooth_f);
+    if (have_sm && engine_sun_on) {
+        sun_glint *= mix(0.15, 1.0, sun_vis * mix(1.0, cs, 0.6));
+    }
     vec3 sky_ibl_col = min(hemi_sky, vec3(0.55)) + min(max(hor, vec3(0.35)) * sun_tint, vec3(0.75)) * (sun_glint * 0.90);
     float dist_nonmetal = 1.0 - smoothstep(30.0, 110.0, center_z);
     float dist_metal = 1.0 - smoothstep(80.0, 260.0, center_z);
