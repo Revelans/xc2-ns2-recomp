@@ -31,9 +31,13 @@ void pbr_capture_gbuffer(void* gfx_device, VkCommandBuffer cb,
                          VkImageView depth_view, VkImageLayout depth_layout,
                          VkExtent2D extent, int depth_mode);
 
-void pbr_capture_shadow_mask(void* gfx_device, VkCommandBuffer cb,
+bool pbr_capture_shadow_mask(void* gfx_device, VkCommandBuffer cb,
                              VkImage src_image, VkFormat src_format,
                              VkExtent2D extent);
+
+void pbr_copy_shadow_mask_back(void* gfx_device, VkCommandBuffer cb,
+                                VkImage dst_image, VkFormat dst_format,
+                                VkExtent2D extent);
 
 // Runs half-res XeGTAO + half-res Contact Shadows + full-res bilateral composite / debug visualization.
 // Must be called outside any active render pass. `scene_color` must be in `scene_layout`.

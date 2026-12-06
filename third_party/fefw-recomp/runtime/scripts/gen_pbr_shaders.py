@@ -391,6 +391,17 @@ layout(set = 0, binding = 5, std140) uniform CsLightsUbo {
     vec4 engine_char_dir;
     vec4 pt_pos_rad[8];
     vec4 pt_col_int[8];
+    vec4 cfg0;
+    vec4 cfg1;
+    vec4 cfg2;
+    vec4 cfg3;
+    vec4 cfg4;
+    vec4 cfg5;
+    vec4 cfg6;
+    vec4 cfg7;
+    vec4 cfg8;
+    vec4 cfg9;             // x: char_shadow_weight, y: char_armor_spec, z: cs_full_res, w: moon_strength
+    vec4 cfg10;            // x: relink_char_light_couple, yzw: reserved
 } cs_ubo;
 
 layout(push_constant) uniform Push {
@@ -466,6 +477,8 @@ void main() {
     vec3 ldir = normalize(pc.light_dir_vs.xyz);
     float pt_fade = 1.0;
     float max_pt_dist = 1e6;
+    bool is_night_pt = false;
+    bool is_night_moon = false;
     if (pc.params.w > 2.5) {
         float pt_night_w = 1.0 - smoothstep(0.0, 0.15, clamp(cs_ubo.engine_sun_dir.w, 0.0, 1.0));
         if (pt_night_w <= 0.001) {
@@ -502,24 +515,28 @@ void main() {
                     best_rad = rad;
                 }
             }
-            if (best_score <= 0.0) {
+            if (best_score > 0.008) {
+                is_night_pt = true;
+                ldir = normalize(ws_to_vs_vec_cs(best_to_l_ws));
+                max_pt_dist = best_dist;
+                pt_fade = (1.0 - smoothstep(best_rad * 0.72, best_rad, best_dist)) * pt_night_w;
+            } else if (cs_ubo.cfg9.w > 0.001 && cs_ubo.engine_sun_dir.y > 0.08) {
+                is_night_moon = true;
+                ldir = normalize(ws_to_vs_vec_cs(cs_ubo.engine_sun_dir.xyz));
+                max_pt_dist = 1e6;
+                pt_fade = pt_night_w * clamp(cs_ubo.cfg9.w * 0.85, 0.0, 0.78) * smoothstep(0.08, 0.22, cs_ubo.engine_sun_dir.y);
+            } else {
                 imageStore(u_shadow_raw, hp, vec4(1.0, 0.0, 0.0, 0.0));
                 return;
             }
-            ldir = normalize(ws_to_vs_vec_cs(best_to_l_ws));
-            max_pt_dist = best_dist;
-            pt_fade = (1.0 - smoothstep(best_rad * 0.70, best_rad, best_dist)) * pt_night_w;
+        } else if (cs_ubo.cfg9.w > 0.001 && cs_ubo.engine_sun_dir.y > 0.08) {
+            is_night_moon = true;
+            ldir = normalize(ws_to_vs_vec_cs(cs_ubo.engine_sun_dir.xyz));
+            max_pt_dist = 1e6;
+            pt_fade = pt_night_w * clamp(cs_ubo.cfg9.w * 0.85, 0.0, 0.78) * smoothstep(0.08, 0.22, cs_ubo.engine_sun_dir.y);
         } else {
-            vec3 to_pt = pc.light_dir_vs.xyz - view_pos;
-            float pt_dist = length(to_pt);
-            ldir = to_pt / max(pt_dist, 1e-4);
-            max_pt_dist = pt_dist;
-            float pt_rad = max(pc.v_row1.w, 0.5);
-            pt_fade = (1.0 - smoothstep(pt_rad * 0.65, pt_rad, pt_dist)) * pt_night_w;
-            if (pt_fade <= 0.001) {
-                imageStore(u_shadow_raw, hp, vec4(1.0, 0.0, 0.0, 0.0));
-                return;
-            }
+            imageStore(u_shadow_raw, hp, vec4(1.0, 0.0, 0.0, 0.0));
+            return;
         }
     } else if (pc.params.w > 1.5) {
         ldir = normalize(pc.light_dir_vs.xyz);
@@ -562,15 +579,19 @@ void main() {
         return;
     }
 
-    float ray_mul = (pc.params.w > 2.5) ? 3.6 : 1.35;
-    float world_ray_len = min(clamp(pc.light_dir_vs.w * center_z * ray_mul, (pc.params.w > 2.5) ? 0.45 : 0.12, (pc.params.w > 2.5) ? 5.5 : 8.0), max_pt_dist);
-    const int kSteps = 24;
+    float world_ray_len = is_night_pt
+        ? min(clamp(max(3.2, pc.light_dir_vs.w * center_z * 4.5), 3.2, 6.5), max_pt_dist)
+        : (is_night_moon
+            ? clamp(max(2.6, pc.light_dir_vs.w * center_z * 3.2), 2.6, 7.0)
+            : min(clamp(pc.light_dir_vs.w * center_z * 1.35, 0.12, 8.0), max_pt_dist));
+    int n_steps = is_night_pt ? 32 : (is_night_moon ? 28 : 24);
     float jitter = ign(vec2(hp), 0.0);
     float max_occ = 0.0;
     float base_thick = max(pc.params.x, 0.02);
 
-    for (int i = 0; i < kSteps; ++i) {
-        float t = (float(i) + 0.35 + 0.65 * jitter) / float(kSteps);
+    for (int i = 0; i < n_steps; ++i) {
+        float u = (float(i) + 0.25 + 0.75 * jitter) / float(n_steps);
+        float t = (is_night_pt || is_night_moon) ? (u * (0.60 + 0.40 * u)) : (u * (0.45 + 0.55 * u));
         vec3 sample_pos_vs = ray_start + ldir * (t * world_ray_len);
         float ray_dist = -sample_pos_vs.z;
         if (ray_dist <= 0.01) break;
@@ -580,12 +601,15 @@ void main() {
 
         float scene_dist = textureLod(u_lin_depth, suv, 0.0).r;
         float depth_diff = ray_dist - scene_dist;
-        float thickness = base_thick * (0.45 + 0.08 * ray_dist);
-        float min_bias = 0.012 + 0.0025 * ray_dist;
+        float seg_thick = mix(0.35, is_night_pt ? 2.0 : 1.8, smoothstep(0.06, 0.28, t));
+        float thickness = (is_night_pt || is_night_moon)
+            ? (base_thick * (0.35 + 0.06 * ray_dist) * seg_thick)
+            : (base_thick * (0.30 + 0.055 * ray_dist) * (0.65 + 0.60 * t));
+        float min_bias = (0.010 + 0.0022 * ray_dist) * (1.0 + 0.6 * (1.0 - n_dot_l));
         if (depth_diff > min_bias && depth_diff < thickness) {
-            float edge = 1.0 - smoothstep(0.80, 1.0, t);
+            float edge = 1.0 - smoothstep(0.78, 1.0, t);
             float soft_in = smoothstep(min_bias, min_bias + 0.035, depth_diff);
-            float soft_out = 1.0 - smoothstep(thickness * 0.55, thickness, depth_diff);
+            float soft_out = 1.0 - smoothstep(thickness * ((is_night_pt || is_night_moon) ? 0.65 : 0.55), thickness, depth_diff);
             max_occ = max(max_occ, soft_in * soft_out * edge);
         }
     }
@@ -900,7 +924,8 @@ layout(set = 0, binding = 11, std140) uniform CompUbo {
     vec4 cfg6;             // x: relink_ao_tint, y: relink_shadow_tint, z: relink_shadow_sat, w: relink_terminator_sss
     vec4 cfg7;             // x: relink_rim_strength, y: relink_rim_width, z: relink_rough_floor, w: relink_metal_boost
     vec4 cfg8;             // x: relink_foliage_sss, y: relink_black_lift, z: shadow_mask_valid, w: point_light_pbr_strength
-    vec4 cfg9;             // x: char_shadow_weight, y: char_armor_spec, z/w: reserved
+    vec4 cfg9;             // x: char_shadow_weight, y: char_armor_spec, z: cs_full_res, w: moon_strength
+    vec4 cfg10;            // x: relink_char_light_couple, yzw: reserved
 } ubo;
 
 // Activision GTAO multi-bounce approximation (Jimenez et al.) ported from CS
@@ -937,12 +962,11 @@ vec3 unpack_normal(vec2 g) {
     return normalize(vec3(nx, ny, nz));
 }
 
-void bilateral_sample(vec2 uv, float center_z, out vec4 out_gi, out vec4 out_ssr, out float out_cs) {
+void bilateral_sample(vec2 uv, float center_z, out vec4 out_gi, out vec4 out_ssr) {
     vec2 half_texel = ubo.dims.zw * 2.0;
     float w_sum = 0.0;
     vec4 gi_sum = vec4(0.0);
     vec4 ssr_sum = vec4(0.0);
-    float cs_sum = 0.0;
     float z_scale = 1.0 / max(center_z * 0.05, 0.05);
 
     for (int dy = -1; dy <= 1; ++dy) {
@@ -953,14 +977,36 @@ void bilateral_sample(vec2 uv, float center_z, out vec4 out_gi, out vec4 out_ssr
             float w = exp(-dz * dz) * ((dx == 0 && dy == 0) ? 1.5 : 1.0);
             gi_sum += textureLod(u_gi_hist, suv, 0.0) * w;
             ssr_sum += textureLod(u_ssr_hist, suv, 0.0) * w;
-            cs_sum += textureLod(u_shadow_raw, suv, 0.0).r * w;
             w_sum += w;
         }
     }
     float inv_w = 1.0 / max(w_sum, 1e-5);
     out_gi = gi_sum * inv_w;
     out_ssr = ssr_sum * inv_w;
-    out_cs = cs_sum * inv_w;
+}
+
+float sample_contact_shadow(vec2 uv, float center_z, vec3 center_N, bool full_res) {
+    if (center_z <= 0.01 || center_z > 1500.0) return 1.0;
+    vec2 step_uv = full_res ? ubo.dims.zw : (ubo.dims.zw * 2.0);
+    float z_scale = 1.0 / max(center_z * 0.018, 0.025);
+    float w_sum = 0.0;
+    float cs_sum = 0.0;
+
+    for (int dy = -1; dy <= 1; ++dy) {
+        for (int dx = -1; dx <= 1; ++dx) {
+            vec2 suv = clamp(uv + vec2(float(dx), float(dy)) * step_uv, vec2(0.0), vec2(1.0));
+            float sz = textureLod(u_lin_depth, suv, 0.0).r;
+            vec3 sample_N = unpack_normal(textureLod(u_gbuf_nom, suv, 0.0).rg);
+            float dz = abs(sz - center_z) * z_scale;
+            float w_sp = (dx == 0 && dy == 0) ? 1.5 : ((dx == 0 || dy == 0) ? 1.0 : 0.7);
+            float w_z = exp(-dz * dz);
+            float w_n = pow(max(dot(center_N, sample_N), 0.0), 8.0);
+            float w = w_sp * w_z * w_n;
+            cs_sum += textureLod(u_shadow_raw, suv, 0.0).r * w;
+            w_sum += w;
+        }
+    }
+    return cs_sum / max(w_sum, 1e-5);
 }
 
 vec3 hdr_debug_map(vec3 c) {
@@ -1006,8 +1052,9 @@ void main() {
 
     vec4 gi_sample = vec4(0.0, 0.0, 0.0, 1.0);
     vec4 ssr_sample = vec4(0.0);
-    float cs = 1.0;
-    bilateral_sample(uv, center_z, gi_sample, ssr_sample, cs);
+    bilateral_sample(uv, center_z, gi_sample, ssr_sample);
+    vec3 center_N = unpack_normal(gnom.rg);
+    float cs = sample_contact_shadow(uv, center_z, center_N, ubo.cfg9.z > 0.5);
     float ao = clamp(gi_sample.a, 0.0, 1.0);
     vec4 sm = textureLod(u_shadow_mask, uv, 0.0);
     bool have_sm = (ubo.cfg8.z > 0.5);
@@ -1313,6 +1360,9 @@ void main() {
 
     // 4.2) Top-8 Engine Dynamic Point-Light Local PBR Shading (GGX Specular + Soft Wrap Diffuse)
     vec3 pt_pbr_out = vec3(0.0);
+    float best_pt_score = 0.0;
+    vec3 best_pt_dir_ws = vec3(0.0, 1.0, 0.0);
+    vec3 best_pt_col = vec3(1.0, 0.65, 0.35);
     if (((!is_clay && ubo.cfg8.w > 0.001) || dbg == 16) && ubo.inv_v_trans.w > 0.5) {
         int n_pts = clamp(int(ubo.engine_char_dir.w + 0.5), 0, 8);
         if (n_pts > 0) {
@@ -1361,6 +1411,14 @@ void main() {
                 vec3 raw_lcol = max(ubo.pt_col_int[i].rgb, vec3(0.0));
                 float lmax = max(raw_lcol.r, max(raw_lcol.g, raw_lcol.b));
                 vec3 lcol = raw_lcol / (1.0 + lmax * 0.15);
+                if (!(rad > 45.0 && ubo.pt_col_int[i].w < 0.15)) {
+                    float pt_sc = ubo.pt_col_int[i].w * att;
+                    if (pt_sc > best_pt_score) {
+                        best_pt_score = pt_sc;
+                        best_pt_dir_ws = L_ws;
+                        best_pt_col = lcol;
+                    }
+                }
                 pt_accum += lcol * att * (spec * NdotL * pt_spec_char * metal_pt_boost + diff_fill) * mix(0.35, 1.0, ao);
             }
             float pt_cs_vis = (ubo.cfg1.z > 0.5 && sun_w < 0.15) ? mix(0.25, 1.0, cs) : 1.0;
@@ -1373,19 +1431,81 @@ void main() {
         return;
     }
 
-    // 4.5) Relink Stylized Material Passes: Character Terminator SSS, Depth Rim Light, Foliage Backlit SSS
+    // 4.3) Outdoor Night Moonlight Fallback (yields to local point lights)
+    if (!is_clay && ubo.cfg9.w > 0.001 && sun_w < 0.25 && have_engine_lights && ubo.engine_sun_dir.y > 0.08) {
+        float night_w = (1.0 - smoothstep(0.0, 0.25, sun_w)) * smoothstep(0.08, 0.22, ubo.engine_sun_dir.y);
+        float pt_luma = dot(pt_pbr_out, luma_w);
+        float moon_yield = 1.0 - smoothstep(0.02, 0.14, pt_luma);
+        vec3 moon_dir_ws = normalize(ubo.engine_sun_dir.xyz);
+        vec3 moon_col = max(ubo.engine_sun_col.rgb, vec3(0.14, 0.24, 0.42));
+        float m_ndotl = max(dot(N_ws, moon_dir_ws), 0.0);
+        float m_spec = pow(max(dot(R_ws, moon_dir_ws), 0.0), mix(96.0, 12.0, eff_rough)) * (smooth_f * smooth_f);
+        float m_char_spec = (mat_id == 2u) ? mix(0.25 * (1.0 - 0.6 * char_skin), char_armor_spec, char_metal) : 1.0;
+        vec3 moon_diff = albedo_wet * (1.0 - metalness * 0.85) * m_ndotl * 0.065 * ((mat_id == 2u) ? 0.55 : 1.0);
+        vec3 moon_spec_c = F * m_spec * 0.35 * m_char_spec * refl_dist;
+        float moon_vis = mix(0.30, 1.0, ao) * ((ubo.cfg1.z > 0.5) ? mix(0.35, 1.0, cs) : 1.0);
+        out_rgb += moon_col * (moon_diff + moon_spec_c) * moon_vis * night_w * moon_yield * ubo.cfg9.w;
+    }
+
+    // 4.5) Relink Stylized Material Passes: World-Coupled Character Lighting, Terminator SSS, Depth Rim, Foliage SSS
     if (is_relink) {
         float NdotL = dot(N_ws, sun_dir_ws);
         bool is_foliage = (mat_id == 3u) || (mat_id == 1u && metalness < 0.08 && gcol.g > gcol.r * 1.06 && gcol.g > gcol.b * 1.06);
         if (mat_id == 2u) {
+            float pt_key_w = clamp(best_pt_score * 3.5, 0.0, 1.0) * (1.0 - smoothstep(0.05, 0.30, sun_w));
+            vec3 day_key_col = mix(vec3(1.0), clamp(sun_tint, vec3(0.75), vec3(1.35)), 0.75);
+            vec3 moon_key_dir = (ubo.cfg9.w > 0.001 && ubo.engine_sun_dir.y > 0.08) ? eng_sun_d : vec3(0.0, 1.0, 0.0);
+            vec3 moon_key_col = max(ubo.engine_sun_col.rgb, vec3(0.28, 0.44, 0.72));
+            vec3 night_key_dir = normalize(mix(moon_key_dir, best_pt_dir_ws, pt_key_w));
+            vec3 night_key_col = mix(moon_key_col, best_pt_col, pt_key_w);
+
+            float day_blend = smoothstep(0.08, 0.30, sun_w);
+            vec3 char_key_dir_ws = normalize(mix(night_key_dir, eng_sun_d, day_blend));
+            vec3 char_key_col = mix(night_key_col, day_key_col, day_blend);
+            float char_key_warmth = mix(pt_key_w, sun_w, day_blend);
+            float day_vis = have_sm ? (sun_vis * mix(1.0, cs, 0.35)) : mix(1.0, cs, 0.35);
+            float night_vis = mix(mix(0.55, 1.0, cs), mix(0.25, 1.0, cs), pt_key_w);
+            float char_key_vis = mix(night_vis, day_vis, day_blend);
+
+            float couple = clamp(ubo.cfg10.x, 0.0, 1.5);
+            float skin_gentle = mix(1.0, 0.42, char_skin);
+
+            // 4.5a) World-Coupled Shadow & Night Grounding + Directional Key/Fill Ramp
+            if (couple > 0.001 && have_engine_lights) {
+                float night_f = 1.0 - smoothstep(0.05, 0.35, sun_w);
+                float night_ground = night_f * (1.0 - smoothstep(0.05, 0.55, pt_key_w));
+                float ng_dark = mix(1.0, mix(0.56, 0.72, char_skin), clamp(night_ground * couple, 0.0, 1.0));
+                vec3 ng_tint = mix(vec3(1.0), mix(cool_hue, vec3(0.76, 0.86, 1.08), 0.5), clamp(night_ground * couple * 0.45, 0.0, 0.50));
+                out_rgb *= ng_dark * ng_tint;
+
+                if (sun_w > 0.05 && have_sm) {
+                    float in_shadow = (1.0 - sun_vis) * sun_w;
+                    float sh_dark = mix(1.0, mix(0.68, 0.84, char_skin), clamp(in_shadow * couple, 0.0, 1.0));
+                    vec3 sh_tint = mix(vec3(1.0), cool_hue, clamp(in_shadow * couple * 0.38 * skin_gentle, 0.0, 0.40));
+                    out_rgb *= sh_dark * sh_tint;
+                }
+
+                float key_nl = dot(N_ws, char_key_dir_ws);
+                float lit_side = smoothstep(-0.18, 0.42, key_nl) * char_key_vis;
+                float back_side = 1.0 - lit_side;
+                out_rgb *= mix(1.0, 0.78, clamp(back_side * 0.65 * couple * skin_gentle, 0.0, 0.45));
+                out_rgb *= mix(vec3(1.0), cool_hue, clamp(back_side * 0.25 * couple * skin_gentle, 0.0, 0.30));
+                out_rgb *= mix(vec3(1.0), mix(vec3(1.0), char_key_col, 0.35) * 1.12, clamp(lit_side * 0.55 * couple * skin_gentle, 0.0, 0.65));
+            }
+
+            // 4.5b) Light-Color-Gated Terminator SSS
             if (metalness < 0.45 && ubo.cfg6.w > 0.001) {
-                float key_nl = mix(NdotL, dot(N_vs, normalize(vec3(0.35, 0.45, 0.82))), 0.45);
+                float sss_nl = dot(N_ws, char_key_dir_ws);
+                float key_nl = mix(sss_nl, dot(N_vs, normalize(vec3(0.35, 0.45, 0.82))), 0.25);
                 float geom_band = exp(-pow((key_nl - 0.06) / 0.24, 2.0));
                 float lit_band = smoothstep(0.08, 0.45, est_lit) * (1.0 - smoothstep(0.55, 1.15, est_lit));
-                float band = clamp(geom_band * 0.70 + lit_band * 0.65, 0.0, 1.2);
+                float band = clamp(geom_band * 0.70 + lit_band * 0.55, 0.0, 1.2);
                 vec3 warm_tint = albedo_lin * vec3(1.0, 0.35, 0.15);
-                out_rgb += warm_tint * band * ubo.cfg6.w * 0.32;
+                float sss_gate = have_engine_lights ? (clamp(char_key_warmth, 0.0, 1.0) * mix(0.25, 1.0, char_key_vis)) : 1.0;
+                out_rgb += warm_tint * band * ubo.cfg6.w * 0.32 * sss_gate;
             }
+
+            // 4.5c) Directional Light-Driven Depth Rim Light
             if (ubo.cfg7.x > 0.001) {
                 vec2 rim_dir = normalize(vec2(N_vs.x, -N_vs.y) + vec2(1e-4, 0.0));
                 float res_scale = max(ubo.dims.y / 720.0, 1.0);
@@ -1393,9 +1513,15 @@ void main() {
                 vec2 rim_uv = clamp(uv + rim_dir * ubo.dims.zw * offset_px, vec2(0.0), vec2(1.0));
                 float sample_z = textureLod(u_lin_depth, rim_uv, 0.0).r;
                 float sil = smoothstep(0.06, 0.30, (sample_z - center_z) / max(center_z, 0.5));
-                float rim_mask = pow(1.0 - NdotV, 3.0) * 0.45 + sil * pow(1.0 - NdotV, 1.3) * 1.1;
-                vec3 rim_col = mix(hor, zen, 0.25) * 0.85 + vec3(0.22);
-                out_rgb += rim_col * clamp(rim_mask, 0.0, 1.4) * ubo.cfg7.x * 0.55;
+                float rim_mask = pow(1.0 - NdotV, 3.0) * 0.40 + sil * pow(1.0 - NdotV, 1.3) * 1.15;
+                float key_align = smoothstep(-0.25, 0.55, dot(N_ws, char_key_dir_ws));
+                float dir_gate = mix(1.0, mix(0.18, 1.0, key_align) * mix(0.22, 1.0, char_key_vis), clamp(couple, 0.0, 1.0));
+                vec3 sky_rim = mix(hor, zen, 0.25) * 0.70;
+                vec3 rim_col = mix(sky_rim * mix(vec3(0.75, 0.88, 1.15), char_key_col, max(sun_w, pt_key_w)),
+                                   char_key_col * 0.85 + sky_rim * 0.35,
+                                   clamp(max(sun_w, pt_key_w) * 0.75, 0.0, 1.0));
+                float night_rim_scale = mix(0.42, 1.0, max(sun_w, pt_key_w));
+                out_rgb += rim_col * clamp(rim_mask, 0.0, 1.4) * dir_gate * night_rim_scale * ubo.cfg7.x * 0.60;
             }
         } else if (is_foliage && ubo.cfg8.x > 0.001) {
             float backlit = pow(clamp(dot(-sun_dir_ws, V_ray_ws), 0.0, 1.0), 2.5) * 0.65
@@ -1451,6 +1577,70 @@ void main() {
 }
 """
 
+SHADOW_FILTER_COMP = r"""#version 450
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(set = 0, binding = 0) uniform sampler2D u_shadow_mask_raw;
+layout(set = 0, binding = 1) uniform sampler2D u_lin_depth;
+layout(set = 0, binding = 2) uniform sampler2D u_gbuf_nom;
+layout(set = 0, binding = 3, rgba8) writeonly uniform image2D u_shadow_mask_out;
+
+layout(push_constant) uniform Push {
+    vec4 dims;    // x: w, y: h, z: 1/w, w: 1/h
+    vec4 params;  // x: radius_px, y: depth_sigma, z: normal_power, w: dist_adapt
+} pc;
+
+vec3 unpack_normal(vec2 g) {
+    float nx = g.x * 2.0 - 1.0;
+    float ny = g.y * 2.0 - 1.0;
+    float nz = sqrt(max(1.0 - nx * nx - ny * ny, 0.0));
+    return normalize(vec3(nx, ny, nz));
+}
+
+void main() {
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (p.x >= int(pc.dims.x) || p.y >= int(pc.dims.y)) return;
+
+    vec4 sm_c = texelFetch(u_shadow_mask_raw, p, 0);
+    float z_c = texelFetch(u_lin_depth, p, 0).r;
+    if (z_c <= 0.01 || z_c > 2000.0 || pc.params.x <= 0.05) {
+        imageStore(u_shadow_mask_out, p, sm_c);
+        return;
+    }
+
+    vec2 uv = (vec2(p) + 0.5) * pc.dims.zw;
+    vec3 N_c = unpack_normal(texelFetch(u_gbuf_nom, p, 0).rg);
+    float r_eff = pc.params.x * clamp(0.75 + pc.params.w * z_c * 0.025, 0.75, 2.0);
+    float rot = fract(52.9829189 * fract(dot(vec2(p), vec2(0.06711056, 0.00583715)))) * 6.2831853;
+
+    const float kGoldenAngle = 2.39996323;
+    float w_sum = 1.25;
+    vec3 sum_rgb = sm_c.rgb * 1.25;
+
+    for (int i = 0; i < 12; ++i) {
+        float r_norm = sqrt((float(i) + 0.5) / 12.0);
+        float ang = float(i) * kGoldenAngle + rot;
+        vec2 off_px = vec2(cos(ang), sin(ang)) * (r_norm * r_eff);
+        vec2 suv = clamp(uv + off_px * pc.dims.zw, vec2(0.0), vec2(1.0));
+
+        float sz = textureLod(u_lin_depth, suv, 0.0).r;
+        vec3 N_s = unpack_normal(textureLod(u_gbuf_nom, suv, 0.0).rg);
+        vec3 sm_s = textureLod(u_shadow_mask_raw, suv, 0.0).rgb;
+
+        float w_sp = exp(-r_norm * r_norm * 1.6);
+        float rel_dz = abs(sz - z_c) / max(z_c * pc.params.y, 0.025);
+        float w_z = exp(-rel_dz * rel_dz);
+        float w_n = pow(max(dot(N_c, N_s), 0.0), pc.params.z);
+        float w = w_sp * w_z * w_n;
+
+        sum_rgb += sm_s * w;
+        w_sum += w;
+    }
+
+    imageStore(u_shadow_mask_out, p, vec4(sum_rgb / max(w_sum, 1e-5), sm_c.a));
+}
+"""
+
 SHADERS = [
     ("kPbrDepthLinearizeCs", "pbr_depth_lin.comp", DEPTH_LINEARIZE_COMP),
     ("kPbrPrepHalfCs", "pbr_prep_half.comp", PREP_HALF_COMP),
@@ -1459,6 +1649,7 @@ SHADERS = [
     ("kPbrContactShadowsCs", "pbr_contact_shadows.comp", CONTACT_SHADOWS_COMP),
     ("kPbrSsrCs", "pbr_ssr.comp", SSR_COMP),
     ("kPbrTemporalDenoiseCs", "pbr_temporal.comp", TEMPORAL_DENOISE_COMP),
+    ("kPbrShadowFilterCs", "pbr_shadow_filter.comp", SHADOW_FILTER_COMP),
     ("kPbrCompositeCs", "pbr_composite.comp", COMPOSITE_COMP),
 ]
 

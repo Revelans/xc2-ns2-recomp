@@ -1921,7 +1921,9 @@ static void csm_scale_bias(::Ctx* c, float floor_bias) {
     const float rs = std::clamp(cfg.csm_res_scale, 1.0f, 4.0f);
     const float ds = std::clamp(cfg.csm_dist_scale, 1.0f, 2.5f);
     const float bs = std::clamp(cfg.csm_depth_bias, 0.25f, 3.0f);
-    const float new_bias = (std::max)(floor_bias, orig_bias * (ds / rs) * bs);
+    const float d32_mul = cfg.csm_d32_depth ? 0.65f : 1.0f;
+    const float d32_floor = cfg.csm_d32_depth ? (floor_bias * 0.4f) : floor_bias;
+    const float new_bias = (std::max)(d32_floor, orig_bias * (ds / rs) * bs * d32_mul);
     std::memcpy(&bits, &new_bias, 4);
     c->x[8] = bits;
 }
@@ -2668,7 +2670,9 @@ static void arm_csm_shadow_hooks_301(uint64_t main_base) {
         const float bs = std::clamp(cfg.csm_depth_bias, 0.25f, 3.0f);
         c->v[3].f[0] = char_dist;
         if (obj && nxrt::mem::is_mapped(obj + 372ull, 4)) {
-            const float new_bias = (std::max)(1.5e-5f, 1.0e-4f * (char_scale / rs) * bs);
+            const float d32_mul = cfg.csm_d32_depth ? 0.65f : 1.0f;
+            const float d32_floor = cfg.csm_d32_depth ? 6.0e-6f : 1.5e-5f;
+            const float new_bias = (std::max)(d32_floor, 1.0e-4f * (char_scale / rs) * bs * d32_mul);
             std::memcpy(reinterpret_cast<void*>(obj + 372ull), &new_bias, 4);
         }
     });

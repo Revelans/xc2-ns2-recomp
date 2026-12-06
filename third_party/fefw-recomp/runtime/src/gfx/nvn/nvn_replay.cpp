@@ -4461,8 +4461,9 @@ void set_dynamic_state(uint32_t dirty, VkPrimitiveTopology topo, bool indexed, i
                          (mode == NVN_POLYGON_MODE_POINT && (off & NVN_POLYGON_OFFSET_ENABLE_POINT))) ? VK_TRUE : VK_FALSE;
         float units = S.bias_units;
         float factor = S.bias_factor;
-        // Resolution-adapted slope-scaled / normal-offset depth bias for high-res CSM shadow maps (D16_UNORM square depth-only passes).
-        if (P.ncolor == 0 && P.depth.tex != nullptr && P.depth_fmt == VK_FORMAT_D16_UNORM &&
+        // Resolution-adapted slope-scaled / normal-offset depth bias for high-res CSM shadow maps (square DEPTH16 / promoted D32 depth-only passes).
+        if (P.ncolor == 0 && P.depth.tex != nullptr &&
+            (P.depth_fmt == VK_FORMAT_D16_UNORM || (P.depth.tex->b.format == NVN_FORMAT_DEPTH16 && P.depth_fmt == VK_FORMAT_D32_SFLOAT)) &&
             P.extent.width == P.extent.height && P.extent.width >= 256) {
             const auto csm = nxrt::extras::pbr_lighting_live();
             if (csm.csm_enable && csm.csm_normal_bias > 0.001f) {
@@ -4903,16 +4904,25 @@ void pbr_capture_shadow_mask_now(const char* trigger) {
     end_pass();
     tex_ensure_current(sm, *F);
     tex_transition(sm, *F, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
-    extras::pbr_capture_shadow_mask(&device(), F->cb,
-                                    tex_image(sm), tex_vk_format(sm),
-                                    VkExtent2D{se.width, se.height});
+    const bool filtered = extras::pbr_capture_shadow_mask(&device(), F->cb,
+                                                        tex_image(sm), tex_vk_format(sm),
+                                                        VkExtent2D{se.width, se.height});
+    bool wrote_back = false;
+    if (filtered && tex_copy_dest_ok(sm)) {
+        tex_transition(sm, *F, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+        extras::pbr_copy_shadow_mask_back(&device(), F->cb,
+                                          tex_image(sm), tex_vk_format(sm),
+                                          VkExtent2D{se.width, se.height});
+        wrote_back = true;
+    }
     g_dirty = kAllDirty;
     g_pbr_shadow_mask_captured = true;
     static bool s_logged_sm = false;
     if (!s_logged_sm) {
         s_logged_sm = true;
-        NXLOG_I(kTag, "pbr: captured SunShadowMask t%u (%ux%u fmt=%d trigger=%s)",
-                sm->id, se.width, se.height, static_cast<int>(tex_vk_format(sm)), trigger ? trigger : "-");
+        NXLOG_I(kTag, "pbr: captured SunShadowMask t%u (%ux%u fmt=%d trigger=%s filtered=%d writeback=%d)",
+                sm->id, se.width, se.height, static_cast<int>(tex_vk_format(sm)),
+                trigger ? trigger : "-", filtered ? 1 : 0, wrote_back ? 1 : 0);
     }
 }
 
@@ -5336,7 +5346,9 @@ bool begin_draw(int mode, bool indexed, int index_type, VkPrimitiveTopology* top
                         if (view_type_for(b) != VK_IMAGE_VIEW_TYPE_2D) continue;
                         const TexResolved r = resolve_texture(d);
                         if (!r.tex || !tex_gpu(r.tex)) continue;
-                        if (tex_vk_format(r.tex) != VK_FORMAT_D16_UNORM) continue;
+                        const VkFormat rfmt = tex_vk_format(r.tex);
+                        if (rfmt != VK_FORMAT_D16_UNORM &&
+                            !(r.tex->b.format == NVN_FORMAT_DEPTH16 && rfmt == VK_FORMAT_D32_SFLOAT)) continue;
                         const VkExtent3D ext = tex_image_extent(r.tex, 0);
                         if (ext.width != ext.height || ext.width < 256) continue;
                         bool dup = false;

@@ -177,6 +177,12 @@ struct TemporalPush {
 };
 static_assert(sizeof(TemporalPush) == 112);
 
+struct ShadowFilterPush {
+    float dims[4];
+    float params[4];
+};
+static_assert(sizeof(ShadowFilterPush) == 32);
+
 struct CompUbo {
     float dims[4];
     float proj_xy[4];
@@ -201,8 +207,9 @@ struct CompUbo {
     float cfg7[4];
     float cfg8[4];
     float cfg9[4];
+    float cfg10[4];
 };
-static_assert(sizeof(CompUbo) == 592);
+static_assert(sizeof(CompUbo) == 608);
 
 // ---- Vulkan resource management ----------------------------------------------------------------------------------------------------
 struct TrackedTex {
@@ -221,7 +228,7 @@ struct TargetEntry {
     VkFormat etc_fmt = VK_FORMAT_UNDEFINED;
     VkFormat nom_fmt = VK_FORMAT_UNDEFINED;
     TrackedTex gbuf_col, gbuf_etc, gbuf_nom;
-    TrackedTex lin_depth, shadow_raw, shadow_mask;
+    TrackedTex lin_depth, shadow_raw, shadow_raw_full, shadow_mask, shadow_mask_raw;
     bool shadow_mask_valid = false;
     TrackedTex radiance_half, lin_depth_half[2];
     TrackedTex sky_probe[2];
@@ -238,7 +245,9 @@ struct TargetEntry {
         gbuf_nom.destroy(dev);
         lin_depth.destroy(dev);
         shadow_raw.destroy(dev);
+        shadow_raw_full.destroy(dev);
         shadow_mask.destroy(dev);
+        shadow_mask_raw.destroy(dev);
         shadow_mask_valid = false;
         radiance_half.destroy(dev);
         lin_depth_half[0].destroy(dev);
@@ -295,7 +304,7 @@ struct State {
     VkSampler nearest = VK_NULL_HANDLE;
     VkSampler linear = VK_NULL_HANDLE;
     VkDescriptorPool pool = VK_NULL_HANDLE;
-    PipeObj p_lin, p_prep, p_sky, p_ssgi, p_cs, p_ssr, p_temp, p_comp;
+    PipeObj p_lin, p_prep, p_sky, p_ssgi, p_cs, p_ssr, p_temp, p_shadow_filter, p_comp;
     gfx::Buffer comp_ubos[PipeObj::kRing] = {};
 
     static constexpr size_t kMaxEntries = 4;
@@ -551,12 +560,12 @@ bool ensure_init(gfx::Device* dev) {
     vk_gauge_samplers().add(1);
 
     const VkDescriptorPoolSize ps[] = {
-        {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 768},
-        {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 224},
+        {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 960},
+        {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 288},
         {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 64},
     };
     VkDescriptorPoolCreateInfo dpi = {VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
-    dpi.maxSets = PipeObj::kRing * 8;
+    dpi.maxSets = PipeObj::kRing * 9;
     dpi.poolSizeCount = 3;
     dpi.pPoolSizes = ps;
     if (vkCreateDescriptorPool(d, &dpi, nullptr, &s.pool) != VK_SUCCESS) { pbr_shutdown(); return false; }
@@ -569,6 +578,7 @@ bool ensure_init(gfx::Device* dev) {
         !make_pipe_obj(*dev, s.pool, 4, 1, 1, sizeof(ContactShadowsPush), kPbrContactShadowsCs, sizeof(kPbrContactShadowsCs), s.p_cs) ||
         !make_pipe_obj(*dev, s.pool, 4, 1, 0, sizeof(SsrPush), kPbrSsrCs, sizeof(kPbrSsrCs), s.p_ssr) ||
         !make_pipe_obj(*dev, s.pool, 6, 2, 0, sizeof(TemporalPush), kPbrTemporalDenoiseCs, sizeof(kPbrTemporalDenoiseCs), s.p_temp) ||
+        !make_pipe_obj(*dev, s.pool, 3, 1, 0, sizeof(ShadowFilterPush), kPbrShadowFilterCs, sizeof(kPbrShadowFilterCs), s.p_shadow_filter) ||
         !make_pipe_obj(*dev, s.pool, 10, 1, 1, 0, kPbrCompositeCs, sizeof(kPbrCompositeCs), s.p_comp)) {
         NXLOG_E(kTag, "pipeline creation failed");
         pbr_shutdown();
@@ -633,7 +643,13 @@ TargetEntry* get_or_create_entry(gfx::Device& dev, uint32_t w, uint32_t h,
         !mk(e.gbuf_nom, w, h, nom_fmt, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, "pbr_gbuf_nom") ||
         !mk(e.lin_depth, w, h, VK_FORMAT_R32_SFLOAT, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT, "pbr_lin_depth") ||
         !mk(e.shadow_raw, hw, hh, VK_FORMAT_R16_SFLOAT, half_rw, "pbr_shadow_raw") ||
-        !mk(e.shadow_mask, hw, hh, VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, "pbr_shadow_mask") ||
+        !mk(e.shadow_raw_full, w, h, VK_FORMAT_R16_SFLOAT, half_rw, "pbr_shadow_raw_full") ||
+        !mk(e.shadow_mask, w, h, VK_FORMAT_R8G8B8A8_UNORM,
+            VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
+            "pbr_shadow_mask") ||
+        !mk(e.shadow_mask_raw, w, h, VK_FORMAT_R8G8B8A8_UNORM,
+            VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+            "pbr_shadow_mask_raw") ||
         !mk(e.radiance_half, hw, hh, VK_FORMAT_R16G16B16A16_SFLOAT, half_rw, "pbr_radiance_half") ||
         !mk(e.lin_depth_half[0], hw, hh, VK_FORMAT_R32_SFLOAT, half_rw, "pbr_lin_depth_half0") ||
         !mk(e.lin_depth_half[1], hw, hh, VK_FORMAT_R32_SFLOAT, half_rw, "pbr_lin_depth_half1") ||
@@ -960,45 +976,128 @@ void pbr_capture_gbuffer(void* gfx_device, VkCommandBuffer cb,
     maybe_write_diag_json();
 }
 
-void pbr_capture_shadow_mask(void* gfx_device, VkCommandBuffer cb,
+bool pbr_capture_shadow_mask(void* gfx_device, VkCommandBuffer cb,
                              VkImage src_image, VkFormat src_format,
                              VkExtent2D extent) {
     auto* dev = static_cast<gfx::Device*>(gfx_device);
     State& s = st();
     TargetEntry* e = s.last_captured;
     if (!ensure_init(dev) || !cb || !src_image || !e || extent.width < 16 || extent.height < 16) {
+        return false;
+    }
+
+    auto copy_or_blit_in = [&](TrackedTex& dst) {
+        transition_tex(cb, dst, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                       VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT,
+                       VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
+        if (extent.width == e->w && extent.height == e->h && src_format == VK_FORMAT_R8G8B8A8_UNORM) {
+            VkImageCopy region = {};
+            region.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+            region.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+            region.extent = {e->w, e->h, 1};
+            vkCmdCopyImage(cb, src_image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                           dst.img.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
+        } else {
+            VkImageBlit blit = {};
+            blit.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+            blit.srcOffsets[1] = {static_cast<int32_t>(extent.width), static_cast<int32_t>(extent.height), 1};
+            blit.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+            blit.dstOffsets[1] = {static_cast<int32_t>(e->w), static_cast<int32_t>(e->h), 1};
+            vkCmdBlitImage(cb, src_image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                           dst.img.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                           1, &blit, VK_FILTER_LINEAR);
+        }
+    };
+
+    const PbrLightingLive cfg = pbr_lighting_live();
+    const bool do_filter = cfg.shadow_soft_filter && cfg.shadow_soft_radius > 0.05f &&
+                           s.p_shadow_filter.pipe != VK_NULL_HANDLE;
+    if (!do_filter) {
+        copy_or_blit_in(e->shadow_mask);
+        transition_tex(cb, e->shadow_mask, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                       VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                       VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+        e->shadow_mask_valid = true;
+        return false;
+    }
+
+    copy_or_blit_in(e->shadow_mask_raw);
+    transition_tex(cb, e->shadow_mask_raw, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                   VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                   VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+
+    transition_tex(cb, e->shadow_mask, VK_IMAGE_LAYOUT_GENERAL,
+                   VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT,
+                   VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
+
+    const uint32_t slot = s.p_shadow_filter.next;
+    s.p_shadow_filter.next = (s.p_shadow_filter.next + 1) % PipeObj::kRing;
+    VkDescriptorSet sf_set = s.p_shadow_filter.sets[slot];
+    write_desc_compute(dev->device(), sf_set, {
+        {s.linear, {e->shadow_mask_raw.img.view, e->shadow_mask_raw.layout}},
+        {s.nearest, {e->lin_depth.img.view, e->lin_depth.layout}},
+        {s.nearest, {e->gbuf_nom.img.view, e->gbuf_nom.layout}},
+    }, {e->shadow_mask.img.view});
+
+    ShadowFilterPush pc = {};
+    pc.dims[0] = static_cast<float>(e->w);
+    pc.dims[1] = static_cast<float>(e->h);
+    pc.dims[2] = 1.0f / static_cast<float>(e->w);
+    pc.dims[3] = 1.0f / static_cast<float>(e->h);
+    pc.params[0] = std::clamp(cfg.shadow_soft_radius, 0.5f, 4.0f);
+    pc.params[1] = 0.015f;
+    pc.params[2] = 8.0f;
+    pc.params[3] = 1.0f;
+
+    vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, s.p_shadow_filter.pipe);
+    vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, s.p_shadow_filter.pl, 0, 1, &sf_set, 0, nullptr);
+    vkCmdPushConstants(cb, s.p_shadow_filter.pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof pc, &pc);
+    vkCmdDispatch(cb, (e->w + 7) / 8, (e->h + 7) / 8, 1);
+
+    transition_tex(cb, e->shadow_mask, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                   VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+                   VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_TRANSFER_BIT,
+                   VK_ACCESS_2_SHADER_SAMPLED_READ_BIT | VK_ACCESS_2_TRANSFER_READ_BIT);
+    e->shadow_mask_valid = true;
+    return true;
+}
+
+void pbr_copy_shadow_mask_back(void* gfx_device, VkCommandBuffer cb,
+                                VkImage dst_image, VkFormat dst_format,
+                                VkExtent2D extent) {
+    auto* dev = static_cast<gfx::Device*>(gfx_device);
+    State& s = st();
+    TargetEntry* e = s.last_captured;
+    if (!ensure_init(dev) || !cb || !dst_image || !e || !e->shadow_mask_valid ||
+        extent.width < 16 || extent.height < 16) {
         return;
     }
 
-    const uint32_t hw = std::max(1u, (e->w + 1u) / 2u);
-    const uint32_t hh = std::max(1u, (e->h + 1u) / 2u);
+    transition_tex(cb, e->shadow_mask, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                   VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT | VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
+                   VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_READ_BIT);
 
-    transition_tex(cb, e->shadow_mask, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                   VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT,
-                   VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
-
-    if (extent.width == hw && extent.height == hh && src_format == VK_FORMAT_R8G8B8A8_UNORM) {
+    if (extent.width == e->w && extent.height == e->h && dst_format == VK_FORMAT_R8G8B8A8_UNORM) {
         VkImageCopy region = {};
         region.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
         region.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-        region.extent = {hw, hh, 1};
-        vkCmdCopyImage(cb, src_image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                       e->shadow_mask.img.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
+        region.extent = {e->w, e->h, 1};
+        vkCmdCopyImage(cb, e->shadow_mask.img.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                       dst_image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
     } else {
         VkImageBlit blit = {};
         blit.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-        blit.srcOffsets[1] = {static_cast<int32_t>(extent.width), static_cast<int32_t>(extent.height), 1};
+        blit.srcOffsets[1] = {static_cast<int32_t>(e->w), static_cast<int32_t>(e->h), 1};
         blit.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-        blit.dstOffsets[1] = {static_cast<int32_t>(hw), static_cast<int32_t>(hh), 1};
-        vkCmdBlitImage(cb, src_image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                       e->shadow_mask.img.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+        blit.dstOffsets[1] = {static_cast<int32_t>(extent.width), static_cast<int32_t>(extent.height), 1};
+        vkCmdBlitImage(cb, e->shadow_mask.img.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                       dst_image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
                        1, &blit, VK_FILTER_LINEAR);
     }
 
     transition_tex(cb, e->shadow_mask, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-                   VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                   VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_READ_BIT,
                    VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
-    e->shadow_mask_valid = true;
 }
 
 VkImageView pbr_evaluate(void* gfx_device, VkCommandBuffer cb,
@@ -1141,8 +1240,16 @@ VkImageView pbr_evaluate(void* gfx_device, VkCommandBuffer cb,
     ubo.cfg8[3] = cfg.point_light_pbr_enable ? std::clamp(cfg.point_light_pbr_strength, 0.0f, 2.5f) : 0.0f;
     ubo.cfg9[0] = std::clamp(cfg.char_shadow_weight, 0.0f, 1.0f);
     ubo.cfg9[1] = std::clamp(cfg.char_armor_spec, 0.5f, 2.0f);
-    ubo.cfg9[2] = 0.0f;
-    ubo.cfg9[3] = 0.0f;
+    const bool cs_full = cfg.contact_shadows_full_res;
+    ubo.cfg9[2] = cs_full ? 1.0f : 0.0f;
+    const bool outdoor_night = ls.valid && ls.has_time_of_day && ls.sun_simulated &&
+                               (ls.sun_dir_ws[1] > 0.08f) && (std::clamp(ls.sun_weight, 0.0f, 1.0f) < 0.25f);
+    const float moon_eff = (cfg.moon_enable && outdoor_night) ? std::clamp(cfg.moon_strength, 0.0f, 2.0f) : 0.0f;
+    ubo.cfg9[3] = moon_eff;
+    ubo.cfg10[0] = std::clamp(cfg.relink_char_light_couple, 0.0f, 1.5f);
+    ubo.cfg10[1] = 0.0f;
+    ubo.cfg10[2] = 0.0f;
+    ubo.cfg10[3] = 0.0f;
 
     const uint32_t cslot = s.p_comp.next;
     s.p_comp.next = (s.p_comp.next + 1) % PipeObj::kRing;
@@ -1283,8 +1390,11 @@ VkImageView pbr_evaluate(void* gfx_device, VkCommandBuffer cb,
     }
 
     // Pass 3: Screen-space Contact Shadows
+    TrackedTex& cs_dst = cs_full ? e->shadow_raw_full : e->shadow_raw;
+    const uint32_t cs_w = cs_full ? e->w : hw;
+    const uint32_t cs_h = cs_full ? e->h : hh;
     if (need_cs) {
-        transition_tex(cb, e->shadow_raw, VK_IMAGE_LAYOUT_GENERAL,
+        transition_tex(cb, cs_dst, VK_IMAGE_LAYOUT_GENERAL,
                        VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, 0,
                        VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
 
@@ -1299,14 +1409,18 @@ VkImageView pbr_evaluate(void* gfx_device, VkCommandBuffer cb,
             if (sun_w >= 0.15f) {
                 wx = ls.sun_dir_ws[0]; wy = ls.sun_dir_ws[1]; wz = ls.sun_dir_ws[2];
                 cs_mode = 2.0f;
-            } else if (ls.point_light_count > 0 && cam.valid) {
-                const auto& pt = ls.point_lights[0];
-                lx = cam.view.at(0, 0) * pt.pos_ws[0] + cam.view.at(0, 1) * pt.pos_ws[1] + cam.view.at(0, 2) * pt.pos_ws[2] + cam.view.at(0, 3);
-                ly = cam.view.at(1, 0) * pt.pos_ws[0] + cam.view.at(1, 1) * pt.pos_ws[1] + cam.view.at(1, 2) * pt.pos_ws[2] + cam.view.at(1, 3);
-                lz = cam.view.at(2, 0) * pt.pos_ws[0] + cam.view.at(2, 1) * pt.pos_ws[1] + cam.view.at(2, 2) * pt.pos_ws[2] + cam.view.at(2, 3);
-                pt_radius = pt.radius;
+            } else if (cam.valid && (ls.point_light_count > 0 || moon_eff > 0.001f)) {
+                if (ls.point_light_count > 0) {
+                    const auto& pt = ls.point_lights[0];
+                    lx = cam.view.at(0, 0) * pt.pos_ws[0] + cam.view.at(0, 1) * pt.pos_ws[1] + cam.view.at(0, 2) * pt.pos_ws[2] + cam.view.at(0, 3);
+                    ly = cam.view.at(1, 0) * pt.pos_ws[0] + cam.view.at(1, 1) * pt.pos_ws[1] + cam.view.at(1, 2) * pt.pos_ws[2] + cam.view.at(1, 3);
+                    lz = cam.view.at(2, 0) * pt.pos_ws[0] + cam.view.at(2, 1) * pt.pos_ws[1] + cam.view.at(2, 2) * pt.pos_ws[2] + cam.view.at(2, 3);
+                    pt_radius = pt.radius;
+                    is_pt_pos = true;
+                } else {
+                    wx = ls.sun_dir_ws[0]; wy = ls.sun_dir_ws[1]; wz = ls.sun_dir_ws[2];
+                }
                 cs_mode = 3.0f;
-                is_pt_pos = true;
             } else {
                 wx = ls.sun_dir_ws[0]; wy = ls.sun_dir_ws[1]; wz = ls.sun_dir_ws[2];
                 cs_mode = 2.0f;
@@ -1324,8 +1438,8 @@ VkImageView pbr_evaluate(void* gfx_device, VkCommandBuffer cb,
         }
 
         ContactShadowsPush pc = {};
-        pc.dims[0] = static_cast<float>(hw);
-        pc.dims[1] = static_cast<float>(hh);
+        pc.dims[0] = static_cast<float>(cs_w);
+        pc.dims[1] = static_cast<float>(cs_h);
         pc.dims[2] = 1.0f / pc.dims[0];
         pc.dims[3] = 1.0f / pc.dims[1];
         pc.proj_xy[0] = mul_x;
@@ -1362,18 +1476,18 @@ VkImageView pbr_evaluate(void* gfx_device, VkCommandBuffer cb,
             {s.nearest, {e->gbuf_nom.img.view, e->gbuf_nom.layout}},
             {s.nearest, {e->gbuf_etc.img.view, e->gbuf_etc.layout}},
             {s.nearest, {e->sky_probe[curr_idx].img.view, e->sky_probe[curr_idx].layout}},
-        }, {e->shadow_raw.img.view}, s.comp_ubos[cslot].buffer, sizeof ubo);
+        }, {cs_dst.img.view}, s.comp_ubos[cslot].buffer, sizeof ubo);
 
         vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, s.p_cs.pipe);
         vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, s.p_cs.pl, 0, 1, &set, 0, nullptr);
         vkCmdPushConstants(cb, s.p_cs.pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof pc, &pc);
-        vkCmdDispatch(cb, (hw + 7) / 8, (hh + 7) / 8, 1);
+        vkCmdDispatch(cb, (cs_w + 7) / 8, (cs_h + 7) / 8, 1);
 
-        transition_tex(cb, e->shadow_raw, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+        transition_tex(cb, cs_dst, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
                        VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
                        VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
-    } else if (e->shadow_raw.layout == VK_IMAGE_LAYOUT_UNDEFINED) {
-        clear_tex_ro(cb, e->shadow_raw, 1.0f, 0.0f, 0.0f, 0.0f);
+    } else if (cs_dst.layout == VK_IMAGE_LAYOUT_UNDEFINED) {
+        clear_tex_ro(cb, cs_dst, 1.0f, 0.0f, 0.0f, 0.0f);
     }
 
     // Pass 4: Half-res Screen-Space Reflections
@@ -1520,7 +1634,7 @@ VkImageView pbr_evaluate(void* gfx_device, VkCommandBuffer cb,
         {s.nearest, {e->gbuf_nom.img.view, e->gbuf_nom.layout}},
         {s.nearest, {e->lin_depth.img.view, e->lin_depth.layout}},
         {s.linear, {e->gi_hist[curr_idx].img.view, e->gi_hist[curr_idx].layout}},
-        {s.linear, {e->shadow_raw.img.view, e->shadow_raw.layout}},
+        {s.linear, {cs_dst.img.view, cs_dst.layout}},
         {s.linear, {e->ssr_hist[curr_idx].img.view, e->ssr_hist[curr_idx].layout}},
         {s.nearest, {e->sky_probe[curr_idx].img.view, e->sky_probe[curr_idx].layout}},
         {s.linear, {e->shadow_mask.img.view, e->shadow_mask.layout}},
@@ -1571,6 +1685,7 @@ void pbr_shutdown() {
     destroy_pipe_obj(d, s.p_cs);
     destroy_pipe_obj(d, s.p_ssr);
     destroy_pipe_obj(d, s.p_temp);
+    destroy_pipe_obj(d, s.p_shadow_filter);
     destroy_pipe_obj(d, s.p_comp);
     for (auto& b : s.comp_ubos) {
         if (b) { s.dev->destroy_buffer(b); b = gfx::Buffer{}; }

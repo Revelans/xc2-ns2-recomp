@@ -136,6 +136,7 @@ PbrLightingLive clamped_pbr(PbrLightingLive s) {
     s.world_lod_scale = std::clamp(s.world_lod_scale, 1.0f, 4.0f);
     s.shadow_dist_scale = std::clamp(s.shadow_dist_scale, 0.5f, 2.5f);
     s.csm_res_scale = std::clamp(s.csm_res_scale, 1.0f, 4.0f);
+    s.shadow_soft_radius = std::clamp(s.shadow_soft_radius, 0.5f, 4.0f);
     s.csm_dist_scale = std::clamp(s.csm_dist_scale, 1.0f, 2.5f);
     s.csm_depth_bias = std::clamp(s.csm_depth_bias, 0.25f, 3.0f);
     s.csm_normal_bias = std::clamp(s.csm_normal_bias, 0.0f, 4.0f);
@@ -147,6 +148,7 @@ PbrLightingLive clamped_pbr(PbrLightingLive s) {
     s.cloud_shadow_strength = std::clamp(s.cloud_shadow_strength, 0.0f, 1.5f);
     s.cloud_shadow_scale = std::clamp(s.cloud_shadow_scale, 0.5f, 3.0f);
     s.point_light_pbr_strength = std::clamp(s.point_light_pbr_strength, 0.0f, 2.5f);
+    s.moon_strength = std::clamp(s.moon_strength, 0.0f, 2.0f);
     s.relink_ao_tint = std::clamp(s.relink_ao_tint, 0.0f, 1.0f);
     s.relink_shadow_tint = std::clamp(s.relink_shadow_tint, 0.0f, 1.0f);
     s.relink_shadow_sat = std::clamp(s.relink_shadow_sat, 0.8f, 1.6f);
@@ -157,6 +159,7 @@ PbrLightingLive clamped_pbr(PbrLightingLive s) {
     s.relink_metal_boost = std::clamp(s.relink_metal_boost, 0.5f, 2.5f);
     s.relink_foliage_sss = std::clamp(s.relink_foliage_sss, 0.0f, 1.5f);
     s.relink_black_lift = std::clamp(s.relink_black_lift, 0.0f, 0.01f);
+    s.relink_char_light_couple = std::clamp(s.relink_char_light_couple, 0.0f, 1.5f);
     return s;
 }
 
@@ -176,6 +179,7 @@ bool read_preset_file(const std::filesystem::path& path, PbrLightingLive& out) {
     any |= parse_json_float(text, "gtao_strength", tmp.gtao_strength);
     any |= parse_json_float(text, "gtao_radius", tmp.gtao_radius);
     any |= parse_json_bool(text, "contact_shadows_enable", tmp.contact_shadows_enable);
+    any |= parse_json_bool(text, "contact_shadows_full_res", tmp.contact_shadows_full_res);
     any |= parse_json_float(text, "contact_shadows_strength", tmp.contact_shadows_strength);
     any |= parse_json_float(text, "contact_shadows_length", tmp.contact_shadows_length);
     any |= parse_json_float(text, "toon_protection", tmp.toon_protection);
@@ -209,6 +213,9 @@ bool read_preset_file(const std::filesystem::path& path, PbrLightingLive& out) {
     any |= parse_json_bool(text, "shadow_dist_enable", tmp.shadow_dist_enable);
     any |= parse_json_float(text, "shadow_dist_scale", tmp.shadow_dist_scale);
     any |= parse_json_bool(text, "csm_enable", tmp.csm_enable);
+    any |= parse_json_bool(text, "csm_d32_depth", tmp.csm_d32_depth);
+    any |= parse_json_bool(text, "shadow_soft_filter", tmp.shadow_soft_filter);
+    any |= parse_json_float(text, "shadow_soft_radius", tmp.shadow_soft_radius);
     any |= parse_json_float(text, "csm_res_scale", tmp.csm_res_scale);
     any |= parse_json_float(text, "csm_dist_scale", tmp.csm_dist_scale);
     any |= parse_json_float(text, "csm_depth_bias", tmp.csm_depth_bias);
@@ -225,6 +232,8 @@ bool read_preset_file(const std::filesystem::path& path, PbrLightingLive& out) {
     any |= parse_json_float(text, "cloud_shadow_scale", tmp.cloud_shadow_scale);
     any |= parse_json_bool(text, "point_light_pbr_enable", tmp.point_light_pbr_enable);
     any |= parse_json_float(text, "point_light_pbr_strength", tmp.point_light_pbr_strength);
+    any |= parse_json_bool(text, "moon_enable", tmp.moon_enable);
+    any |= parse_json_float(text, "moon_strength", tmp.moon_strength);
     any |= parse_json_bool(text, "relink_mode", tmp.relink_mode);
     any |= parse_json_float(text, "relink_ao_tint", tmp.relink_ao_tint);
     any |= parse_json_float(text, "relink_shadow_tint", tmp.relink_shadow_tint);
@@ -236,6 +245,7 @@ bool read_preset_file(const std::filesystem::path& path, PbrLightingLive& out) {
     any |= parse_json_float(text, "relink_metal_boost", tmp.relink_metal_boost);
     any |= parse_json_float(text, "relink_foliage_sss", tmp.relink_foliage_sss);
     any |= parse_json_float(text, "relink_black_lift", tmp.relink_black_lift);
+    any |= parse_json_float(text, "relink_char_light_couple", tmp.relink_char_light_couple);
     if (!any) return false;
     out = clamped_pbr(tmp);
     return true;
@@ -255,6 +265,7 @@ bool write_preset_file(const std::filesystem::path& path, const PbrLightingLive&
         "  \"gtao_strength\": %.3f,\n"
         "  \"gtao_radius\": %.3f,\n"
         "  \"contact_shadows_enable\": %s,\n"
+        "  \"contact_shadows_full_res\": %s,\n"
         "  \"contact_shadows_strength\": %.3f,\n"
         "  \"contact_shadows_length\": %.3f,\n"
         "  \"toon_protection\": %.3f,\n"
@@ -288,6 +299,9 @@ bool write_preset_file(const std::filesystem::path& path, const PbrLightingLive&
         "  \"shadow_dist_enable\": %s,\n"
         "  \"shadow_dist_scale\": %.3f,\n"
         "  \"csm_enable\": %s,\n"
+        "  \"csm_d32_depth\": %s,\n"
+        "  \"shadow_soft_filter\": %s,\n"
+        "  \"shadow_soft_radius\": %.2f,\n"
         "  \"csm_res_scale\": %.3f,\n"
         "  \"csm_dist_scale\": %.3f,\n"
         "  \"csm_depth_bias\": %.3f,\n"
@@ -304,6 +318,8 @@ bool write_preset_file(const std::filesystem::path& path, const PbrLightingLive&
         "  \"cloud_shadow_scale\": %.2f,\n"
         "  \"point_light_pbr_enable\": %s,\n"
         "  \"point_light_pbr_strength\": %.3f,\n"
+        "  \"moon_enable\": %s,\n"
+        "  \"moon_strength\": %.3f,\n"
         "  \"relink_mode\": %s,\n"
         "  \"relink_ao_tint\": %.3f,\n"
         "  \"relink_shadow_tint\": %.3f,\n"
@@ -314,11 +330,13 @@ bool write_preset_file(const std::filesystem::path& path, const PbrLightingLive&
         "  \"relink_rough_floor\": %.3f,\n"
         "  \"relink_metal_boost\": %.3f,\n"
         "  \"relink_foliage_sss\": %.3f,\n"
-        "  \"relink_black_lift\": %.4f\n"
+        "  \"relink_black_lift\": %.4f,\n"
+        "  \"relink_char_light_couple\": %.3f\n"
         "}\n",
         s.enabled ? "true" : "false", s.debug_view,
         s.gtao_enable ? "true" : "false", s.gtao_strength, s.gtao_radius,
-        s.contact_shadows_enable ? "true" : "false", s.contact_shadows_strength, s.contact_shadows_length,
+        s.contact_shadows_enable ? "true" : "false", s.contact_shadows_full_res ? "true" : "false",
+        s.contact_shadows_strength, s.contact_shadows_length,
         s.toon_protection, s.char_shadow_weight, s.char_armor_spec,
         s.split_x, s.sun_azimuth, s.sun_elevation,
         s.ssgi_enable ? "true" : "false", s.ssgi_strength, s.ssgi_saturation,
@@ -331,7 +349,9 @@ bool write_preset_file(const std::filesystem::path& path, const PbrLightingLive&
         s.atmo_start_dist,
         s.lod_enable ? "true" : "false", s.grass_dist_scale, s.world_lod_scale,
         s.shadow_dist_enable ? "true" : "false", s.shadow_dist_scale,
-        s.csm_enable ? "true" : "false", s.csm_res_scale, s.csm_dist_scale,
+        s.csm_enable ? "true" : "false", s.csm_d32_depth ? "true" : "false",
+        s.shadow_soft_filter ? "true" : "false", s.shadow_soft_radius,
+        s.csm_res_scale, s.csm_dist_scale,
         s.csm_depth_bias, s.csm_normal_bias,
         s.csm_char_dist,
         s.csm_true_sun_angle ? "true" : "false", s.csm_min_sun_pitch,
@@ -340,11 +360,12 @@ bool write_preset_file(const std::filesystem::path& path, const PbrLightingLive&
         s.cloud_shadow_override ? "true" : "false",
         s.cloud_shadow_speed, s.cloud_shadow_strength, s.cloud_shadow_scale,
         s.point_light_pbr_enable ? "true" : "false", s.point_light_pbr_strength,
+        s.moon_enable ? "true" : "false", s.moon_strength,
         s.relink_mode ? "true" : "false",
         s.relink_ao_tint, s.relink_shadow_tint, s.relink_shadow_sat,
         s.relink_terminator_sss, s.relink_rim_strength, s.relink_rim_width,
         s.relink_rough_floor, s.relink_metal_boost, s.relink_foliage_sss,
-        s.relink_black_lift);
+        s.relink_black_lift, s.relink_char_light_couple);
     std::fclose(f);
     std::filesystem::rename(tmp, path, ec);
     if (ec) {
@@ -453,6 +474,7 @@ void refresh_preset_list(bool force) {
 PbrLightingLive make_vivid_preset() {
     PbrLightingLive s;
     s.enabled = true;
+    s.relink_mode = false;
     s.auto_sun = true;
     s.ibl_enable = true;
     s.ibl_strength = 1.25f;
@@ -468,7 +490,7 @@ PbrLightingLive make_vivid_preset() {
     s.lod_enable = true;
     s.grass_dist_scale = 1.80f;
     s.world_lod_scale = 2.50f;
-    s.shadow_dist_enable = false;
+    s.shadow_dist_enable = true;
     s.ssgi_enable = true;
     s.ssgi_strength = 1.65f;
     s.ssgi_saturation = 1.30f;
@@ -487,6 +509,7 @@ PbrLightingLive make_vivid_preset() {
 PbrLightingLive make_soft_preset() {
     PbrLightingLive s;
     s.enabled = true;
+    s.relink_mode = false;
     s.auto_sun = true;
     s.ibl_enable = true;
     s.ibl_strength = 0.70f;
@@ -552,6 +575,7 @@ PbrLightingLive make_relink_preset() {
     s.relink_metal_boost = 1.40f;
     s.relink_foliage_sss = 0.55f;
     s.relink_black_lift = 0.0f;
+    s.relink_char_light_couple = 0.75f;
     return s;
 }
 
@@ -822,6 +846,7 @@ void pbr_overlay_draw(bool* open, uint32_t viewport_w, uint32_t viewport_h, floa
                     if (ue_slider("rl_metal", "脆金属镜面/IBL 增益", &pbr.relink_metal_boost, 0.50f, 2.50f, 1.40f, "%.2f")) changed = true;
                     if (ue_slider("rl_foliage", "植被逆光透射 (Mat=3)", &pbr.relink_foliage_sss, 0.0f, 1.50f, 0.55f, "%.2f")) changed = true;
                     if (ue_slider("rl_black", "插画空气感黑位抬升", &pbr.relink_black_lift, 0.0f, 0.010f, 0.0f, "%.4f")) changed = true;
+                    if (ue_slider("rl_char_cpl", "角色光影环境融入 (阴影/夜色/二分)", &pbr.relink_char_light_couple, 0.0f, 1.50f, 0.75f, "%.2f")) changed = true;
                 }
             }
 
@@ -885,6 +910,10 @@ void pbr_overlay_draw(bool* open, uint32_t viewport_w, uint32_t viewport_h, floa
                 if (pbr.point_light_pbr_enable) {
                     if (ue_slider("pt_pbr_str", "点光源 PBR 强度", &pbr.point_light_pbr_strength, 0.0f, 2.5f, 0.85f, "%.2f")) changed = true;
                 }
+                if (ue_toggle("moon_on", "启用野外夜间月光 (火把优先/野外兜底)", &pbr.moon_enable)) changed = true;
+                if (pbr.moon_enable) {
+                    if (ue_slider("moon_str", "月光与月影强度", &pbr.moon_strength, 0.0f, 2.0f, 0.75f, "%.2f")) changed = true;
+                }
             }
 
             if (ImGui::CollapsingHeader("Skylighting 反差 & 大气散射", ImGuiTreeNodeFlags_DefaultOpen)) {
@@ -921,6 +950,12 @@ void pbr_overlay_draw(bool* open, uint32_t viewport_w, uint32_t viewport_h, floa
                 ImGui::TextDisabled("独立于 PBR 开关；实时重建 Shadow Map 与级联距离");
                 if (pbr.csm_enable) {
                     if (ue_slider("csm_res", "Shadow Map 分辨率倍率", &pbr.csm_res_scale, 1.0f, 4.0f, 2.0f, "%.1fx")) changed = true;
+                    if (ue_toggle("csm_d32", "32-bit 浮点阴影深度 (D16→D32)", &pbr.csm_d32_depth)) changed = true;
+                    ImGui::TextDisabled("切换 D16/D32 于下次阴影贴图重建（或微调分辨率倍率）生效");
+                    if (ue_toggle("shw_soft_on", "SunShadowMask 双边软阴影滤波 (全分辨率)", &pbr.shadow_soft_filter)) changed = true;
+                    if (pbr.shadow_soft_filter) {
+                        if (ue_slider("shw_soft_rad", "软阴影滤波半径", &pbr.shadow_soft_radius, 0.5f, 4.0f, 1.75f, "%.2f px")) changed = true;
+                    }
                     if (ue_slider("csm_char", "角色阴影聚焦距离", &pbr.csm_char_dist, 10.0f, 100.0f, 25.0f, "%.0f m")) changed = true;
                     if (ue_toggle("csm_true_sun", "真实太阳阴影角度 (解锁早晚长影)", &pbr.csm_true_sun_angle)) changed = true;
                     if (pbr.csm_true_sun_angle) {
@@ -960,6 +995,7 @@ void pbr_overlay_draw(bool* open, uint32_t viewport_w, uint32_t viewport_h, floa
             if (ImGui::CollapsingHeader("屏幕空间接触阴影")) {
                 if (ue_toggle("cs_on", "启用接触阴影", &pbr.contact_shadows_enable)) changed = true;
                 if (pbr.contact_shadows_enable) {
+                    if (ue_toggle("cs_full_res", "全分辨率接触阴影 (关闭则半分辨率省性能)", &pbr.contact_shadows_full_res)) changed = true;
                     if (ue_slider("cs_str", "阴影强度", &pbr.contact_shadows_strength, 0.0f, 1.0f, 0.65f, "%.2f")) changed = true;
                     if (ue_slider("cs_len", "射线步进长度", &pbr.contact_shadows_length, 0.02f, 0.25f, 0.08f, "%.2f")) changed = true;
                     if (ue_slider("cs_az", "测试太阳方位角", &pbr.sun_azimuth, 0.0f, 6.28f, 0.65f, "%.2f")) changed = true;
@@ -1218,10 +1254,14 @@ void write_diag_pack_meta(const std::filesystem::path& dir, const char* ts_str,
         "    \"debug_view\": %d,\n"
         "    \"split_x\": %.3f,\n"
         "    \"relink_mode\": %s,\n"
+        "    \"relink_char_light_couple\": %.3f,\n"
         "    \"toon_protection\": %.3f,\n"
         "    \"char_shadow_weight\": %.3f,\n"
         "    \"char_armor_spec\": %.3f,\n"
         "    \"csm_enable\": %s,\n"
+        "    \"csm_d32_depth\": %s,\n"
+        "    \"shadow_soft_filter\": %s,\n"
+        "    \"shadow_soft_radius\": %.2f,\n"
         "    \"csm_res_scale\": %.2f,\n"
         "    \"csm_char_dist\": %.1f,\n"
         "    \"csm_true_sun_angle\": %s,\n"
@@ -1234,13 +1274,16 @@ void write_diag_pack_meta(const std::filesystem::path& dir, const char* ts_str,
         "    \"cloud_shadow_strength\": %.2f,\n"
         "    \"cloud_shadow_scale\": %.2f,\n"
         "    \"gtao_strength\": %.3f,\n"
+        "    \"contact_shadows_full_res\": %s,\n"
         "    \"contact_shadows_strength\": %.3f,\n"
         "    \"ssgi_strength\": %.3f,\n"
         "    \"ssr_strength\": %.3f,\n"
         "    \"ibl_strength\": %.3f,\n"
         "    \"skylight_strength\": %.3f,\n"
         "    \"shadow_contrast\": %.3f,\n"
-        "    \"point_light_pbr_strength\": %.3f\n"
+        "    \"point_light_pbr_strength\": %.3f,\n"
+        "    \"moon_enable\": %s,\n"
+        "    \"moon_strength\": %.3f\n"
         "  },\n"
         "  \"light_snapshot\": {\n"
         "    \"valid\": %s,\n"
@@ -1263,16 +1306,19 @@ void write_diag_pack_meta(const std::filesystem::path& dir, const char* ts_str,
         "    \"point_lights\": [\n",
         ts_str,
         cfg.enabled ? "true" : "false", cfg.debug_view, cfg.split_x,
-        cfg.relink_mode ? "true" : "false",
+        cfg.relink_mode ? "true" : "false", cfg.relink_char_light_couple,
         cfg.toon_protection, cfg.char_shadow_weight, cfg.char_armor_spec,
-        cfg.csm_enable ? "true" : "false", cfg.csm_res_scale, cfg.csm_char_dist,
+        cfg.csm_enable ? "true" : "false", cfg.csm_d32_depth ? "true" : "false",
+        cfg.shadow_soft_filter ? "true" : "false", cfg.shadow_soft_radius,
+        cfg.csm_res_scale, cfg.csm_char_dist,
         cfg.csm_true_sun_angle ? "true" : "false", cfg.csm_min_sun_pitch,
         cfg.sim_sun_arc ? "true" : "false", cfg.sim_sun_azim_offset, cfg.sun_smooth_time,
         cfg.cloud_shadow_override ? "true" : "false",
         cfg.cloud_shadow_speed, cfg.cloud_shadow_strength, cfg.cloud_shadow_scale,
-        cfg.gtao_strength, cfg.contact_shadows_strength, cfg.ssgi_strength,
+        cfg.gtao_strength, cfg.contact_shadows_full_res ? "true" : "false", cfg.contact_shadows_strength, cfg.ssgi_strength,
         cfg.ssr_strength, cfg.ibl_strength, cfg.skylight_strength,
         cfg.shadow_contrast, cfg.point_light_pbr_strength,
+        cfg.moon_enable ? "true" : "false", cfg.moon_strength,
         ls.valid ? "true" : "false", ls.sun_active ? "true" : "false", ls.sun_weight,
         ls.has_time_of_day ? "true" : "false", ls.time_of_day,
         ls.sun_simulated ? "true" : "false",

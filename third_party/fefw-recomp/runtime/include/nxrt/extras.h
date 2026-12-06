@@ -176,12 +176,13 @@ void hdr_resolve_levels(const HdrSettings& s, bool display_hdr, float display_pe
 
 // ---- Experimental PBR & Lighting Enhancement (Phase 2) ---------------------------------------------------------------------------
 struct PbrLightingLive {
-    bool enabled = false;
+    bool enabled = true;
     int debug_view = 0;   // 0=Final, 1=Albedo, 2=Normal, 3=Roughness, 4=Metalness, 5=MatID, 6=GTAO, 7=ContactShadows, 8=LinearDepth, 9=SSGI, 10=SSR, 11=SkyIBL, 12=Atmo, 13=Clay
     bool gtao_enable = true;
     float gtao_strength = 0.85f;
     float gtao_radius = 1.2f;
     bool contact_shadows_enable = true;
+    bool contact_shadows_full_res = true;
     float contact_shadows_strength = 0.65f;
     float contact_shadows_length = 0.08f;
     float toon_protection = 0.75f;
@@ -209,12 +210,15 @@ struct PbrLightingLive {
     float atmo_density = 0.65f;
     float atmo_sun_halo = 0.75f;
     float atmo_start_dist = 55.0f;
-    bool lod_enable = false;
+    bool lod_enable = true;
     float grass_dist_scale = 1.6f;
     float world_lod_scale = 2.0f;
-    bool shadow_dist_enable = false;
+    bool shadow_dist_enable = true;
     float shadow_dist_scale = 1.0f;
-    bool csm_enable = false;
+    bool csm_enable = true;
+    bool csm_d32_depth = true;
+    bool shadow_soft_filter = true;
+    float shadow_soft_radius = 1.75f;
     float csm_res_scale = 2.0f;
     float csm_dist_scale = 1.5f;
     float csm_depth_bias = 1.0f;
@@ -222,7 +226,7 @@ struct PbrLightingLive {
     float csm_char_dist = 25.0f;
     bool csm_true_sun_angle = true;
     float csm_min_sun_pitch = 18.0f;
-    bool sim_sun_arc = false;
+    bool sim_sun_arc = true;
     float sim_sun_azim_offset = 0.0f;
     float sun_smooth_time = 1.2f;
     bool cloud_shadow_override = true;
@@ -231,7 +235,9 @@ struct PbrLightingLive {
     float cloud_shadow_scale = 1.50f;
     bool point_light_pbr_enable = true;
     float point_light_pbr_strength = 0.85f;
-    bool relink_mode = false;
+    bool moon_enable = true;
+    float moon_strength = 0.75f;
+    bool relink_mode = true;
     float relink_ao_tint = 0.65f;
     float relink_shadow_tint = 0.45f;
     float relink_shadow_sat = 1.18f;
@@ -242,6 +248,7 @@ struct PbrLightingLive {
     float relink_metal_boost = 1.40f;
     float relink_foliage_sss = 0.55f;
     float relink_black_lift = 0.0f;
+    float relink_char_light_couple = 0.75f;
 };
 PbrLightingLive pbr_lighting_live();
 void set_pbr_lighting_live(const PbrLightingLive& s);

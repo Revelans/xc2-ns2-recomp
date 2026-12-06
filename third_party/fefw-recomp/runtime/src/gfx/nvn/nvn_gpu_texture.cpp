@@ -27,6 +27,7 @@
 #include <vector>
 
 #include "nxrt/config.h"
+#include "nxrt/extras.h"
 #include "nxrt/render_quality.h"
 #include "nxrt/ftrace.h"
 #include "nxrt/gfx_tuning.h"
@@ -622,6 +623,26 @@ TexGpu* create_texture_gpu(Texture* t, float want_scale) {
             const VkFormat t2 = want;
             want = alt;
             alt = t2;
+        }
+    }
+    if (!to_bc7 && want == VK_FORMAT_D16_UNORM && alt == VK_FORMAT_D32_SFLOAT &&
+        g->fmt->nvn == NVN_FORMAT_DEPTH16 &&
+        s.type == VK_IMAGE_TYPE_2D && !s.cube && s.samples == 1 &&
+        s.base.width == s.base.height && s.base.width >= 256 &&
+        extras::pbr_lighting_live().csm_d32_depth) {
+        static const bool d32_linear_ok = []() {
+            VkFormatProperties fp = {};
+            vkGetPhysicalDeviceFormatProperties(device().physical(), VK_FORMAT_D32_SFLOAT, &fp);
+            return (fp.optimalTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT) != 0;
+        }();
+        if (d32_linear_ok) {
+            std::swap(want, alt);
+            static std::atomic<uint32_t> s_promo_count{0};
+            const uint32_t n = s_promo_count.fetch_add(1, std::memory_order_relaxed);
+            if (n < 16u) {
+                NXLOG_I(kTag, "shadow map texture %u: DEPTH16 %ux%u promoted to D32_SFLOAT",
+                        t->id, s.base.width, s.base.height);
+            }
         }
     }
 
@@ -2277,6 +2298,11 @@ bool tex_is_depth(Texture* t) { return t->fmt && t->fmt->aspect != kAspectColor;
 bool tex_copy_source_ok(Texture* t) {
     TexGpu* g = tex_or_null(t);
     return g && (g->usage & VK_IMAGE_USAGE_TRANSFER_SRC_BIT) && g->layout != VK_IMAGE_LAYOUT_UNDEFINED && shape_of(*t).samples <= 1;
+}
+
+bool tex_copy_dest_ok(Texture* t) {
+    TexGpu* g = tex_or_null(t);
+    return g && (g->usage & VK_IMAGE_USAGE_TRANSFER_DST_BIT) && shape_of(*t).samples <= 1;
 }
 
 VkImageView tex_sampled_view(Texture* t, const ViewRequest& req) {
