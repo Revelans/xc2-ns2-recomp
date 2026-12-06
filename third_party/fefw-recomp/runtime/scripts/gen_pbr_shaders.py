@@ -467,6 +467,11 @@ void main() {
     float pt_fade = 1.0;
     float max_pt_dist = 1e6;
     if (pc.params.w > 2.5) {
+        float pt_night_w = 1.0 - smoothstep(0.0, 0.15, clamp(cs_ubo.engine_sun_dir.w, 0.0, 1.0));
+        if (pt_night_w <= 0.001) {
+            imageStore(u_shadow_raw, hp, vec4(1.0, 0.0, 0.0, 0.0));
+            return;
+        }
         int n_pts = (cs_ubo.inv_v_trans.w > 0.5) ? clamp(int(cs_ubo.engine_char_dir.w + 0.5), 0, 8) : 0;
         if (n_pts > 0) {
             vec3 world_pos = cs_ubo.inv_v_trans.xyz + vs_to_ws_vec_cs(view_pos);
@@ -502,14 +507,14 @@ void main() {
             }
             ldir = normalize(ws_to_vs_vec_cs(best_to_l_ws));
             max_pt_dist = best_dist;
-            pt_fade = 1.0 - smoothstep(best_rad * 0.70, best_rad, best_dist);
+            pt_fade = (1.0 - smoothstep(best_rad * 0.70, best_rad, best_dist)) * pt_night_w;
         } else {
             vec3 to_pt = pc.light_dir_vs.xyz - view_pos;
             float pt_dist = length(to_pt);
             ldir = to_pt / max(pt_dist, 1e-4);
             max_pt_dist = pt_dist;
             float pt_rad = max(pc.v_row1.w, 0.5);
-            pt_fade = 1.0 - smoothstep(pt_rad * 0.65, pt_rad, pt_dist);
+            pt_fade = (1.0 - smoothstep(pt_rad * 0.65, pt_rad, pt_dist)) * pt_night_w;
             if (pt_fade <= 0.001) {
                 imageStore(u_shadow_raw, hp, vec4(1.0, 0.0, 0.0, 0.0));
                 return;
@@ -517,6 +522,11 @@ void main() {
         }
     } else if (pc.params.w > 1.5) {
         ldir = normalize(pc.light_dir_vs.xyz);
+        pt_fade = smoothstep(0.15, 0.65, clamp(cs_ubo.engine_sun_dir.w, 0.0, 1.0));
+        if (pt_fade <= 0.001) {
+            imageStore(u_shadow_raw, hp, vec4(1.0, 0.0, 0.0, 0.0));
+            return;
+        }
     } else if (pc.params.w > 0.5) {
         vec4 sp = texelFetch(u_sky_probe, ivec2(3, 0), 0);
         vec3 virtual_vs = normalize(vec3(0.28, 0.86, 0.42));
@@ -874,7 +884,7 @@ layout(set = 0, binding = 11, std140) uniform CompUbo {
     vec4 inv_v_row2;       // xyz: row 2 of inv(view) rotation
     vec4 inv_v_trans;      // xyz: camera world pos, w: inv_v_trans valid
     vec4 manual_sun_ws;    // xyz: normalized manual sun world dir, w: auto_sun
-    vec4 engine_sun_dir;   // xyz: engine sun dir (toward sun), w: sun_active
+    vec4 engine_sun_dir;   // xyz: engine sun dir (toward sun), w: smoothed sun_weight [0, 1]
     vec4 engine_sun_col;   // rgb: engine sun color, a: sun_intensity
     vec4 engine_amb_col;   // rgb: engine ambient color, a: snapshot_valid
     vec4 engine_char_dir;  // xyz: engine char/toon key dir, w: point_light_count
@@ -956,7 +966,7 @@ vec3 hdr_debug_map(vec3 c) {
     return (v / (vec3(1.0) + v)) * 0.55;
 }
 
-bool draw_light_swatches(ivec2 p, vec3 sun_dir_ws, bool engine_sun_on, out vec3 sw_out) {
+bool draw_light_swatches(ivec2 p, vec3 sun_dir_ws, float sun_w, out vec3 sw_out) {
     sw_out = vec3(0.0);
     if (p.y < 16 || p.y >= 52 || p.x < 16) return false;
     int n_pts = clamp(int(ubo.engine_char_dir.w + 0.5), 0, 8);
@@ -965,7 +975,7 @@ bool draw_light_swatches(ivec2 p, vec3 sun_dir_ws, bool engine_sun_on, out vec3 
     int slot = rel_x / 36;
     if (slot >= total_slots || (rel_x % 36) >= 32) return false;
     if (slot == 0) sw_out = sun_dir_ws * 0.5 + 0.5;
-    else if (slot == 1) sw_out = engine_sun_on ? (ubo.engine_sun_col.rgb * ubo.engine_sun_col.a) : vec3(0.20, 0.02, 0.02);
+    else if (slot == 1) sw_out = mix(vec3(0.20, 0.02, 0.02), ubo.engine_sun_col.rgb * ubo.engine_sun_col.a, sun_w);
     else if (slot == 2) sw_out = ubo.engine_amb_col.rgb;
     else sw_out = ubo.pt_col_int[slot - 3].rgb;
     return true;
@@ -1006,10 +1016,14 @@ void main() {
     vec3 gnd = max(texelFetch(u_sky_probe, ivec2(2, 0), 0).rgb, vec3(0.02));
     vec4 sun_p = texelFetch(u_sky_probe, ivec2(3, 0), 0);
     bool have_engine_lights = (ubo.engine_amb_col.w > 0.5);
-    bool engine_sun_on = have_engine_lights && (ubo.engine_sun_dir.w > 0.5);
+    float sun_w = have_engine_lights ? clamp(ubo.engine_sun_dir.w, 0.0, 1.0) : 0.0;
+    vec3 eng_sun_d = normalize(ubo.engine_sun_dir.xyz);
+    vec3 eng_chr_d = normalize(ubo.engine_char_dir.xyz);
+    vec3 blended_d = mix(eng_chr_d, eng_sun_d, smoothstep(0.02, 0.25, sun_w));
+    vec3 eng_dir_ws = (length(blended_d) > 1e-4) ? normalize(blended_d) : eng_sun_d;
     vec3 sun_dir_ws = (ubo.manual_sun_ws.w > 0.5)
         ? (have_engine_lights
-            ? (engine_sun_on ? normalize(ubo.engine_sun_dir.xyz) : normalize(ubo.engine_char_dir.xyz))
+            ? eng_dir_ws
             : ((sun_p.w > 0.15 && length(sun_p.xyz) > 0.5) ? normalize(sun_p.xyz) : normalize(ubo.manual_sun_ws.xyz)))
         : normalize(ubo.manual_sun_ws.xyz);
 
@@ -1070,7 +1084,7 @@ void main() {
     if (center_z <= 0.01 || center_z > 2000.0) {
         if (dbg == 14) {
             vec3 sw;
-            if (draw_light_swatches(p, sun_dir_ws, engine_sun_on, sw)) {
+            if (draw_light_swatches(p, sun_dir_ws, sun_w, sw)) {
                 imageStore(u_out, p, vec4(hdr_debug_map(sw), 1.0));
                 return;
             }
@@ -1098,7 +1112,7 @@ void main() {
 
     if (dbg == 14) {
         vec3 sw;
-        if (draw_light_swatches(p, sun_dir_ws, engine_sun_on, sw)) {
+        if (draw_light_swatches(p, sun_dir_ws, sun_w, sw)) {
             imageStore(u_out, p, vec4(hdr_debug_map(sw), 1.0));
             return;
         }
@@ -1141,10 +1155,10 @@ void main() {
 
     const vec3 luma_w = vec3(0.2126, 0.7152, 0.0722);
     vec3 sun_tint = vec3(1.0);
-    if (engine_sun_on) {
+    if (sun_w > 0.001) {
         vec3 sc = max(ubo.engine_sun_col.rgb, vec3(0.0));
         float sl = max(dot(sc, luma_w), 1e-4);
-        sun_tint = clamp(sc / sl, vec3(0.65), vec3(1.45));
+        sun_tint = mix(vec3(1.0), clamp(sc / sl, vec3(0.65), vec3(1.45)), sun_w);
     }
     vec3 albedo_lin = is_clay ? vec3(0.5) : pow(max(gcol.rgb, vec3(0.0)), vec3(2.2));
     float metalness = getc.r;
@@ -1197,7 +1211,7 @@ void main() {
     }
     if (is_relink && (ubo.cfg6.y > 0.001 || abs(ubo.cfg6.z - 1.0) > 0.005)) {
         float est_cs = est_lit * mix(1.0, cs, 0.5);
-        float lit_cs = (have_sm && engine_sun_on) ? mix(sun_vis * mix(1.0, cs, 0.5), est_cs, 0.20) : est_cs;
+        float lit_cs = have_sm ? mix(est_cs, mix(sun_vis * mix(1.0, cs, 0.5), est_cs, 0.20), sun_w) : est_cs;
         float shadow_w = (1.0 - smoothstep(0.18, 0.78, lit_cs)) * ((mat_id == 2u) ? 0.65 : 1.0);
         out_rgb *= mix(vec3(1.0), cool_hue, clamp(shadow_w * ubo.cfg6.y * 0.45, 0.0, 0.50));
         float sh_luma = dot(max(out_rgb, vec3(0.0)), luma_w);
@@ -1232,8 +1246,11 @@ void main() {
         ? mix(hor, zen, pow(clamp(R_ws.y, 0.0, 1.0), 0.65))
         : mix(hor, gnd, pow(clamp(-R_ws.y, 0.0, 1.0), 0.55));
     float sun_glint = pow(max(dot(R_ws, sun_dir_ws), 0.0), mix(128.0, 8.0, eff_rough)) * (smooth_f * smooth_f);
-    if (have_sm && engine_sun_on) {
-        sun_glint *= mix(0.15, 1.0, sun_vis * mix(1.0, cs, 0.6));
+    if (have_engine_lights) {
+        sun_glint *= mix(0.20, 1.0, sun_w);
+    }
+    if (have_sm) {
+        sun_glint *= mix(1.0, mix(0.15, 1.0, sun_vis * mix(1.0, cs, 0.6)), sun_w);
     }
     vec3 sky_ibl_col = min(hemi_sky, vec3(0.55)) + min(max(hor, vec3(0.35)) * sun_tint, vec3(0.75)) * (sun_glint * 0.90);
     float dist_nonmetal = 1.0 - smoothstep(30.0, 110.0, center_z);
@@ -1378,6 +1395,9 @@ void main() {
         float fwd_gate = pow(max(cos_t, 0.0), 4.0);
         vec3 sun_col = clamp(max(hor, vec3(0.55)) * sun_tint, vec3(0.0), vec3(1.6));
         vec3 halo_add = sun_col * min(mie * 1.4, 2.0) * halo_mask * fwd_gate * ubo.cfg5.y * 0.04;
+        if (have_engine_lights) {
+            halo_add *= mix(0.15, 1.0, sun_w);
+        }
         atmo_vis = atmo_col * blend_a + halo_add;
         if (ubo.cfg4.z > 0.5 && (ubo.cfg4.w > 0.001 || ubo.cfg5.y > 0.001)) {
             out_rgb = mix(out_rgb, atmo_col, blend_a) + halo_add;

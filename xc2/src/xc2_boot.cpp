@@ -1969,28 +1969,58 @@ static void csm_maybe_resize_char_shadow_rt(::Ctx* c, uint64_t obj, bool enable,
     NXLOG_I("xc2-csm", "DrPixlShadowObjDir (character/dynamic shadow) live resize: %.0f -> %.0f", cur_sz, target_sz);
 }
 
-static void compute_sim_sun_dir_301(float tod, float azim_offset_deg, float out_dir[3]) {
+static void compute_sim_sun_dir_301(float tod, float azim_offset_deg, float min_pitch_deg, float out_dir[3]) {
     constexpr float kDegToRad = 3.14159265f / 180.0f;
     float t = std::fmod(tod, 1.0f);
     if (t < 0.0f) t += 1.0f;
     const float hour = t * 24.0f;
-    float lx = 0.0f, ly = 1.0f, lz = 0.0f;
-    if (hour >= 5.5f && hour <= 19.0f) {
-        const float u = (hour - 5.5f) / 13.5f;
+    const float min_y = std::sin(std::clamp(min_pitch_deg, 10.0f, 75.0f) * kDegToRad);
+
+    auto smoothstep_h = [](float e0, float e1, float x) -> float {
+        const float v = std::clamp((x - e0) / (e1 - e0), 0.0f, 1.0f);
+        return v * v * (3.0f - 2.0f * v);
+    };
+    auto eval_day = [&](float h, float& lx, float& ly, float& lz) {
+        const float u = std::clamp((h - 5.25f) / 14.0f, 0.0f, 1.0f);
         const float theta = u * 3.14159265f;
         const float tilt = 24.0f * kDegToRad;
         lx = std::cos(theta);
-        ly = (std::max)(std::sin(theta) * std::cos(tilt), 0.2079f);
+        ly = (std::max)(std::sin(theta) * std::cos(tilt), min_y);
         lz = std::sin(theta) * std::sin(tilt);
-    } else {
-        const float night_h = (hour >= 19.0f) ? (hour - 19.0f) : (hour + 5.0f);
-        const float u = night_h / 10.5f;
+    };
+    auto eval_night = [&](float h, float& lx, float& ly, float& lz) {
+        const float night_h = (h >= 18.75f) ? (h - 18.75f) : (h + 5.25f);
+        const float u = std::clamp(night_h / 11.0f, 0.0f, 1.0f);
         const float theta = u * 3.14159265f;
         const float tilt = 32.0f * kDegToRad;
         lx = -std::cos(theta);
-        ly = (std::max)(std::sin(theta) * std::cos(tilt), 0.2588f);
+        ly = (std::max)(std::sin(theta) * std::cos(tilt), (std::max)(min_y, 0.2588f));
         lz = -std::sin(theta) * std::sin(tilt);
+    };
+
+    float lx = 0.0f, ly = 1.0f, lz = 0.0f;
+    if (hour >= 5.25f && hour < 5.75f) {
+        float nx = 0.0f, ny = 1.0f, nz = 0.0f, dx = 0.0f, dy = 1.0f, dz = 0.0f;
+        eval_night(hour, nx, ny, nz);
+        eval_day(hour, dx, dy, dz);
+        const float w = smoothstep_h(5.25f, 5.75f, hour);
+        lx = nx + (dx - nx) * w;
+        ly = ny + (dy - ny) * w;
+        lz = nz + (dz - nz) * w;
+    } else if (hour >= 5.75f && hour < 18.75f) {
+        eval_day(hour, lx, ly, lz);
+    } else if (hour >= 18.75f && hour < 19.25f) {
+        float dx = 0.0f, dy = 1.0f, dz = 0.0f, nx = 0.0f, ny = 1.0f, nz = 0.0f;
+        eval_day(hour, dx, dy, dz);
+        eval_night(hour, nx, ny, nz);
+        const float w = smoothstep_h(18.75f, 19.25f, hour);
+        lx = dx + (nx - dx) * w;
+        ly = dy + (ny - dy) * w;
+        lz = dz + (nz - dz) * w;
+    } else {
+        eval_night(hour, lx, ly, lz);
     }
+
     const float base_azim = (143.0f + azim_offset_deg) * kDegToRad;
     const float ca = std::cos(base_azim);
     const float sa = std::sin(base_azim);
@@ -2056,8 +2086,6 @@ static void sample_xc2_light_snapshot_301(uint64_t main_base) {
         snap.sun_color[2] = (std::max)(0.0f, sun_col[2]);
     }
     snap.sun_intensity = std::isfinite(sun_int) ? (std::max)(0.0f, sun_int) : 0.0f;
-    const float sun_col_max = (std::max)({snap.sun_color[0], snap.sun_color[1], snap.sun_color[2]});
-    snap.sun_active = (snap.sun_intensity > 1e-3f && sun_col_max > 1e-4f);
 
     float tod = -1.0f;
     if (read_t(ctx + 7520ull, tod) && std::isfinite(tod) && tod >= 0.0f && tod <= 2.0f) {
@@ -2069,7 +2097,8 @@ static void sample_xc2_light_snapshot_301(uint64_t main_base) {
 
     const auto pbr_cfg = nxrt::extras::pbr_lighting_live();
     if (pbr_cfg.sim_sun_arc && snap.has_time_of_day) {
-        compute_sim_sun_dir_301(snap.time_of_day, pbr_cfg.sim_sun_azim_offset, snap.sun_dir_ws);
+        const float min_pitch = pbr_cfg.csm_enable ? pbr_cfg.csm_min_sun_pitch : 12.0f;
+        compute_sim_sun_dir_301(snap.time_of_day, pbr_cfg.sim_sun_azim_offset, min_pitch, snap.sun_dir_ws);
         snap.sun_simulated = true;
     }
 
@@ -2097,6 +2126,128 @@ static void sample_xc2_light_snapshot_301(uint64_t main_base) {
 
     float cam_pos[3] = {};
     const bool have_cam = read_t(main_base + 0x11a9b20ull, cam_pos) && finite3(cam_pos);
+
+    auto smoothstep_f = [](float e0, float e1, float x) -> float {
+        const float v = std::clamp((x - e0) / (e1 - e0), 0.0f, 1.0f);
+        return v * v * (3.0f - 2.0f * v);
+    };
+    const float sun_luma = 0.2126f * snap.sun_color[0] + 0.7152f * snap.sun_color[1] + 0.0722f * snap.sun_color[2];
+    const float raw_sun_weight = smoothstep_f(0.02f, 0.35f, snap.sun_intensity) *
+                                 smoothstep_f(0.08f, 0.65f, sun_luma);
+
+    {
+        static std::mutex s_smooth_mu;
+        static struct {
+            bool initialized = false;
+            std::chrono::steady_clock::time_point last_tp{};
+            bool prev_has_tod = false;
+            float prev_tod = 0.0f;
+            bool prev_sim = false;
+            bool prev_have_cam = false;
+            float prev_cam_pos[3] = {};
+            float sun_weight = 0.0f;
+            float sun_intensity = 0.0f;
+            float sun_color[3] = {1.0f, 1.0f, 1.0f};
+            float sun_dir_ws[3] = {0.0f, 1.0f, 0.0f};
+        } s_smooth;
+
+        const auto now_tp = std::chrono::steady_clock::now();
+        std::lock_guard<std::mutex> lk(s_smooth_mu);
+        const float dt = s_smooth.initialized
+            ? std::chrono::duration<float>(now_tp - s_smooth.last_tp).count()
+            : 0.0f;
+
+        if (s_smooth.initialized && dt < 1e-4f) {
+            snap.sun_weight = s_smooth.sun_weight;
+            snap.sun_intensity = s_smooth.sun_intensity;
+            for (int i = 0; i < 3; ++i) {
+                snap.sun_color[i] = s_smooth.sun_color[i];
+                snap.sun_dir_ws[i] = s_smooth.sun_dir_ws[i];
+            }
+        } else {
+            bool hard_reset = !s_smooth.initialized || (pbr_cfg.sun_smooth_time <= 0.01f) || (dt > 0.5f);
+            if (!hard_reset && have_cam && s_smooth.prev_have_cam) {
+                const float dx = cam_pos[0] - s_smooth.prev_cam_pos[0];
+                const float dy = cam_pos[1] - s_smooth.prev_cam_pos[1];
+                const float dz = cam_pos[2] - s_smooth.prev_cam_pos[2];
+                if (dx * dx + dy * dy + dz * dz > 50.0f * 50.0f) {
+                    hard_reset = true;
+                }
+            }
+
+            if (hard_reset) {
+                s_smooth.initialized = true;
+                s_smooth.sun_weight = raw_sun_weight;
+                s_smooth.sun_intensity = snap.sun_intensity;
+                for (int i = 0; i < 3; ++i) {
+                    s_smooth.sun_color[i] = snap.sun_color[i];
+                    s_smooth.sun_dir_ws[i] = snap.sun_dir_ws[i];
+                }
+            } else {
+                float tau_w = std::clamp(pbr_cfg.sun_smooth_time, 0.05f, 4.0f);
+                float tau_dir = (std::max)(0.25f, tau_w * 0.5f);
+                if (snap.has_time_of_day && s_smooth.prev_has_tod) {
+                    float tod_delta = std::fabs(snap.time_of_day - s_smooth.prev_tod);
+                    if (tod_delta > 0.5f) tod_delta = 1.0f - tod_delta;
+                    if (tod_delta > 0.04f || (dt > 1e-4f && (tod_delta / dt) > 0.03f)) {
+                        tau_w = (std::min)(tau_w, 0.12f);
+                        tau_dir = (std::min)(tau_dir, 0.12f);
+                    }
+                }
+                if (snap.sun_simulated != s_smooth.prev_sim) {
+                    tau_w = (std::min)(tau_w, 0.12f);
+                    tau_dir = (std::min)(tau_dir, 0.12f);
+                }
+
+                const float dt_clamped = std::clamp(dt, 1e-4f, 0.1f);
+                const float alpha_w = 1.0f - std::exp(-dt_clamped / tau_w);
+                const float alpha_dir = 1.0f - std::exp(-dt_clamped / tau_dir);
+
+                s_smooth.sun_weight += (raw_sun_weight - s_smooth.sun_weight) * alpha_w;
+                s_smooth.sun_intensity += (snap.sun_intensity - s_smooth.sun_intensity) * alpha_w;
+                for (int i = 0; i < 3; ++i) {
+                    s_smooth.sun_color[i] += (snap.sun_color[i] - s_smooth.sun_color[i]) * alpha_w;
+                }
+
+                const float dot = s_smooth.sun_dir_ws[0] * snap.sun_dir_ws[0] +
+                                  s_smooth.sun_dir_ws[1] * snap.sun_dir_ws[1] +
+                                  s_smooth.sun_dir_ws[2] * snap.sun_dir_ws[2];
+                if (dot < -0.95f) {
+                    for (int i = 0; i < 3; ++i) s_smooth.sun_dir_ws[i] = snap.sun_dir_ws[i];
+                } else {
+                    float bx = s_smooth.sun_dir_ws[0] + (snap.sun_dir_ws[0] - s_smooth.sun_dir_ws[0]) * alpha_dir;
+                    float by = s_smooth.sun_dir_ws[1] + (snap.sun_dir_ws[1] - s_smooth.sun_dir_ws[1]) * alpha_dir;
+                    float bz = s_smooth.sun_dir_ws[2] + (snap.sun_dir_ws[2] - s_smooth.sun_dir_ws[2]) * alpha_dir;
+                    const float blen = std::sqrt(bx * bx + by * by + bz * bz);
+                    if (blen > 1e-5f) {
+                        const float inv = 1.0f / blen;
+                        s_smooth.sun_dir_ws[0] = bx * inv;
+                        s_smooth.sun_dir_ws[1] = by * inv;
+                        s_smooth.sun_dir_ws[2] = bz * inv;
+                    } else {
+                        for (int i = 0; i < 3; ++i) s_smooth.sun_dir_ws[i] = snap.sun_dir_ws[i];
+                    }
+                }
+            }
+
+            s_smooth.last_tp = now_tp;
+            s_smooth.prev_has_tod = snap.has_time_of_day;
+            s_smooth.prev_tod = snap.time_of_day;
+            s_smooth.prev_sim = snap.sun_simulated;
+            s_smooth.prev_have_cam = have_cam;
+            if (have_cam) {
+                for (int i = 0; i < 3; ++i) s_smooth.prev_cam_pos[i] = cam_pos[i];
+            }
+
+            snap.sun_weight = s_smooth.sun_weight;
+            snap.sun_intensity = s_smooth.sun_intensity;
+            for (int i = 0; i < 3; ++i) {
+                snap.sun_color[i] = s_smooth.sun_color[i];
+                snap.sun_dir_ws[i] = s_smooth.sun_dir_ws[i];
+            }
+        }
+    }
+    snap.sun_active = (snap.sun_weight > 0.05f);
 
     struct RankedLight {
         nxrt::extras::PbrPointLight pt;
@@ -2311,10 +2462,10 @@ static void sample_xc2_light_snapshot_301(uint64_t main_base) {
         const int sim_flag = snap.sun_simulated ? 1 : 0;
         if (snap.has_secondary_dir) {
             NXLOG_I("xc2-light",
-                    "snapshot: sun=%d dc=%d tod=%02d:%02d(%.3f) sim=%d dir=(%.2f,%.2f,%.2f) col=(%.2f,%.2f,%.2f) int=%.2f "
+                    "snapshot: sun=%d w=%.2f dc=%d tod=%02d:%02d(%.3f) sim=%d dir=(%.2f,%.2f,%.2f) col=(%.2f,%.2f,%.2f) int=%.2f "
                     "amb=(%.2f,%.2f,%.2f) chr=(%.2f,%.2f,%.2f) sec=(%.2f,%.2f,%.2f) "
                     "scol=(%.2f,%.2f,%.2f) pts=%u/%u/%u",
-                    sun_flag, dir_count, tod_hh, tod_mm, tod_raw, sim_flag,
+                    sun_flag, snap.sun_weight, dir_count, tod_hh, tod_mm, tod_raw, sim_flag,
                     snap.sun_dir_ws[0], snap.sun_dir_ws[1], snap.sun_dir_ws[2],
                     snap.sun_color[0], snap.sun_color[1], snap.sun_color[2], snap.sun_intensity,
                     snap.ambient_color[0], snap.ambient_color[1], snap.ambient_color[2],
@@ -2324,9 +2475,9 @@ static void sample_xc2_light_snapshot_301(uint64_t main_base) {
                     snap.point_light_count, snap.visible_point_lights, snap.total_point_lights);
         } else {
             NXLOG_I("xc2-light",
-                    "snapshot: sun=%d dc=%d tod=%02d:%02d(%.3f) sim=%d dir=(%.2f,%.2f,%.2f) col=(%.2f,%.2f,%.2f) int=%.2f "
+                    "snapshot: sun=%d w=%.2f dc=%d tod=%02d:%02d(%.3f) sim=%d dir=(%.2f,%.2f,%.2f) col=(%.2f,%.2f,%.2f) int=%.2f "
                     "amb=(%.2f,%.2f,%.2f) chr=(%.2f,%.2f,%.2f) pts=%u/%u/%u",
-                    sun_flag, dir_count, tod_hh, tod_mm, tod_raw, sim_flag,
+                    sun_flag, snap.sun_weight, dir_count, tod_hh, tod_mm, tod_raw, sim_flag,
                     snap.sun_dir_ws[0], snap.sun_dir_ws[1], snap.sun_dir_ws[2],
                     snap.sun_color[0], snap.sun_color[1], snap.sun_color[2], snap.sun_intensity,
                     snap.ambient_color[0], snap.ambient_color[1], snap.ambient_color[2],
@@ -2382,19 +2533,17 @@ static void arm_csm_shadow_hooks_301(uint64_t main_base) {
         if (!c) return;
         const auto cfg = nxrt::extras::pbr_lighting_live();
         if (!cfg.csm_enable || (!cfg.csm_true_sun_angle && !cfg.sim_sun_arc)) return;
-        const float orig_pitch = c->v[2].f[0];
+        const float orig_zenith = c->v[2].f[0];
         float sx = c->v[0].f[0];
         float sz = c->v[1].f[0];
         float sy = 0.0f;
         bool use_sim = false;
         if (cfg.sim_sun_arc) {
             const auto snap = nxrt::extras::pbr_light_snapshot();
-            if (snap.valid && snap.has_time_of_day) {
-                float sim_dir[3] = {};
-                compute_sim_sun_dir_301(snap.time_of_day, cfg.sim_sun_azim_offset, sim_dir);
-                sx = -sim_dir[0];
-                sy = -sim_dir[1];
-                sz = -sim_dir[2];
+            if (snap.valid && snap.sun_simulated) {
+                sx = -snap.sun_dir_ws[0];
+                sy = -snap.sun_dir_ws[1];
+                sz = -snap.sun_dir_ws[2];
                 c->v[0].f[0] = sx;
                 c->v[1].f[0] = sz;
                 use_sim = true;
@@ -2412,14 +2561,16 @@ static void arm_csm_shadow_hooks_301(uint64_t main_base) {
         const float true_pitch = std::atan2(std::fabs(sy), horiz) * 57.2957795f;
         const float min_p = std::clamp(cfg.csm_min_sun_pitch, 10.0f, 75.0f);
         const float applied = std::clamp(true_pitch, min_p, 85.0f);
+        // env[892] is zenith angle (y = -cos(theta), xz = sin(theta)*horiz)
+        const float applied_zenith = 90.0f - applied;
         static std::atomic<float> s_last_logged{-999.0f};
         const float prev = s_last_logged.load(std::memory_order_relaxed);
         if (prev < -100.0f || std::fabs(applied - prev) >= 2.0f) {
             s_last_logged.store(applied, std::memory_order_relaxed);
-            NXLOG_I("xc2-csm", "shadow pitch override (%s): env=%.1f deg, sun=(%.3f,%.3f,%.3f) true=%.1f deg -> applied=%.1f deg (min=%.0f)",
-                    use_sim ? "sim" : "engine", orig_pitch, sx, sy, sz, true_pitch, applied, min_p);
+            NXLOG_I("xc2-csm", "shadow pitch override (%s): env_zenith=%.1f deg (elev=%.1f), sun=(%.3f,%.3f,%.3f) true_elev=%.1f deg -> elev=%.1f deg (zenith=%.1f, min=%.0f)",
+                    use_sim ? "sim" : "engine", orig_zenith, 90.0f - orig_zenith, sx, sy, sz, true_pitch, applied, applied_zenith, min_p);
         }
-        c->v[2].f[0] = applied;
+        c->v[2].f[0] = applied_zenith;
     });
 
     // SunShadowMask pass (0x7100841b30): keep gDistAlpha[0] (character/dynamic shadow fade) in lockstep with csm_char_dist
@@ -2436,6 +2587,61 @@ static void arm_csm_shadow_hooks_301(uint64_t main_base) {
         vals[0] *= char_scale;
         vals[1] *= char_scale;
         std::memcpy(reinterpret_cast<void*>(buf), vals, sizeof vals);
+    });
+
+    // SunShadowMask pass (0x7100841b30): soften & slow native cloud shadow (shadowCloudSize / shadowCloudStr / shadowCloudScrollSpeed)
+    nxrt::hook_add_inline(main_base + 0x8429bcull, [](::Ctx* c, uint64_t, void*) {
+        if (!c) return;
+        const auto cfg = nxrt::extras::pbr_lighting_live();
+        if (!cfg.cloud_shadow_override) return;
+        const float orig = c->v[0].f[0];
+        if (!std::isfinite(orig) || orig <= 1e-3f) return;
+        const float scl = std::clamp(cfg.cloud_shadow_scale, 0.5f, 3.0f);
+        c->v[0].f[0] = (std::max)(1.0f, orig * scl);
+    });
+    nxrt::hook_add_inline(main_base + 0x842a64ull, [](::Ctx* c, uint64_t, void*) {
+        if (!c) return;
+        const auto cfg = nxrt::extras::pbr_lighting_live();
+        if (!cfg.cloud_shadow_override) return;
+        const float orig = c->v[1].f[0];
+        if (!std::isfinite(orig)) return;
+        const float mult = std::clamp(cfg.cloud_shadow_strength, 0.0f, 1.5f);
+        c->v[1].f[0] = std::clamp(orig * mult, 0.0f, 1.0f);
+    });
+    nxrt::hook_add_inline(main_base + 0x842a80ull, [](::Ctx* c, uint64_t, void*) {
+        if (!c) return;
+        const auto cfg = nxrt::extras::pbr_lighting_live();
+        if (!cfg.cloud_shadow_override) return;
+        const float orig = c->v[0].f[0];
+        if (!std::isfinite(orig)) return;
+        const float mult = std::clamp(cfg.cloud_shadow_speed, 0.0f, 2.0f);
+        const float applied = orig * mult;
+        c->v[0].f[0] = applied;
+
+        static std::mutex s_cloud_log_mu;
+        static float s_last_orig = -1.0f;
+        static float s_last_mult = -1.0f;
+        static float s_last_str = -1.0f;
+        static float s_last_scl = -1.0f;
+        bool log_now = false;
+        {
+            std::lock_guard<std::mutex> lk(s_cloud_log_mu);
+            if (s_last_orig < 0.0f ||
+                std::fabs(orig - s_last_orig) > 0.05f ||
+                std::fabs(mult - s_last_mult) > 0.02f ||
+                std::fabs(cfg.cloud_shadow_strength - s_last_str) > 0.02f ||
+                std::fabs(cfg.cloud_shadow_scale - s_last_scl) > 0.05f) {
+                log_now = true;
+                s_last_orig = orig;
+                s_last_mult = mult;
+                s_last_str = cfg.cloud_shadow_strength;
+                s_last_scl = cfg.cloud_shadow_scale;
+            }
+        }
+        if (log_now) {
+            NXLOG_I("xc2-cloud", "cloud shadow override: speed %.2f -> %.2f (%.2fx), str_mul=%.2fx, scale=%.2fx",
+                    orig, applied, mult, cfg.cloud_shadow_strength, cfg.cloud_shadow_scale);
+        }
     });
 
     // DrPixlShadowObjDir::update (0x7100861230): live-resize character/dynamic shadow RT + focus DIRSHW_FARMAX (100m -> csm_char_dist) + bias
@@ -2473,7 +2679,7 @@ static void arm_csm_shadow_hooks_301(uint64_t main_base) {
         return 0;
     });
 
-    NXLOG_I("xc2-csm", "hooked CSM res/splits/bias (0x846078..0x8462cc) + true sun pitch (0x8463a8) + gDistAlpha[0] (0x8422b8) + DrPixlShadowObjDir live resize (0x861448) + DrLightMan snapshot (0xb8eaa0, 0x841120)");
+    NXLOG_I("xc2-csm", "hooked CSM res/splits/bias (0x846078..0x8462cc) + true sun pitch (0x8463a8) + gDistAlpha[0] (0x8422b8) + cloud shadow (0x8429bc/a64/a80) + DrPixlShadowObjDir live resize (0x861448) + DrLightMan snapshot (0xb8eaa0, 0x841120)");
 }
 
 static void arm_teardown_cadence_301(uint64_t main_base, int64_t fps) {

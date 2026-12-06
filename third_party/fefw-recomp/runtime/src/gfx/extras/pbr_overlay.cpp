@@ -139,6 +139,10 @@ PbrLightingLive clamped_pbr(PbrLightingLive s) {
     s.csm_char_dist = std::clamp(s.csm_char_dist, 10.0f, 100.0f);
     s.csm_min_sun_pitch = std::clamp(s.csm_min_sun_pitch, 10.0f, 75.0f);
     s.sim_sun_azim_offset = std::clamp(s.sim_sun_azim_offset, -180.0f, 180.0f);
+    s.sun_smooth_time = std::clamp(s.sun_smooth_time, 0.0f, 4.0f);
+    s.cloud_shadow_speed = std::clamp(s.cloud_shadow_speed, 0.0f, 2.0f);
+    s.cloud_shadow_strength = std::clamp(s.cloud_shadow_strength, 0.0f, 1.5f);
+    s.cloud_shadow_scale = std::clamp(s.cloud_shadow_scale, 0.5f, 3.0f);
     s.point_light_pbr_strength = std::clamp(s.point_light_pbr_strength, 0.0f, 2.5f);
     s.relink_ao_tint = std::clamp(s.relink_ao_tint, 0.0f, 1.0f);
     s.relink_shadow_tint = std::clamp(s.relink_shadow_tint, 0.0f, 1.0f);
@@ -209,6 +213,11 @@ bool read_preset_file(const std::filesystem::path& path, PbrLightingLive& out) {
     any |= parse_json_float(text, "csm_min_sun_pitch", tmp.csm_min_sun_pitch);
     any |= parse_json_bool(text, "sim_sun_arc", tmp.sim_sun_arc);
     any |= parse_json_float(text, "sim_sun_azim_offset", tmp.sim_sun_azim_offset);
+    any |= parse_json_float(text, "sun_smooth_time", tmp.sun_smooth_time);
+    any |= parse_json_bool(text, "cloud_shadow_override", tmp.cloud_shadow_override);
+    any |= parse_json_float(text, "cloud_shadow_speed", tmp.cloud_shadow_speed);
+    any |= parse_json_float(text, "cloud_shadow_strength", tmp.cloud_shadow_strength);
+    any |= parse_json_float(text, "cloud_shadow_scale", tmp.cloud_shadow_scale);
     any |= parse_json_bool(text, "point_light_pbr_enable", tmp.point_light_pbr_enable);
     any |= parse_json_float(text, "point_light_pbr_strength", tmp.point_light_pbr_strength);
     any |= parse_json_bool(text, "relink_mode", tmp.relink_mode);
@@ -281,6 +290,11 @@ bool write_preset_file(const std::filesystem::path& path, const PbrLightingLive&
         "  \"csm_min_sun_pitch\": %.1f,\n"
         "  \"sim_sun_arc\": %s,\n"
         "  \"sim_sun_azim_offset\": %.1f,\n"
+        "  \"sun_smooth_time\": %.2f,\n"
+        "  \"cloud_shadow_override\": %s,\n"
+        "  \"cloud_shadow_speed\": %.2f,\n"
+        "  \"cloud_shadow_strength\": %.2f,\n"
+        "  \"cloud_shadow_scale\": %.2f,\n"
         "  \"point_light_pbr_enable\": %s,\n"
         "  \"point_light_pbr_strength\": %.3f,\n"
         "  \"relink_mode\": %s,\n"
@@ -314,6 +328,9 @@ bool write_preset_file(const std::filesystem::path& path, const PbrLightingLive&
         s.csm_char_dist,
         s.csm_true_sun_angle ? "true" : "false", s.csm_min_sun_pitch,
         s.sim_sun_arc ? "true" : "false", s.sim_sun_azim_offset,
+        s.sun_smooth_time,
+        s.cloud_shadow_override ? "true" : "false",
+        s.cloud_shadow_speed, s.cloud_shadow_strength, s.cloud_shadow_scale,
         s.point_light_pbr_enable ? "true" : "false", s.point_light_pbr_strength,
         s.relink_mode ? "true" : "false",
         s.relink_ao_tint, s.relink_shadow_tint, s.relink_shadow_sat,
@@ -797,6 +814,13 @@ void pbr_overlay_draw(bool* open, uint32_t viewport_w, uint32_t viewport_h, floa
                 if (pbr.sim_sun_arc) {
                     if (ue_slider("sim_sun_azim", "太阳轨迹方位偏移", &pbr.sim_sun_azim_offset, -180.0f, 180.0f, 0.0f, "%.0f°")) changed = true;
                 }
+                if (ue_slider("sun_smooth_time", "太阳/云影平滑时间", &pbr.sun_smooth_time, 0.0f, 4.0f, 1.2f, "%.2f s")) changed = true;
+                if (ue_toggle("cloud_shw_ovr", "自然化云影流速与柔化 (原生云影)", &pbr.cloud_shadow_override)) changed = true;
+                if (pbr.cloud_shadow_override) {
+                    if (ue_slider("cloud_shw_spd", "云影飘动速度倍率", &pbr.cloud_shadow_speed, 0.0f, 2.0f, 0.25f, "%.2fx")) changed = true;
+                    if (ue_slider("cloud_shw_str", "云影压暗浓度倍率", &pbr.cloud_shadow_strength, 0.0f, 1.5f, 0.60f, "%.2fx")) changed = true;
+                    if (ue_slider("cloud_shw_scl", "云影云团尺度倍率", &pbr.cloud_shadow_scale, 0.5f, 3.0f, 1.50f, "%.2fx")) changed = true;
+                }
                 {
                     const PbrLightSnapshot ls = pbr_light_snapshot();
                     if (ls.valid) {
@@ -816,8 +840,9 @@ void pbr_overlay_draw(bool* open, uint32_t viewport_w, uint32_t viewport_h, floa
                                                "引擎实景光源: %s | 仰角 %.0f° 方位 %.0f°",
                                                sun_label, pitch, azim);
                         }
-                        ImGui::TextDisabled("主光 RGB(%.2f,%.2f,%.2f)×%.2f | 环境 RGB(%.2f,%.2f,%.2f)",
+                        ImGui::TextDisabled("主光 RGB(%.2f,%.2f,%.2f)×%.2f (直射权重 %.0f%%) | 环境 RGB(%.2f,%.2f,%.2f)",
                                             ls.sun_color[0], ls.sun_color[1], ls.sun_color[2], ls.sun_intensity,
+                                            ls.sun_weight * 100.0f,
                                             ls.ambient_color[0], ls.ambient_color[1], ls.ambient_color[2]);
                         ImGui::TextDisabled("动态点光源: Top %u / 可见 %u / 总计 %u%s",
                                             ls.point_light_count, ls.visible_point_lights, ls.total_point_lights,

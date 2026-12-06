@@ -1077,7 +1077,7 @@ VkImageView pbr_evaluate(void* gfx_device, VkCommandBuffer cb,
     ubo.engine_sun_dir[0] = ls.sun_dir_ws[0];
     ubo.engine_sun_dir[1] = ls.sun_dir_ws[1];
     ubo.engine_sun_dir[2] = ls.sun_dir_ws[2];
-    ubo.engine_sun_dir[3] = (ls.valid && ls.sun_active) ? 1.0f : 0.0f;
+    ubo.engine_sun_dir[3] = ls.valid ? std::clamp(ls.sun_weight, 0.0f, 1.0f) : 0.0f;
     ubo.engine_sun_col[0] = ls.sun_color[0];
     ubo.engine_sun_col[1] = ls.sun_color[1];
     ubo.engine_sun_col[2] = ls.sun_color[2];
@@ -1290,7 +1290,8 @@ VkImageView pbr_evaluate(void* gfx_device, VkCommandBuffer cb,
         bool is_pt_pos = false;
 
         if (cfg.auto_sun && ls.valid) {
-            if (ls.sun_active) {
+            const float sun_w = std::clamp(ls.sun_weight, 0.0f, 1.0f);
+            if (sun_w >= 0.15f) {
                 wx = ls.sun_dir_ws[0]; wy = ls.sun_dir_ws[1]; wz = ls.sun_dir_ws[2];
                 cs_mode = 2.0f;
             } else if (ls.point_light_count > 0 && cam.valid) {
@@ -1302,7 +1303,7 @@ VkImageView pbr_evaluate(void* gfx_device, VkCommandBuffer cb,
                 cs_mode = 3.0f;
                 is_pt_pos = true;
             } else {
-                wx = ls.char_dir_ws[0]; wy = ls.char_dir_ws[1]; wz = ls.char_dir_ws[2];
+                wx = ls.sun_dir_ws[0]; wy = ls.sun_dir_ws[1]; wz = ls.sun_dir_ws[2];
                 cs_mode = 2.0f;
             }
         }

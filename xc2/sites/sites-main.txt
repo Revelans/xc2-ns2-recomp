@@ -129,3 +129,6 @@ inline 71008462cc      # DrPixlShadowCacheMan::update C2 depth bias before str w
 inline 71008422b8      # SunShadowMask pass before gDistAlpha[0..3] upload (sync entry 0 with DIRSHW_FARMAX)
 inline 7100861448      # DrPixlShadowObjDir::update after fmov s3,#100.0f (live RT resize + DIRSHW_FARMAX + bias)
 inline 71008463a8      # DrPixlShadowCacheMan::update before deg2rad load (override baked env[892] shadow pitch with true sun elevation)
+inline 71008429bc      # SunShadowMask pass after ldr s0,[x28,#940] (scale shadowCloudSize)
+inline 7100842a64      # SunShadowMask pass after ldr s1,[x28,#936] (scale shadowCloudStr)
+inline 7100842a80      # SunShadowMask pass after ldr s0,[x28,#948] (scale shadowCloudScrollSpeed)

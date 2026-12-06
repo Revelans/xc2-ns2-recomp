@@ -222,6 +222,11 @@ struct PbrLightingLive {
     float csm_min_sun_pitch = 18.0f;
     bool sim_sun_arc = false;
     float sim_sun_azim_offset = 0.0f;
+    float sun_smooth_time = 1.2f;
+    bool cloud_shadow_override = true;
+    float cloud_shadow_speed = 0.25f;
+    float cloud_shadow_strength = 0.60f;
+    float cloud_shadow_scale = 1.50f;
     bool point_light_pbr_enable = true;
     float point_light_pbr_strength = 0.85f;
     bool relink_mode = false;
@@ -251,6 +256,7 @@ struct PbrLightSnapshot {
     static constexpr uint32_t kMaxPointLights = 8;
     bool valid = false;
     bool sun_active = false;
+    float sun_weight = 0.0f;
     bool has_time_of_day = false;
     float time_of_day = 0.0f;
     bool sun_simulated = false;
