@@ -1031,7 +1031,7 @@ void main() {
         vec3 gi_rgb = max(gi_sample.rgb, vec3(0.0));
         float luma = dot(gi_rgb, luma_w);
         vec3 gi_sat = max(mix(vec3(luma), gi_rgb, ubo.cfg2.y), vec3(0.0));
-        float gi_char = (mat_id == 2u) ? mix(0.35, 1.0, char_scale) : 1.0;
+        float gi_char = (mat_id == 2u) ? mix(is_relink ? 0.0 : 0.20, 1.0, char_scale) : 1.0;
         out_rgb += gi_sat * albedo_wet * (1.0 - metalness * 0.85) * ubo.cfg2.x * gi_char;
     }
 
@@ -1057,7 +1057,7 @@ void main() {
     vec3 final_refl = (ubo.cfg3.x > 0.5)
         ? mix(ibl_refl, max(ssr_sample.rgb, vec3(0.0)), ssr_a)
         : (max(ssr_sample.rgb, vec3(0.0)) * ssr_a);
-    float refl_char = (mat_id == 2u) ? ((metalness > 0.45) ? 0.85 : char_scale * 0.18) : 1.0;
+    float refl_char = (mat_id == 2u) ? ((metalness > 0.45) ? 0.90 : (is_relink ? 0.0 : char_scale * 0.18)) : 1.0;
     float metal_gain = (is_relink && metalness > 0.45) ? ubo.cfg7.w : 1.0;
     vec3 refl_w = clamp(F * refl_char * metal_gain, vec3(0.0), vec3(0.95));
 
@@ -1079,26 +1079,31 @@ void main() {
     // 4.5) Relink Stylized Material Passes: Character Terminator SSS, Depth Rim Light, Foliage Backlit SSS
     if (is_relink) {
         float NdotL = dot(N_ws, sun_dir_ws);
+        bool is_foliage = (mat_id == 3u) || (mat_id == 1u && metalness < 0.08 && gcol.g > gcol.r * 1.06 && gcol.g > gcol.b * 1.06);
         if (mat_id == 2u) {
             if (metalness < 0.45 && ubo.cfg6.w > 0.001) {
-                float band = exp(-pow((NdotL - 0.06) / 0.22, 2.0));
-                out_rgb += albedo_lin * vec3(1.0, 0.42, 0.20) * band * ubo.cfg6.w * 0.28;
+                float key_nl = mix(NdotL, dot(N_vs, normalize(vec3(0.35, 0.45, 0.82))), 0.45);
+                float geom_band = exp(-pow((key_nl - 0.06) / 0.24, 2.0));
+                float lit_band = smoothstep(0.08, 0.45, est_lit) * (1.0 - smoothstep(0.55, 1.15, est_lit));
+                float band = clamp(geom_band * 0.70 + lit_band * 0.65, 0.0, 1.2);
+                vec3 warm_tint = albedo_lin * vec3(1.0, 0.35, 0.15);
+                out_rgb += warm_tint * band * ubo.cfg6.w * 0.32;
             }
             if (ubo.cfg7.x > 0.001) {
                 vec2 rim_dir = normalize(vec2(N_vs.x, -N_vs.y) + vec2(1e-4, 0.0));
-                float offset_px = clamp(ubo.cfg7.y * (6.0 / max(center_z, 1.5)), 1.0, ubo.cfg7.y * 1.5);
+                float res_scale = max(ubo.dims.y / 720.0, 1.0);
+                float offset_px = clamp(ubo.cfg7.y * res_scale * (4.0 / max(center_z, 1.5)), 1.0, ubo.cfg7.y * res_scale * 1.5);
                 vec2 rim_uv = clamp(uv + rim_dir * ubo.dims.zw * offset_px, vec2(0.0), vec2(1.0));
                 float sample_z = textureLod(u_lin_depth, rim_uv, 0.0).r;
-                float sil = smoothstep(0.08, 0.35, (sample_z - center_z) / max(center_z, 0.5));
-                float rim_fresnel = pow(1.0 - NdotV, 2.0);
-                float rim_sun = smoothstep(-0.3, 0.6, NdotL * 0.5 + 0.5);
-                vec3 rim_col = mix(hor, zen, 0.30) * 0.85 + vec3(0.15);
-                out_rgb += rim_col * sil * rim_fresnel * rim_sun * ubo.cfg7.x * 0.65;
+                float sil = smoothstep(0.06, 0.30, (sample_z - center_z) / max(center_z, 0.5));
+                float rim_mask = pow(1.0 - NdotV, 3.0) * 0.45 + sil * pow(1.0 - NdotV, 1.3) * 1.1;
+                vec3 rim_col = mix(hor, zen, 0.25) * 0.85 + vec3(0.22);
+                out_rgb += rim_col * clamp(rim_mask, 0.0, 1.4) * ubo.cfg7.x * 0.55;
             }
-        } else if (mat_id == 3u && ubo.cfg8.x > 0.001) {
-            float backlit = pow(clamp(dot(-sun_dir_ws, V_ray_ws), 0.0, 1.0), 3.0) * 0.7
-                          + 0.3 * clamp(NdotL * 0.5 + 0.5, 0.0, 1.0);
-            out_rgb += albedo_lin * vec3(1.05, 1.15, 0.75) * backlit * ubo.cfg8.x * 0.32 * mix(0.4, 1.0, ao);
+        } else if (is_foliage && ubo.cfg8.x > 0.001) {
+            float backlit = pow(clamp(dot(-sun_dir_ws, V_ray_ws), 0.0, 1.0), 2.5) * 0.65
+                          + 0.35 * clamp(NdotL * 0.5 + 0.5, 0.0, 1.0);
+            out_rgb += albedo_lin * vec3(1.05, 1.22, 0.72) * backlit * ubo.cfg8.x * 0.35 * mix(0.45, 1.0, ao);
         }
     }
 

@@ -362,7 +362,8 @@ void maybe_write_diag_json(bool force = false) {
         "    \"atmo_enable\": %s,\n"
         "    \"atmo_strength\": %.3f,\n"
         "    \"atmo_density\": %.3f,\n"
-        "    \"atmo_sun_halo\": %.3f\n"
+        "    \"atmo_sun_halo\": %.3f,\n"
+        "    \"relink_mode\": %s\n"
         "  },\n"
         "  \"diag\": {\n"
         "    \"gbuf_seen_frames\": %llu,\n"
@@ -395,6 +396,7 @@ void maybe_write_diag_json(bool force = false) {
         cfg.ibl_enable ? "true" : "false", cfg.ibl_strength, cfg.wetness,
         cfg.skylight_enable ? "true" : "false", cfg.skylight_strength, cfg.shadow_contrast,
         cfg.atmo_enable ? "true" : "false", cfg.atmo_strength, cfg.atmo_density, cfg.atmo_sun_halo,
+        cfg.relink_mode ? "true" : "false",
         static_cast<unsigned long long>(snap.gbuf_seen_frames),
         static_cast<unsigned long long>(snap.gbuf_captured_frames),
         static_cast<unsigned long long>(snap.tonemap_hits),
