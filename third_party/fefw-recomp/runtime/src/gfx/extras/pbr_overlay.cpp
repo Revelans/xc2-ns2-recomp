@@ -108,7 +108,7 @@ bool parse_json_float(const std::string& json, const char* key, float& out) {
 }
 
 PbrLightingLive clamped_pbr(PbrLightingLive s) {
-    s.debug_view = std::clamp(s.debug_view, 0, 12);
+    s.debug_view = std::clamp(s.debug_view, 0, 13);
     s.gtao_strength = std::clamp(s.gtao_strength, 0.0f, 2.0f);
     s.gtao_radius = std::clamp(s.gtao_radius, 0.2f, 4.0f);
     s.contact_shadows_strength = std::clamp(s.contact_shadows_strength, 0.0f, 1.0f);
@@ -136,6 +136,16 @@ PbrLightingLive clamped_pbr(PbrLightingLive s) {
     s.csm_dist_scale = std::clamp(s.csm_dist_scale, 1.0f, 2.5f);
     s.csm_depth_bias = std::clamp(s.csm_depth_bias, 0.25f, 3.0f);
     s.csm_normal_bias = std::clamp(s.csm_normal_bias, 0.0f, 4.0f);
+    s.relink_ao_tint = std::clamp(s.relink_ao_tint, 0.0f, 1.0f);
+    s.relink_shadow_tint = std::clamp(s.relink_shadow_tint, 0.0f, 1.0f);
+    s.relink_shadow_sat = std::clamp(s.relink_shadow_sat, 0.8f, 1.6f);
+    s.relink_terminator_sss = std::clamp(s.relink_terminator_sss, 0.0f, 1.5f);
+    s.relink_rim_strength = std::clamp(s.relink_rim_strength, 0.0f, 1.5f);
+    s.relink_rim_width = std::clamp(s.relink_rim_width, 0.5f, 4.0f);
+    s.relink_rough_floor = std::clamp(s.relink_rough_floor, 0.04f, 0.75f);
+    s.relink_metal_boost = std::clamp(s.relink_metal_boost, 0.5f, 2.5f);
+    s.relink_foliage_sss = std::clamp(s.relink_foliage_sss, 0.0f, 1.5f);
+    s.relink_black_lift = std::clamp(s.relink_black_lift, 0.0f, 0.05f);
     return s;
 }
 
@@ -190,6 +200,17 @@ bool read_preset_file(const std::filesystem::path& path, PbrLightingLive& out) {
     any |= parse_json_float(text, "csm_dist_scale", tmp.csm_dist_scale);
     any |= parse_json_float(text, "csm_depth_bias", tmp.csm_depth_bias);
     any |= parse_json_float(text, "csm_normal_bias", tmp.csm_normal_bias);
+    any |= parse_json_bool(text, "relink_mode", tmp.relink_mode);
+    any |= parse_json_float(text, "relink_ao_tint", tmp.relink_ao_tint);
+    any |= parse_json_float(text, "relink_shadow_tint", tmp.relink_shadow_tint);
+    any |= parse_json_float(text, "relink_shadow_sat", tmp.relink_shadow_sat);
+    any |= parse_json_float(text, "relink_terminator_sss", tmp.relink_terminator_sss);
+    any |= parse_json_float(text, "relink_rim_strength", tmp.relink_rim_strength);
+    any |= parse_json_float(text, "relink_rim_width", tmp.relink_rim_width);
+    any |= parse_json_float(text, "relink_rough_floor", tmp.relink_rough_floor);
+    any |= parse_json_float(text, "relink_metal_boost", tmp.relink_metal_boost);
+    any |= parse_json_float(text, "relink_foliage_sss", tmp.relink_foliage_sss);
+    any |= parse_json_float(text, "relink_black_lift", tmp.relink_black_lift);
     if (!any) return false;
     out = clamped_pbr(tmp);
     return true;
@@ -243,7 +264,18 @@ bool write_preset_file(const std::filesystem::path& path, const PbrLightingLive&
         "  \"csm_res_scale\": %.3f,\n"
         "  \"csm_dist_scale\": %.3f,\n"
         "  \"csm_depth_bias\": %.3f,\n"
-        "  \"csm_normal_bias\": %.3f\n"
+        "  \"csm_normal_bias\": %.3f,\n"
+        "  \"relink_mode\": %s,\n"
+        "  \"relink_ao_tint\": %.3f,\n"
+        "  \"relink_shadow_tint\": %.3f,\n"
+        "  \"relink_shadow_sat\": %.3f,\n"
+        "  \"relink_terminator_sss\": %.3f,\n"
+        "  \"relink_rim_strength\": %.3f,\n"
+        "  \"relink_rim_width\": %.3f,\n"
+        "  \"relink_rough_floor\": %.3f,\n"
+        "  \"relink_metal_boost\": %.3f,\n"
+        "  \"relink_foliage_sss\": %.3f,\n"
+        "  \"relink_black_lift\": %.4f\n"
         "}\n",
         s.enabled ? "true" : "false", s.debug_view,
         s.gtao_enable ? "true" : "false", s.gtao_strength, s.gtao_radius,
@@ -260,7 +292,12 @@ bool write_preset_file(const std::filesystem::path& path, const PbrLightingLive&
         s.lod_enable ? "true" : "false", s.grass_dist_scale, s.world_lod_scale,
         s.shadow_dist_enable ? "true" : "false", s.shadow_dist_scale,
         s.csm_enable ? "true" : "false", s.csm_res_scale, s.csm_dist_scale,
-        s.csm_depth_bias, s.csm_normal_bias);
+        s.csm_depth_bias, s.csm_normal_bias,
+        s.relink_mode ? "true" : "false",
+        s.relink_ao_tint, s.relink_shadow_tint, s.relink_shadow_sat,
+        s.relink_terminator_sss, s.relink_rim_strength, s.relink_rim_width,
+        s.relink_rough_floor, s.relink_metal_boost, s.relink_foliage_sss,
+        s.relink_black_lift);
     std::fclose(f);
     std::filesystem::rename(tmp, path, ec);
     if (ec) {
@@ -426,6 +463,66 @@ PbrLightingLive make_soft_preset() {
     s.contact_shadows_enable = true;
     s.contact_shadows_strength = 0.55f;
     s.toon_protection = 0.85f;
+    return s;
+}
+
+PbrLightingLive make_relink_preset() {
+    PbrLightingLive s;
+    s.enabled = true;
+    s.relink_mode = true;
+    s.auto_sun = true;
+    s.gtao_enable = true;
+    s.gtao_strength = 0.45f;
+    s.gtao_radius = 0.75f;
+    s.contact_shadows_enable = true;
+    s.contact_shadows_strength = 0.45f;
+    s.contact_shadows_length = 0.06f;
+    s.toon_protection = 0.85f;
+    s.ssgi_enable = true;
+    s.ssgi_strength = 0.60f;
+    s.ssgi_saturation = 1.15f;
+    s.ssr_enable = true;
+    s.ssr_strength = 0.75f;
+    s.ssr_max_roughness = 0.45f;
+    s.ibl_enable = true;
+    s.ibl_strength = 0.85f;
+    s.wetness = 0.0f;
+    s.skylight_enable = true;
+    s.skylight_strength = 0.35f;
+    s.shadow_contrast = 0.15f;
+    s.atmo_enable = true;
+    s.atmo_strength = 0.50f;
+    s.atmo_density = 0.65f;
+    s.atmo_sun_halo = 0.85f;
+    s.atmo_start_dist = 50.0f;
+    s.relink_ao_tint = 0.65f;
+    s.relink_shadow_tint = 0.45f;
+    s.relink_shadow_sat = 1.18f;
+    s.relink_terminator_sss = 0.55f;
+    s.relink_rim_strength = 0.60f;
+    s.relink_rim_width = 2.0f;
+    s.relink_rough_floor = 0.38f;
+    s.relink_metal_boost = 1.40f;
+    s.relink_foliage_sss = 0.55f;
+    s.relink_black_lift = 0.008f;
+    return s;
+}
+
+PbrLightingLive make_relink_daylight_preset() {
+    PbrLightingLive s = make_relink_preset();
+    s.gtao_strength = 0.40f;
+    s.ssgi_strength = 0.70f;
+    s.ssgi_saturation = 1.20f;
+    s.ibl_strength = 0.95f;
+    s.atmo_strength = 0.62f;
+    s.atmo_sun_halo = 1.05f;
+    s.relink_ao_tint = 0.75f;
+    s.relink_shadow_tint = 0.55f;
+    s.relink_shadow_sat = 1.24f;
+    s.relink_terminator_sss = 0.68f;
+    s.relink_rim_strength = 0.78f;
+    s.relink_foliage_sss = 0.75f;
+    s.relink_black_lift = 0.012f;
     return s;
 }
 
@@ -629,7 +726,8 @@ void pbr_overlay_draw(bool* open, uint32_t viewport_w, uint32_t viewport_h, floa
             "9  SSGI 间接反弹光",
             "10 SSR 屏幕反射",
             "11 Sky IBL + 探针色卡",
-            "12 大气散射与空气透视"
+            "12 大气散射与空气透视",
+            "13 灰模校准 (Clay)"
         };
         {
             const float orig_x = ImGui::GetCursorPosX();
@@ -651,6 +749,23 @@ void pbr_overlay_draw(bool* open, uint32_t viewport_w, uint32_t viewport_h, floa
         // Scrollable detail sections
         const float footer_h = ImGui::GetFrameHeightWithSpacing() + 4.0f * s;
         if (ImGui::BeginChild("##pbr_scroll", ImVec2(0.0f, -footer_h), ImGuiChildFlags_None)) {
+            if (ImGui::CollapsingHeader("Relink 二次元风格化 (Look-Dev)", ImGuiTreeNodeFlags_DefaultOpen)) {
+                if (ue_toggle("rl_on", "启用 Relink 风格化", &pbr.relink_mode)) changed = true;
+                ImGui::TextDisabled("共用底座计算，仅切换合成层为厚涂冷阴影/暖交界/脆金属");
+                if (pbr.relink_mode) {
+                    if (ue_slider("rl_ao_tint", "Tinted GTAO 冷色偏", &pbr.relink_ao_tint, 0.0f, 1.0f, 0.65f, "%.2f")) changed = true;
+                    if (ue_slider("rl_sh_tint", "暗部天光色相偏移", &pbr.relink_shadow_tint, 0.0f, 1.0f, 0.45f, "%.2f")) changed = true;
+                    if (ue_slider("rl_sh_sat", "暗部饱和度补偿", &pbr.relink_shadow_sat, 0.80f, 1.60f, 1.18f, "%.2f")) changed = true;
+                    if (ue_slider("rl_term_sss", "角色交界线暖 SSS", &pbr.relink_terminator_sss, 0.0f, 1.50f, 0.55f, "%.2f")) changed = true;
+                    if (ue_slider("rl_rim_str", "角色深度边缘光强度", &pbr.relink_rim_strength, 0.0f, 1.50f, 0.60f, "%.2f")) changed = true;
+                    if (ue_slider("rl_rim_w", "边缘光基准宽度", &pbr.relink_rim_width, 0.5f, 4.0f, 2.0f, "%.1f px")) changed = true;
+                    if (ue_slider("rl_rough_fl", "非金属粗糙度下限", &pbr.relink_rough_floor, 0.04f, 0.75f, 0.38f, "%.2f")) changed = true;
+                    if (ue_slider("rl_metal", "脆金属镜面/IBL 增益", &pbr.relink_metal_boost, 0.50f, 2.50f, 1.40f, "%.2f")) changed = true;
+                    if (ue_slider("rl_foliage", "植被逆光透射 (Mat=3)", &pbr.relink_foliage_sss, 0.0f, 1.50f, 0.55f, "%.2f")) changed = true;
+                    if (ue_slider("rl_black", "插画空气感黑位抬升", &pbr.relink_black_lift, 0.0f, 0.050f, 0.008f, "%.3f")) changed = true;
+                }
+            }
+
             if (ImGui::CollapsingHeader("Sky IBL 天光反射 & 湿润", ImGuiTreeNodeFlags_DefaultOpen)) {
                 if (ue_toggle("auto_sun", "自动追踪天空与太阳方向", &pbr.auto_sun)) changed = true;
                 if (ue_toggle("ibl_on", "启用 Sky IBL 天光高光", &pbr.ibl_enable)) changed = true;
@@ -791,6 +906,20 @@ void pbr_overlay_draw(bool* open, uint32_t viewport_w, uint32_t viewport_h, floa
                     changed = true;
                     ps.status_err = false;
                     ps.status_msg = "已应用「柔和写实」";
+                }
+                const float rbw = (ImGui::GetContentRegionAvail().x - 6.0f * s) / 2.0f;
+                if (ImGui::Button("Relink 二次元", ImVec2(rbw, 0))) {
+                    pbr = make_relink_preset();
+                    changed = true;
+                    ps.status_err = false;
+                    ps.status_msg = "已应用「Relink 二次元」风格化预设";
+                }
+                ImGui::SameLine();
+                if (ImGui::Button("Relink 清透日光", ImVec2(rbw, 0))) {
+                    pbr = make_relink_daylight_preset();
+                    changed = true;
+                    ps.status_err = false;
+                    ps.status_msg = "已应用「Relink 清透日光」预设";
                 }
 
                 // 3) Save & Load by preset name

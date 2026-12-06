@@ -190,8 +190,11 @@ struct CompUbo {
     float cfg3[4];
     float cfg4[4];
     float cfg5[4];
+    float cfg6[4];
+    float cfg7[4];
+    float cfg8[4];
 };
-static_assert(sizeof(CompUbo) == 192);
+static_assert(sizeof(CompUbo) == 240);
 
 // ---- Vulkan resource management ----------------------------------------------------------------------------------------------------
 struct TrackedTex {
@@ -1332,7 +1335,7 @@ VkImageView pbr_evaluate(void* gfx_device, VkCommandBuffer cb,
     ubo.cfg0[1] = std::clamp(cfg.contact_shadows_strength, 0.0f, 1.0f);
     ubo.cfg0[2] = std::clamp(cfg.toon_protection, 0.0f, 1.0f);
     ubo.cfg0[3] = std::clamp(cfg.split_x, 0.0f, 1.0f);
-    ubo.cfg1[0] = static_cast<float>(std::clamp(cfg.debug_view, 0, 12));
+    ubo.cfg1[0] = static_cast<float>(std::clamp(cfg.debug_view, 0, 13));
     ubo.cfg1[1] = cfg.gtao_enable ? 1.0f : 0.0f;
     ubo.cfg1[2] = cfg.contact_shadows_enable ? 1.0f : 0.0f;
     ubo.cfg1[3] = cfg.ssgi_enable ? 1.0f : 0.0f;
@@ -1351,7 +1354,19 @@ VkImageView pbr_evaluate(void* gfx_device, VkCommandBuffer cb,
     ubo.cfg5[0] = std::clamp(cfg.atmo_density, 0.05f, 3.0f);
     ubo.cfg5[1] = std::clamp(cfg.atmo_sun_halo, 0.0f, 2.5f);
     ubo.cfg5[2] = std::clamp(cfg.atmo_start_dist, 10.0f, 200.0f);
-    ubo.cfg5[3] = 0.0f;
+    ubo.cfg5[3] = cfg.relink_mode ? 1.0f : 0.0f;
+    ubo.cfg6[0] = std::clamp(cfg.relink_ao_tint, 0.0f, 1.0f);
+    ubo.cfg6[1] = std::clamp(cfg.relink_shadow_tint, 0.0f, 1.0f);
+    ubo.cfg6[2] = std::clamp(cfg.relink_shadow_sat, 0.8f, 1.6f);
+    ubo.cfg6[3] = std::clamp(cfg.relink_terminator_sss, 0.0f, 1.5f);
+    ubo.cfg7[0] = std::clamp(cfg.relink_rim_strength, 0.0f, 1.5f);
+    ubo.cfg7[1] = std::clamp(cfg.relink_rim_width, 0.5f, 4.0f);
+    ubo.cfg7[2] = std::clamp(cfg.relink_rough_floor, 0.04f, 0.75f);
+    ubo.cfg7[3] = std::clamp(cfg.relink_metal_boost, 0.5f, 2.5f);
+    ubo.cfg8[0] = std::clamp(cfg.relink_foliage_sss, 0.0f, 1.5f);
+    ubo.cfg8[1] = std::clamp(cfg.relink_black_lift, 0.0f, 0.05f);
+    ubo.cfg8[2] = 0.0f;
+    ubo.cfg8[3] = 0.0f;
 
     const uint32_t cslot = s.p_comp.next;
     s.p_comp.next = (s.p_comp.next + 1) % PipeObj::kRing;

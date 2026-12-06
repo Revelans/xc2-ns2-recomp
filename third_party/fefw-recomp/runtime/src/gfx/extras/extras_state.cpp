@@ -310,6 +310,10 @@ PbrLightingLive pbr_lighting_live() {
         const char* v = std::getenv("NXRT_CSM_FORCE_RES");
         return v ? std::clamp(static_cast<float>(std::atof(v)), 1.0f, 4.0f) : 0.0f;
     }();
+    static const bool force_relink = []() {
+        const char* v = std::getenv("NXRT_PBR_FORCE_RELINK");
+        return v && v[0] && v[0] != '0';
+    }();
     for (;;) {
         const uint32_t a = g_pbr_seq.load(std::memory_order_acquire);
         if (a & 1u) continue;
@@ -319,6 +323,7 @@ PbrLightingLive pbr_lighting_live() {
             if (force_on) copy.enabled = true;
             if (force_csm) copy.csm_enable = true;
             if (force_csm_res >= 1.0f) copy.csm_res_scale = force_csm_res;
+            if (force_relink) copy.relink_mode = true;
             return copy;
         }
     }

@@ -770,7 +770,10 @@ layout(set = 0, binding = 10, std140) uniform CompUbo {
     vec4 cfg2;           // x: ssgi_strength, y: ssgi_saturation, z: ssr_enable, w: ssr_strength
     vec4 cfg3;           // x: ibl_enable, y: ibl_strength, z: wetness, w: skylight_enable
     vec4 cfg4;           // x: skylight_strength, y: shadow_contrast, z: atmo_enable, w: atmo_strength
-    vec4 cfg5;           // x: atmo_density, y: atmo_sun_halo, z: atmo_start_dist, w: unused
+    vec4 cfg5;           // x: atmo_density, y: atmo_sun_halo, z: atmo_start_dist, w: relink_mode
+    vec4 cfg6;           // x: relink_ao_tint, y: relink_shadow_tint, z: relink_shadow_sat, w: relink_terminator_sss
+    vec4 cfg7;           // x: relink_rim_strength, y: relink_rim_width, z: relink_rough_floor, w: relink_metal_boost
+    vec4 cfg8;           // x: relink_foliage_sss, y: relink_black_lift, z: unused, w: unused
 } ubo;
 
 // Activision GTAO multi-bounce approximation (Jimenez et al.) ported from CS
@@ -928,6 +931,8 @@ void main() {
 
     uint flags = uint(getc.a * 255.0 + 0.1);
     uint mat_id = flags & 3u;
+    bool is_clay = (dbg == 13);
+    bool is_relink = (ubo.cfg5.w > 0.5) && !is_clay;
     float char_scale = (mat_id == 2u) ? clamp(1.0 - ubo.cfg0.z, 0.0, 1.0) : 1.0;
 
     vec3 view_pos = uv_to_view(uv, center_z);
@@ -938,30 +943,45 @@ void main() {
     vec3 R_ws = vs_to_ws(R_vs);
     vec3 V_ray_ws = vs_to_ws(normalize(view_pos));
 
-    vec3 albedo_lin = pow(max(gcol.rgb, vec3(0.0)), vec3(2.2));
+    const vec3 luma_w = vec3(0.2126, 0.7152, 0.0722);
+    vec3 albedo_lin = is_clay ? vec3(0.5) : pow(max(gcol.rgb, vec3(0.0)), vec3(2.2));
     float metalness = getc.r;
     float roughness = clamp(1.0 - getc.g, 0.04, 0.995);
 
     float wet_mask = 0.0;
-    if (mat_id != 2u && ubo.cfg3.z > 0.001) {
+    if (!is_clay && mat_id != 2u && ubo.cfg3.z > 0.001) {
         wet_mask = clamp(ubo.cfg3.z, 0.0, 1.0) * smoothstep(0.15, 0.75, N_ws.y) * (1.0 - smoothstep(120.0, 400.0, center_z));
     }
     float eff_rough = mix(roughness, 0.08, wet_mask);
+    if (is_relink && mat_id != 2u && metalness < 0.30) {
+        eff_rough = max(eff_rough, clamp(ubo.cfg7.z, 0.04, 0.75));
+    }
     vec3 albedo_wet = albedo_lin * mix(1.0, 0.72, wet_mask * (1.0 - metalness));
 
-    vec3 out_rgb = scene.rgb;
+    float raw_scene_luma = dot(max(scene.rgb, vec3(0.0)), luma_w);
+    float raw_albedo_luma = max(dot(pow(max(gcol.rgb, vec3(0.0)), vec3(2.2)), luma_w), 0.04);
+    float est_lit = clamp(raw_scene_luma / raw_albedo_luma, 0.0, 2.0);
+    vec3 out_rgb = is_clay ? vec3(0.42 * clamp(est_lit, 0.15, 1.35)) : scene.rgb;
 
     // 1) Multi-bounce XeGTAO & Screen-Space Contact Shadows
     if (ubo.cfg1.y > 0.5 && ubo.cfg0.x > 0.001) {
-        float eff_ao = mix(1.0, ao, clamp(ubo.cfg0.x * char_scale, 0.0, 1.0));
-        out_rgb *= multi_bounce_ao(gcol.rgb, eff_ao);
+        float ao_char = (is_relink && mat_id == 2u) ? (char_scale * 0.25) : char_scale;
+        float eff_ao = mix(1.0, ao, clamp(ubo.cfg0.x * ao_char, 0.0, 1.0));
+        vec3 mb_ao = multi_bounce_ao(is_clay ? vec3(0.5) : gcol.rgb, eff_ao);
+        if (is_relink && ubo.cfg6.x > 0.001) {
+            vec3 ao_cool = normalize(mix(zen, hor, 0.35) + vec3(0.08, 0.12, 0.22)) * 1.25;
+            vec3 tinted_ao = mix(mb_ao, mix(mb_ao, ao_cool * max(eff_ao, 0.35), 1.0 - eff_ao), clamp(ubo.cfg6.x, 0.0, 1.0));
+            out_rgb *= tinted_ao;
+        } else {
+            out_rgb *= mb_ao;
+        }
     }
     if (ubo.cfg1.z > 0.5 && ubo.cfg0.y > 0.001) {
         float eff_cs = mix(1.0, cs, clamp(ubo.cfg0.y * char_scale, 0.0, 1.0));
         out_rgb *= eff_cs;
     }
 
-    // 2) Skylighting directional sky tint & Shadow Micro-Contrast
+    // 2) Skylighting directional sky tint, Relink Shadow Hue-Shift & Shadow Micro-Contrast
     if (ubo.cfg3.w > 0.5 && ubo.cfg4.x > 0.001) {
         float sky_str = ubo.cfg4.x;
         float sky_vis = clamp(N_ws.y * 0.5 + 0.5, 0.0, 1.0) * ao;
@@ -970,12 +990,20 @@ void main() {
         vec3 shadow_tint = mix(vec3(1.0), cool_zen, clamp((1.0 - sky_vis) * 0.18 * sky_str * char_scale, 0.0, 0.45));
         out_rgb = out_rgb * sky_mod * shadow_tint;
     }
+    if (is_relink && (ubo.cfg6.y > 0.001 || abs(ubo.cfg6.z - 1.0) > 0.005)) {
+        float lit_cs = est_lit * mix(1.0, cs, 0.5);
+        float shadow_w = (1.0 - smoothstep(0.18, 0.78, lit_cs)) * ((mat_id == 2u) ? 0.65 : 1.0);
+        vec3 cool_shadow = normalize(mix(zen, hor, 0.45) + vec3(0.06, 0.10, 0.20)) * 1.18;
+        out_rgb *= mix(vec3(1.0), cool_shadow, clamp(shadow_w * ubo.cfg6.y * 0.55, 0.0, 0.65));
+        float sh_luma = dot(max(out_rgb, vec3(0.0)), luma_w);
+        out_rgb = max(mix(vec3(sh_luma), out_rgb, mix(1.0, ubo.cfg6.z, shadow_w)), vec3(0.0));
+    }
     if (wet_mask > 0.001) {
         out_rgb *= mix(1.0, 0.76, wet_mask * (1.0 - metalness));
     }
     if (ubo.cfg3.w > 0.5 && ubo.cfg4.y > 0.001) {
         float sc = clamp(ubo.cfg4.y, 0.0, 1.0) * ((mat_id == 2u) ? char_scale * 0.25 : 1.0);
-        float lum = max(dot(out_rgb, vec3(0.2126, 0.7152, 0.0722)), 1e-4);
+        float lum = max(dot(out_rgb, luma_w), 1e-4);
         float target_lum = pow(lum / 0.18, 1.0 + sc * 0.42) * 0.18;
         out_rgb *= mix(1.0, clamp(target_lum / lum, 0.45, 1.85), sc);
     }
@@ -983,7 +1011,7 @@ void main() {
     // 3) SSGI indirect colored light bounce
     if (ubo.cfg1.w > 0.5 && ubo.cfg2.x > 0.001) {
         vec3 gi_rgb = max(gi_sample.rgb, vec3(0.0));
-        float luma = dot(gi_rgb, vec3(0.2126, 0.7152, 0.0722));
+        float luma = dot(gi_rgb, luma_w);
         vec3 gi_sat = max(mix(vec3(luma), gi_rgb, ubo.cfg2.y), vec3(0.0));
         float gi_char = (mat_id == 2u) ? mix(0.35, 1.0, char_scale) : 1.0;
         out_rgb += gi_sat * albedo_wet * (1.0 - metalness * 0.85) * ubo.cfg2.x * gi_char;
@@ -1007,7 +1035,8 @@ void main() {
         ? mix(ibl_refl, max(ssr_sample.rgb, vec3(0.0)), ssr_a)
         : (max(ssr_sample.rgb, vec3(0.0)) * ssr_a);
     float refl_char = (mat_id == 2u) ? ((metalness > 0.45) ? 0.85 : char_scale * 0.18) : 1.0;
-    vec3 refl_w = clamp(F * refl_char, vec3(0.0), vec3(0.92));
+    float metal_gain = (is_relink && metalness > 0.45) ? ubo.cfg7.w : 1.0;
+    vec3 refl_w = clamp(F * refl_char * metal_gain, vec3(0.0), vec3(0.95));
 
     if (dbg == 11) {
         if (p.y >= 16 && p.y < 52 && p.x >= 16 && p.x < 160) {
@@ -1020,8 +1049,34 @@ void main() {
         return;
     }
 
-    if ((ubo.cfg3.x > 0.5 && ubo.cfg3.y > 0.001) || ssr_a > 0.001) {
+    if (!is_clay && ((ubo.cfg3.x > 0.5 && ubo.cfg3.y > 0.001) || ssr_a > 0.001)) {
         out_rgb = out_rgb * (1.0 - refl_w * 0.30) + final_refl * refl_w;
+    }
+
+    // 4.5) Relink Stylized Material Passes: Character Terminator SSS, Depth Rim Light, Foliage Backlit SSS
+    if (is_relink) {
+        float NdotL = dot(N_ws, sun_dir_ws);
+        if (mat_id == 2u) {
+            if (metalness < 0.45 && ubo.cfg6.w > 0.001) {
+                float band = exp(-pow((NdotL - 0.06) / 0.22, 2.0));
+                out_rgb += albedo_lin * vec3(1.0, 0.42, 0.20) * band * ubo.cfg6.w * 0.28;
+            }
+            if (ubo.cfg7.x > 0.001) {
+                vec2 rim_dir = normalize(vec2(N_vs.x, -N_vs.y) + vec2(1e-4, 0.0));
+                float offset_px = clamp(ubo.cfg7.y * (6.0 / max(center_z, 1.5)), 1.0, ubo.cfg7.y * 1.5);
+                vec2 rim_uv = clamp(uv + rim_dir * ubo.dims.zw * offset_px, vec2(0.0), vec2(1.0));
+                float sample_z = textureLod(u_lin_depth, rim_uv, 0.0).r;
+                float sil = smoothstep(0.08, 0.35, (sample_z - center_z) / max(center_z, 0.5));
+                float rim_fresnel = pow(1.0 - NdotV, 2.0);
+                float rim_sun = smoothstep(-0.3, 0.6, NdotL * 0.5 + 0.5);
+                vec3 rim_col = mix(hor, zen, 0.30) * 0.85 + vec3(0.15);
+                out_rgb += rim_col * sil * rim_fresnel * rim_sun * ubo.cfg7.x * 0.65;
+            }
+        } else if (mat_id == 3u && ubo.cfg8.x > 0.001) {
+            float backlit = pow(clamp(dot(-sun_dir_ws, V_ray_ws), 0.0, 1.0), 3.0) * 0.7
+                          + 0.3 * clamp(NdotL * 0.5 + 0.5, 0.0, 1.0);
+            out_rgb += albedo_lin * vec3(1.05, 1.15, 0.75) * backlit * ubo.cfg8.x * 0.32 * mix(0.4, 1.0, ao);
+        }
     }
 
     // 5) Atmospheric Scattering & Aerial Perspective
@@ -1056,6 +1111,11 @@ void main() {
     if (dbg == 12) {
         imageStore(u_out, p, vec4(hdr_debug_map(atmo_vis), 1.0));
         return;
+    }
+
+    if (is_relink && ubo.cfg8.y > 0.0001) {
+        float out_luma = dot(max(out_rgb, vec3(0.0)), luma_w);
+        out_rgb = max(out_rgb, vec3(0.0)) + vec3(ubo.cfg8.y) * vec3(0.92, 0.95, 1.08) * (1.0 - smoothstep(0.0, 0.25, out_luma));
     }
 
     imageStore(u_out, p, vec4(max(out_rgb, vec3(0.0)), scene.a));

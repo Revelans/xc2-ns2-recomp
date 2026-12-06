@@ -177,7 +177,7 @@ void hdr_resolve_levels(const HdrSettings& s, bool display_hdr, float display_pe
 // ---- Experimental PBR & Lighting Enhancement (Phase 2) ---------------------------------------------------------------------------
 struct PbrLightingLive {
     bool enabled = false;
-    int debug_view = 0;   // 0=Final, 1=Albedo, 2=Normal, 3=Roughness, 4=Metalness, 5=MatID, 6=GTAO, 7=ContactShadows, 8=LinearDepth, 9=SSGI, 10=SSR, 11=SkyIBL, 12=Atmo
+    int debug_view = 0;   // 0=Final, 1=Albedo, 2=Normal, 3=Roughness, 4=Metalness, 5=MatID, 6=GTAO, 7=ContactShadows, 8=LinearDepth, 9=SSGI, 10=SSR, 11=SkyIBL, 12=Atmo, 13=Clay
     bool gtao_enable = true;
     float gtao_strength = 0.85f;
     float gtao_radius = 1.2f;
@@ -217,6 +217,17 @@ struct PbrLightingLive {
     float csm_dist_scale = 1.5f;
     float csm_depth_bias = 1.0f;
     float csm_normal_bias = 1.25f;
+    bool relink_mode = false;
+    float relink_ao_tint = 0.65f;
+    float relink_shadow_tint = 0.45f;
+    float relink_shadow_sat = 1.18f;
+    float relink_terminator_sss = 0.55f;
+    float relink_rim_strength = 0.60f;
+    float relink_rim_width = 2.0f;
+    float relink_rough_floor = 0.38f;
+    float relink_metal_boost = 1.40f;
+    float relink_foliage_sss = 0.55f;
+    float relink_black_lift = 0.008f;
 };
 PbrLightingLive pbr_lighting_live();
 void set_pbr_lighting_live(const PbrLightingLive& s);
