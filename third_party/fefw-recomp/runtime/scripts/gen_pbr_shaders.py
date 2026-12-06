@@ -377,6 +377,22 @@ layout(set = 0, binding = 2) uniform sampler2D u_gbuf_etc;
 layout(set = 0, binding = 3) uniform sampler2D u_sky_probe;
 layout(set = 0, binding = 4, r16f) writeonly uniform image2D u_shadow_raw;
 
+layout(set = 0, binding = 5, std140) uniform CsLightsUbo {
+    vec4 dims;
+    vec4 proj_xy;
+    vec4 inv_v_row0;
+    vec4 inv_v_row1;
+    vec4 inv_v_row2;
+    vec4 inv_v_trans;
+    vec4 manual_sun_ws;
+    vec4 engine_sun_dir;
+    vec4 engine_sun_col;
+    vec4 engine_amb_col;
+    vec4 engine_char_dir;
+    vec4 pt_pos_rad[8];
+    vec4 pt_col_int[8];
+} cs_ubo;
+
 layout(push_constant) uniform Push {
     vec4 dims;          // x: half_w, y: half_h, z: 1/half_w, w: 1/half_h
     vec4 proj_xy;       // x: |p32|/p00, y: |p32|/|p11|, z: jit_x, w: jit_y
@@ -414,6 +430,20 @@ vec3 unpack_normal(vec2 g) {
     return normalize(vec3(nx, ny, nz));
 }
 
+vec3 vs_to_ws_vec_cs(vec3 v) {
+    if (cs_ubo.inv_v_row0.w < 0.5) return v;
+    return vec3(dot(cs_ubo.inv_v_row0.xyz, v),
+                dot(cs_ubo.inv_v_row1.xyz, v),
+                dot(cs_ubo.inv_v_row2.xyz, v));
+}
+
+vec3 ws_to_vs_vec_cs(vec3 v) {
+    if (pc.v_row0.w < 0.5) return v;
+    return vec3(dot(pc.v_row0.xyz, v),
+                dot(pc.v_row1.xyz, v),
+                dot(pc.v_row2.xyz, v));
+}
+
 void main() {
     ivec2 hp = ivec2(gl_GlobalInvocationID.xy);
     if (hp.x >= int(pc.dims.x) || hp.y >= int(pc.dims.y)) return;
@@ -437,15 +467,53 @@ void main() {
     float pt_fade = 1.0;
     float max_pt_dist = 1e6;
     if (pc.params.w > 2.5) {
-        vec3 to_pt = pc.light_dir_vs.xyz - view_pos;
-        float pt_dist = length(to_pt);
-        ldir = to_pt / max(pt_dist, 1e-4);
-        max_pt_dist = pt_dist;
-        float pt_rad = max(pc.v_row1.w, 0.5);
-        pt_fade = 1.0 - smoothstep(pt_rad * 0.65, pt_rad, pt_dist);
-        if (pt_fade <= 0.001) {
-            imageStore(u_shadow_raw, hp, vec4(1.0, 0.0, 0.0, 0.0));
-            return;
+        int n_pts = (cs_ubo.inv_v_trans.w > 0.5) ? clamp(int(cs_ubo.engine_char_dir.w + 0.5), 0, 8) : 0;
+        if (n_pts > 0) {
+            vec3 world_pos = cs_ubo.inv_v_trans.xyz + vs_to_ws_vec_cs(view_pos);
+            vec3 N_ws = normalize(vs_to_ws_vec_cs(normal_vs));
+            float best_score = 0.0;
+            vec3 best_to_l_ws = vec3(0.0, 1.0, 0.0);
+            float best_dist = 1.0;
+            float best_rad = 1.0;
+            for (int i = 0; i < n_pts; ++i) {
+                vec3 to_l = cs_ubo.pt_pos_rad[i].xyz - world_pos;
+                float dist2 = dot(to_l, to_l);
+                float rad = max(cs_ubo.pt_pos_rad[i].w, 0.25);
+                if (dist2 >= rad * rad || dist2 <= 1e-5) continue;
+                vec3 L_ws = to_l * inversesqrt(dist2);
+                float nl = dot(N_ws, L_ws);
+                if (nl <= 0.02) continue;
+                float d = sqrt(dist2);
+                float ratio = d / rad;
+                float r2 = ratio * ratio;
+                float win = clamp(1.0 - r2 * r2, 0.0, 1.0);
+                float att = (win * win) / (1.0 + dist2 / max(rad * rad * 0.22, 1.0));
+                float sc = cs_ubo.pt_col_int[i].w * att * nl;
+                if (sc > best_score) {
+                    best_score = sc;
+                    best_to_l_ws = to_l;
+                    best_dist = d;
+                    best_rad = rad;
+                }
+            }
+            if (best_score <= 0.0) {
+                imageStore(u_shadow_raw, hp, vec4(1.0, 0.0, 0.0, 0.0));
+                return;
+            }
+            ldir = normalize(ws_to_vs_vec_cs(best_to_l_ws));
+            max_pt_dist = best_dist;
+            pt_fade = 1.0 - smoothstep(best_rad * 0.70, best_rad, best_dist);
+        } else {
+            vec3 to_pt = pc.light_dir_vs.xyz - view_pos;
+            float pt_dist = length(to_pt);
+            ldir = to_pt / max(pt_dist, 1e-4);
+            max_pt_dist = pt_dist;
+            float pt_rad = max(pc.v_row1.w, 0.5);
+            pt_fade = 1.0 - smoothstep(pt_rad * 0.65, pt_rad, pt_dist);
+            if (pt_fade <= 0.001) {
+                imageStore(u_shadow_raw, hp, vec4(1.0, 0.0, 0.0, 0.0));
+                return;
+            }
         }
     } else if (pc.params.w > 1.5) {
         ldir = normalize(pc.light_dir_vs.xyz);
@@ -501,11 +569,13 @@ void main() {
 
         float scene_dist = textureLod(u_lin_depth, suv, 0.0).r;
         float depth_diff = ray_dist - scene_dist;
-        float thickness = base_thick * (0.25 + 0.055 * ray_dist);
-        if (depth_diff > 0.006 && depth_diff < thickness) {
-            float edge = 1.0 - smoothstep(0.85, 1.0, t);
-            float soft = smoothstep(0.006, 0.032, depth_diff) * (1.0 - smoothstep(thickness * 0.6, thickness, depth_diff));
-            max_occ = max(max_occ, soft * edge);
+        float thickness = base_thick * (0.45 + 0.08 * ray_dist);
+        float min_bias = 0.012 + 0.0025 * ray_dist;
+        if (depth_diff > min_bias && depth_diff < thickness) {
+            float edge = 1.0 - smoothstep(0.80, 1.0, t);
+            float soft_in = smoothstep(min_bias, min_bias + 0.035, depth_diff);
+            float soft_out = 1.0 - smoothstep(thickness * 0.55, thickness, depth_diff);
+            max_occ = max(max_occ, soft_in * soft_out * edge);
         }
     }
 
@@ -1018,7 +1088,7 @@ void main() {
             imageStore(u_out, p, vec4(0.0, 0.0, 0.0, 1.0));
             return;
         }
-        if (dbg == 12) {
+        if (dbg == 12 || dbg == 16) {
             imageStore(u_out, p, vec4(0.0, 0.0, 0.0, 1.0));
             return;
         }
@@ -1054,7 +1124,7 @@ void main() {
     uint flags = uint(getc.a * 255.0 + 0.1);
     uint mat_id = flags & 3u;
     if (mat_id == 0u && dbg != 11 && dbg != 12) {
-        imageStore(u_out, p, scene);
+        imageStore(u_out, p, (dbg == 16) ? vec4(0.0, 0.0, 0.0, 1.0) : scene);
         return;
     }
     bool is_clay = (dbg == 13);
@@ -1197,7 +1267,8 @@ void main() {
     }
 
     // 4.2) Top-8 Engine Dynamic Point-Light Local PBR Shading (GGX Specular + Soft Wrap Diffuse)
-    if (!is_clay && ubo.cfg8.w > 0.001 && ubo.inv_v_trans.w > 0.5) {
+    vec3 pt_pbr_out = vec3(0.0);
+    if (((!is_clay && ubo.cfg8.w > 0.001) || dbg == 16) && ubo.inv_v_trans.w > 0.5) {
         int n_pts = clamp(int(ubo.engine_char_dir.w + 0.5), 0, 8);
         if (n_pts > 0) {
             vec3 world_pos = ubo.inv_v_trans.xyz + vs_to_ws_vec(view_pos);
@@ -1243,8 +1314,13 @@ void main() {
                 vec3 lcol = raw_lcol / (1.0 + lmax * 0.15);
                 pt_accum += lcol * att * (spec * NdotL * pt_spec_char * metal_pt_boost + diff_fill) * mix(0.35, 1.0, ao);
             }
-            out_rgb += min(pt_accum * ubo.cfg8.w, vec3(3.0));
+            pt_pbr_out = min(pt_accum * ubo.cfg8.w, vec3(3.0));
+            out_rgb += pt_pbr_out;
         }
+    }
+    if (dbg == 16) {
+        imageStore(u_out, p, vec4(hdr_debug_map(pt_pbr_out), 1.0));
+        return;
     }
 
     // 4.5) Relink Stylized Material Passes: Character Terminator SSS, Depth Rim Light, Foliage Backlit SSS

@@ -552,7 +552,7 @@ bool ensure_init(gfx::Device* dev) {
     const VkDescriptorPoolSize ps[] = {
         {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 768},
         {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 224},
-        {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 32},
+        {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 64},
     };
     VkDescriptorPoolCreateInfo dpi = {VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
     dpi.maxSets = PipeObj::kRing * 8;
@@ -565,7 +565,7 @@ bool ensure_init(gfx::Device* dev) {
         !make_pipe_obj(*dev, s.pool, 2, 2, 0, sizeof(PrepHalfPush), kPbrPrepHalfCs, sizeof(kPbrPrepHalfCs), s.p_prep) ||
         !make_pipe_obj(*dev, s.pool, 3, 1, 0, sizeof(SkyProbePush), kPbrSkyProbeCs, sizeof(kPbrSkyProbeCs), s.p_sky) ||
         !make_pipe_obj(*dev, s.pool, 4, 1, 0, sizeof(SsgiPush), kPbrSsgiCs, sizeof(kPbrSsgiCs), s.p_ssgi) ||
-        !make_pipe_obj(*dev, s.pool, 4, 1, 0, sizeof(ContactShadowsPush), kPbrContactShadowsCs, sizeof(kPbrContactShadowsCs), s.p_cs) ||
+        !make_pipe_obj(*dev, s.pool, 4, 1, 1, sizeof(ContactShadowsPush), kPbrContactShadowsCs, sizeof(kPbrContactShadowsCs), s.p_cs) ||
         !make_pipe_obj(*dev, s.pool, 4, 1, 0, sizeof(SsrPush), kPbrSsrCs, sizeof(kPbrSsrCs), s.p_ssr) ||
         !make_pipe_obj(*dev, s.pool, 6, 2, 0, sizeof(TemporalPush), kPbrTemporalDenoiseCs, sizeof(kPbrTemporalDenoiseCs), s.p_temp) ||
         !make_pipe_obj(*dev, s.pool, 10, 1, 1, 0, kPbrCompositeCs, sizeof(kPbrCompositeCs), s.p_comp)) {
@@ -1038,6 +1038,114 @@ VkImageView pbr_evaluate(void* gfx_device, VkCommandBuffer cb,
     const bool need_cs = (cfg.debug_view == 0 && cfg.contact_shadows_enable) || cfg.debug_view == 7;
     const bool need_ssr = (cfg.debug_view == 0 && cfg.ssr_enable) || cfg.debug_view == 10;
 
+    const PbrLightSnapshot ls = pbr_light_snapshot();
+    CompUbo ubo = {};
+    ubo.dims[0] = static_cast<float>(scene_extent.width);
+    ubo.dims[1] = static_cast<float>(scene_extent.height);
+    ubo.dims[2] = 1.0f / ubo.dims[0];
+    ubo.dims[3] = 1.0f / ubo.dims[1];
+    ubo.proj_xy[0] = mul_x;
+    ubo.proj_xy[1] = mul_y;
+    ubo.proj_xy[2] = static_cast<float>(cam.jit_x);
+    ubo.proj_xy[3] = static_cast<float>(cam.jit_y);
+    if (cam.valid) {
+        for (int c = 0; c < 3; ++c) {
+            ubo.inv_v_row0[c] = static_cast<float>(cam.view.at(c, 0));
+            ubo.inv_v_row1[c] = static_cast<float>(cam.view.at(c, 1));
+            ubo.inv_v_row2[c] = static_cast<float>(cam.view.at(c, 2));
+        }
+        ubo.inv_v_row0[3] = 1.0f;
+        M4 inv_v;
+        if (inverse(cam.view, inv_v)) {
+            ubo.inv_v_trans[0] = static_cast<float>(inv_v.at(0, 3));
+            ubo.inv_v_trans[1] = static_cast<float>(inv_v.at(1, 3));
+            ubo.inv_v_trans[2] = static_cast<float>(inv_v.at(2, 3));
+            ubo.inv_v_trans[3] = 1.0f;
+        }
+    } else {
+        ubo.inv_v_row0[0] = 1.0f;
+        ubo.inv_v_row1[1] = 1.0f;
+        ubo.inv_v_row2[2] = 1.0f;
+        ubo.inv_v_row0[3] = 0.0f;
+    }
+    const double ce = std::cos(cfg.sun_elevation), se = std::sin(cfg.sun_elevation);
+    const double ca = std::cos(cfg.sun_azimuth), sa = std::sin(cfg.sun_azimuth);
+    ubo.manual_sun_ws[0] = static_cast<float>(ce * ca);
+    ubo.manual_sun_ws[1] = static_cast<float>(se);
+    ubo.manual_sun_ws[2] = static_cast<float>(ce * sa);
+    ubo.manual_sun_ws[3] = cfg.auto_sun ? 1.0f : 0.0f;
+    ubo.engine_sun_dir[0] = ls.sun_dir_ws[0];
+    ubo.engine_sun_dir[1] = ls.sun_dir_ws[1];
+    ubo.engine_sun_dir[2] = ls.sun_dir_ws[2];
+    ubo.engine_sun_dir[3] = (ls.valid && ls.sun_active) ? 1.0f : 0.0f;
+    ubo.engine_sun_col[0] = ls.sun_color[0];
+    ubo.engine_sun_col[1] = ls.sun_color[1];
+    ubo.engine_sun_col[2] = ls.sun_color[2];
+    ubo.engine_sun_col[3] = ls.sun_intensity;
+    ubo.engine_amb_col[0] = ls.ambient_color[0];
+    ubo.engine_amb_col[1] = ls.ambient_color[1];
+    ubo.engine_amb_col[2] = ls.ambient_color[2];
+    ubo.engine_amb_col[3] = ls.valid ? 1.0f : 0.0f;
+    ubo.engine_char_dir[0] = ls.char_dir_ws[0];
+    ubo.engine_char_dir[1] = ls.char_dir_ws[1];
+    ubo.engine_char_dir[2] = ls.char_dir_ws[2];
+    const uint32_t n_pts = ls.valid ? (std::min)(ls.point_light_count, PbrLightSnapshot::kMaxPointLights) : 0u;
+    ubo.engine_char_dir[3] = static_cast<float>(n_pts);
+    for (uint32_t i = 0; i < n_pts; ++i) {
+        const auto& pt = ls.point_lights[i];
+        ubo.pt_pos_rad[i][0] = pt.pos_ws[0];
+        ubo.pt_pos_rad[i][1] = pt.pos_ws[1];
+        ubo.pt_pos_rad[i][2] = pt.pos_ws[2];
+        ubo.pt_pos_rad[i][3] = pt.radius;
+        ubo.pt_col_int[i][0] = pt.color[0];
+        ubo.pt_col_int[i][1] = pt.color[1];
+        ubo.pt_col_int[i][2] = pt.color[2];
+        ubo.pt_col_int[i][3] = pt.intensity;
+    }
+    ubo.cfg0[0] = std::clamp(cfg.gtao_strength, 0.0f, 2.0f);
+    ubo.cfg0[1] = std::clamp(cfg.contact_shadows_strength, 0.0f, 1.0f);
+    ubo.cfg0[2] = std::clamp(cfg.toon_protection, 0.0f, 1.0f);
+    ubo.cfg0[3] = std::clamp(cfg.split_x, 0.0f, 1.0f);
+    ubo.cfg1[0] = static_cast<float>(std::clamp(cfg.debug_view, 0, 16));
+    ubo.cfg1[1] = cfg.gtao_enable ? 1.0f : 0.0f;
+    ubo.cfg1[2] = cfg.contact_shadows_enable ? 1.0f : 0.0f;
+    ubo.cfg1[3] = cfg.ssgi_enable ? 1.0f : 0.0f;
+    ubo.cfg2[0] = std::clamp(cfg.ssgi_strength, 0.0f, 3.0f);
+    ubo.cfg2[1] = std::clamp(cfg.ssgi_saturation, 0.0f, 2.0f);
+    ubo.cfg2[2] = cfg.ssr_enable ? 1.0f : 0.0f;
+    ubo.cfg2[3] = std::clamp(cfg.ssr_strength, 0.0f, 2.0f);
+    ubo.cfg3[0] = cfg.ibl_enable ? 1.0f : 0.0f;
+    ubo.cfg3[1] = std::clamp(cfg.ibl_strength, 0.0f, 2.5f);
+    ubo.cfg3[2] = std::clamp(cfg.wetness, 0.0f, 1.0f);
+    ubo.cfg3[3] = cfg.skylight_enable ? 1.0f : 0.0f;
+    ubo.cfg4[0] = std::clamp(cfg.skylight_strength, 0.0f, 2.0f);
+    ubo.cfg4[1] = std::clamp(cfg.shadow_contrast, 0.0f, 1.0f);
+    ubo.cfg4[2] = cfg.atmo_enable ? 1.0f : 0.0f;
+    ubo.cfg4[3] = std::clamp(cfg.atmo_strength, 0.0f, 1.5f);
+    ubo.cfg5[0] = std::clamp(cfg.atmo_density, 0.05f, 3.0f);
+    ubo.cfg5[1] = std::clamp(cfg.atmo_sun_halo, 0.0f, 2.5f);
+    ubo.cfg5[2] = std::clamp(cfg.atmo_start_dist, 10.0f, 200.0f);
+    ubo.cfg5[3] = cfg.relink_mode ? 1.0f : 0.0f;
+    ubo.cfg6[0] = std::clamp(cfg.relink_ao_tint, 0.0f, 1.0f);
+    ubo.cfg6[1] = std::clamp(cfg.relink_shadow_tint, 0.0f, 1.0f);
+    ubo.cfg6[2] = std::clamp(cfg.relink_shadow_sat, 0.8f, 1.6f);
+    ubo.cfg6[3] = std::clamp(cfg.relink_terminator_sss, 0.0f, 1.5f);
+    ubo.cfg7[0] = std::clamp(cfg.relink_rim_strength, 0.0f, 1.5f);
+    ubo.cfg7[1] = std::clamp(cfg.relink_rim_width, 0.5f, 4.0f);
+    ubo.cfg7[2] = std::clamp(cfg.relink_rough_floor, 0.04f, 0.75f);
+    ubo.cfg7[3] = std::clamp(cfg.relink_metal_boost, 0.5f, 2.5f);
+    ubo.cfg8[0] = std::clamp(cfg.relink_foliage_sss, 0.0f, 1.5f);
+    ubo.cfg8[1] = std::clamp(cfg.relink_black_lift, 0.0f, 0.01f);
+    ubo.cfg8[2] = e->shadow_mask_valid ? 1.0f : 0.0f;
+    ubo.cfg8[3] = cfg.point_light_pbr_enable ? std::clamp(cfg.point_light_pbr_strength, 0.0f, 2.5f) : 0.0f;
+
+    const uint32_t cslot = s.p_comp.next;
+    s.p_comp.next = (s.p_comp.next + 1) % PipeObj::kRing;
+    if (s.comp_ubos[cslot].mapped) {
+        std::memcpy(s.comp_ubos[cslot].mapped, &ubo, sizeof ubo);
+        dev->flush_buffer(s.comp_ubos[cslot]);
+    }
+
     // Pass 1: Prepare half-res HDR radiance (with firefly clamping) & current half-res linear depth
     {
         transition_tex(cb, e->radiance_half, VK_IMAGE_LAYOUT_GENERAL,
@@ -1175,9 +1283,6 @@ VkImageView pbr_evaluate(void* gfx_device, VkCommandBuffer cb,
                        VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, 0,
                        VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
 
-        const PbrLightSnapshot ls = pbr_light_snapshot();
-        const double ce = std::cos(cfg.sun_elevation), se = std::sin(cfg.sun_elevation);
-        const double ca = std::cos(cfg.sun_azimuth), sa = std::sin(cfg.sun_azimuth);
         double wx = ce * ca, wy = se, wz = ce * sa;
         float cs_mode = cfg.auto_sun ? 1.0f : 0.0f;
         float pt_radius = 0.0f;
@@ -1239,7 +1344,7 @@ VkImageView pbr_evaluate(void* gfx_device, VkCommandBuffer cb,
             pc.v_row0[3] = 0.0f;
         }
         pc.v_row1[3] = pt_radius;
-        pc.params[0] = 0.06f;
+        pc.params[0] = 0.35f;
         pc.params[1] = static_cast<float>(frame_index & 63u);
         pc.params[2] = 0.0f;
         pc.params[3] = cs_mode;
@@ -1251,7 +1356,7 @@ VkImageView pbr_evaluate(void* gfx_device, VkCommandBuffer cb,
             {s.nearest, {e->gbuf_nom.img.view, e->gbuf_nom.layout}},
             {s.nearest, {e->gbuf_etc.img.view, e->gbuf_etc.layout}},
             {s.nearest, {e->sky_probe[curr_idx].img.view, e->sky_probe[curr_idx].layout}},
-        }, {e->shadow_raw.img.view});
+        }, {e->shadow_raw.img.view}, s.comp_ubos[cslot].buffer, sizeof ubo);
 
         vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, s.p_cs.pipe);
         vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, s.p_cs.pl, 0, 1, &set, 0, nullptr);
@@ -1397,118 +1502,10 @@ VkImageView pbr_evaluate(void* gfx_device, VkCommandBuffer cb,
                    VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT,
                    VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
 
-    CompUbo ubo = {};
-    ubo.dims[0] = static_cast<float>(scene_extent.width);
-    ubo.dims[1] = static_cast<float>(scene_extent.height);
-    ubo.dims[2] = 1.0f / ubo.dims[0];
-    ubo.dims[3] = 1.0f / ubo.dims[1];
-    ubo.proj_xy[0] = mul_x;
-    ubo.proj_xy[1] = mul_y;
-    ubo.proj_xy[2] = static_cast<float>(cam.jit_x);
-    ubo.proj_xy[3] = static_cast<float>(cam.jit_y);
-    if (cam.valid) {
-        for (int c = 0; c < 3; ++c) {
-            ubo.inv_v_row0[c] = static_cast<float>(cam.view.at(c, 0));
-            ubo.inv_v_row1[c] = static_cast<float>(cam.view.at(c, 1));
-            ubo.inv_v_row2[c] = static_cast<float>(cam.view.at(c, 2));
-        }
-        ubo.inv_v_row0[3] = 1.0f;
-        M4 inv_v;
-        if (inverse(cam.view, inv_v)) {
-            ubo.inv_v_trans[0] = static_cast<float>(inv_v.at(0, 3));
-            ubo.inv_v_trans[1] = static_cast<float>(inv_v.at(1, 3));
-            ubo.inv_v_trans[2] = static_cast<float>(inv_v.at(2, 3));
-            ubo.inv_v_trans[3] = 1.0f;
-        }
-    } else {
-        ubo.inv_v_row0[0] = 1.0f;
-        ubo.inv_v_row1[1] = 1.0f;
-        ubo.inv_v_row2[2] = 1.0f;
-        ubo.inv_v_row0[3] = 0.0f;
-    }
-    const double ce = std::cos(cfg.sun_elevation), se = std::sin(cfg.sun_elevation);
-    const double ca = std::cos(cfg.sun_azimuth), sa = std::sin(cfg.sun_azimuth);
-    ubo.manual_sun_ws[0] = static_cast<float>(ce * ca);
-    ubo.manual_sun_ws[1] = static_cast<float>(se);
-    ubo.manual_sun_ws[2] = static_cast<float>(ce * sa);
-    ubo.manual_sun_ws[3] = cfg.auto_sun ? 1.0f : 0.0f;
-
-    const PbrLightSnapshot ls = pbr_light_snapshot();
-    ubo.engine_sun_dir[0] = ls.sun_dir_ws[0];
-    ubo.engine_sun_dir[1] = ls.sun_dir_ws[1];
-    ubo.engine_sun_dir[2] = ls.sun_dir_ws[2];
-    ubo.engine_sun_dir[3] = (ls.valid && ls.sun_active) ? 1.0f : 0.0f;
-    ubo.engine_sun_col[0] = ls.sun_color[0];
-    ubo.engine_sun_col[1] = ls.sun_color[1];
-    ubo.engine_sun_col[2] = ls.sun_color[2];
-    ubo.engine_sun_col[3] = ls.sun_intensity;
-    ubo.engine_amb_col[0] = ls.ambient_color[0];
-    ubo.engine_amb_col[1] = ls.ambient_color[1];
-    ubo.engine_amb_col[2] = ls.ambient_color[2];
-    ubo.engine_amb_col[3] = ls.valid ? 1.0f : 0.0f;
-    ubo.engine_char_dir[0] = ls.char_dir_ws[0];
-    ubo.engine_char_dir[1] = ls.char_dir_ws[1];
-    ubo.engine_char_dir[2] = ls.char_dir_ws[2];
-    const uint32_t n_pts = ls.valid ? (std::min)(ls.point_light_count, PbrLightSnapshot::kMaxPointLights) : 0u;
-    ubo.engine_char_dir[3] = static_cast<float>(n_pts);
-    for (uint32_t i = 0; i < n_pts; ++i) {
-        const auto& pt = ls.point_lights[i];
-        ubo.pt_pos_rad[i][0] = pt.pos_ws[0];
-        ubo.pt_pos_rad[i][1] = pt.pos_ws[1];
-        ubo.pt_pos_rad[i][2] = pt.pos_ws[2];
-        ubo.pt_pos_rad[i][3] = pt.radius;
-        ubo.pt_col_int[i][0] = pt.color[0];
-        ubo.pt_col_int[i][1] = pt.color[1];
-        ubo.pt_col_int[i][2] = pt.color[2];
-        ubo.pt_col_int[i][3] = pt.intensity;
-    }
-
-    ubo.cfg0[0] = std::clamp(cfg.gtao_strength, 0.0f, 2.0f);
-    ubo.cfg0[1] = std::clamp(cfg.contact_shadows_strength, 0.0f, 1.0f);
-    ubo.cfg0[2] = std::clamp(cfg.toon_protection, 0.0f, 1.0f);
-    ubo.cfg0[3] = std::clamp(cfg.split_x, 0.0f, 1.0f);
-    ubo.cfg1[0] = static_cast<float>(std::clamp(cfg.debug_view, 0, 15));
-    ubo.cfg1[1] = cfg.gtao_enable ? 1.0f : 0.0f;
-    ubo.cfg1[2] = cfg.contact_shadows_enable ? 1.0f : 0.0f;
-    ubo.cfg1[3] = cfg.ssgi_enable ? 1.0f : 0.0f;
-    ubo.cfg2[0] = std::clamp(cfg.ssgi_strength, 0.0f, 3.0f);
-    ubo.cfg2[1] = std::clamp(cfg.ssgi_saturation, 0.0f, 2.0f);
-    ubo.cfg2[2] = cfg.ssr_enable ? 1.0f : 0.0f;
-    ubo.cfg2[3] = std::clamp(cfg.ssr_strength, 0.0f, 2.0f);
-    ubo.cfg3[0] = cfg.ibl_enable ? 1.0f : 0.0f;
-    ubo.cfg3[1] = std::clamp(cfg.ibl_strength, 0.0f, 2.5f);
-    ubo.cfg3[2] = std::clamp(cfg.wetness, 0.0f, 1.0f);
-    ubo.cfg3[3] = cfg.skylight_enable ? 1.0f : 0.0f;
-    ubo.cfg4[0] = std::clamp(cfg.skylight_strength, 0.0f, 2.0f);
-    ubo.cfg4[1] = std::clamp(cfg.shadow_contrast, 0.0f, 1.0f);
-    ubo.cfg4[2] = cfg.atmo_enable ? 1.0f : 0.0f;
-    ubo.cfg4[3] = std::clamp(cfg.atmo_strength, 0.0f, 1.5f);
-    ubo.cfg5[0] = std::clamp(cfg.atmo_density, 0.05f, 3.0f);
-    ubo.cfg5[1] = std::clamp(cfg.atmo_sun_halo, 0.0f, 2.5f);
-    ubo.cfg5[2] = std::clamp(cfg.atmo_start_dist, 10.0f, 200.0f);
-    ubo.cfg5[3] = cfg.relink_mode ? 1.0f : 0.0f;
-    ubo.cfg6[0] = std::clamp(cfg.relink_ao_tint, 0.0f, 1.0f);
-    ubo.cfg6[1] = std::clamp(cfg.relink_shadow_tint, 0.0f, 1.0f);
-    ubo.cfg6[2] = std::clamp(cfg.relink_shadow_sat, 0.8f, 1.6f);
-    ubo.cfg6[3] = std::clamp(cfg.relink_terminator_sss, 0.0f, 1.5f);
-    ubo.cfg7[0] = std::clamp(cfg.relink_rim_strength, 0.0f, 1.5f);
-    ubo.cfg7[1] = std::clamp(cfg.relink_rim_width, 0.5f, 4.0f);
-    ubo.cfg7[2] = std::clamp(cfg.relink_rough_floor, 0.04f, 0.75f);
-    ubo.cfg7[3] = std::clamp(cfg.relink_metal_boost, 0.5f, 2.5f);
     if (!e->shadow_mask_valid) {
         clear_tex_ro(cb, e->shadow_mask, 1.0f, 1.0f, 1.0f, 1.0f);
     }
-    ubo.cfg8[0] = std::clamp(cfg.relink_foliage_sss, 0.0f, 1.5f);
-    ubo.cfg8[1] = std::clamp(cfg.relink_black_lift, 0.0f, 0.01f);
-    ubo.cfg8[2] = e->shadow_mask_valid ? 1.0f : 0.0f;
-    ubo.cfg8[3] = cfg.point_light_pbr_enable ? std::clamp(cfg.point_light_pbr_strength, 0.0f, 2.5f) : 0.0f;
 
-    const uint32_t cslot = s.p_comp.next;
-    s.p_comp.next = (s.p_comp.next + 1) % PipeObj::kRing;
-    if (s.comp_ubos[cslot].mapped) {
-        std::memcpy(s.comp_ubos[cslot].mapped, &ubo, sizeof ubo);
-        dev->flush_buffer(s.comp_ubos[cslot]);
-    }
     VkDescriptorSet cset = s.p_comp.sets[cslot];
     write_desc_compute(dev->device(), cset, {
         {s.nearest, {scene_color, scene_layout}},
