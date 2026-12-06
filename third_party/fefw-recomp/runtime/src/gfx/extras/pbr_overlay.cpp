@@ -137,6 +137,7 @@ PbrLightingLive clamped_pbr(PbrLightingLive s) {
     s.csm_depth_bias = std::clamp(s.csm_depth_bias, 0.25f, 3.0f);
     s.csm_normal_bias = std::clamp(s.csm_normal_bias, 0.0f, 4.0f);
     s.csm_char_dist = std::clamp(s.csm_char_dist, 10.0f, 100.0f);
+    s.csm_min_sun_pitch = std::clamp(s.csm_min_sun_pitch, 10.0f, 75.0f);
     s.relink_ao_tint = std::clamp(s.relink_ao_tint, 0.0f, 1.0f);
     s.relink_shadow_tint = std::clamp(s.relink_shadow_tint, 0.0f, 1.0f);
     s.relink_shadow_sat = std::clamp(s.relink_shadow_sat, 0.8f, 1.6f);
@@ -202,6 +203,8 @@ bool read_preset_file(const std::filesystem::path& path, PbrLightingLive& out) {
     any |= parse_json_float(text, "csm_depth_bias", tmp.csm_depth_bias);
     any |= parse_json_float(text, "csm_normal_bias", tmp.csm_normal_bias);
     any |= parse_json_float(text, "csm_char_dist", tmp.csm_char_dist);
+    any |= parse_json_bool(text, "csm_true_sun_angle", tmp.csm_true_sun_angle);
+    any |= parse_json_float(text, "csm_min_sun_pitch", tmp.csm_min_sun_pitch);
     any |= parse_json_bool(text, "relink_mode", tmp.relink_mode);
     any |= parse_json_float(text, "relink_ao_tint", tmp.relink_ao_tint);
     any |= parse_json_float(text, "relink_shadow_tint", tmp.relink_shadow_tint);
@@ -268,6 +271,8 @@ bool write_preset_file(const std::filesystem::path& path, const PbrLightingLive&
         "  \"csm_depth_bias\": %.3f,\n"
         "  \"csm_normal_bias\": %.3f,\n"
         "  \"csm_char_dist\": %.1f,\n"
+        "  \"csm_true_sun_angle\": %s,\n"
+        "  \"csm_min_sun_pitch\": %.1f,\n"
         "  \"relink_mode\": %s,\n"
         "  \"relink_ao_tint\": %.3f,\n"
         "  \"relink_shadow_tint\": %.3f,\n"
@@ -297,6 +302,7 @@ bool write_preset_file(const std::filesystem::path& path, const PbrLightingLive&
         s.csm_enable ? "true" : "false", s.csm_res_scale, s.csm_dist_scale,
         s.csm_depth_bias, s.csm_normal_bias,
         s.csm_char_dist,
+        s.csm_true_sun_angle ? "true" : "false", s.csm_min_sun_pitch,
         s.relink_mode ? "true" : "false",
         s.relink_ao_tint, s.relink_shadow_tint, s.relink_shadow_sat,
         s.relink_terminator_sss, s.relink_rim_strength, s.relink_rim_width,
@@ -814,6 +820,10 @@ void pbr_overlay_draw(bool* open, uint32_t viewport_w, uint32_t viewport_h, floa
                 if (pbr.csm_enable) {
                     if (ue_slider("csm_res", "Shadow Map 分辨率倍率", &pbr.csm_res_scale, 1.0f, 4.0f, 2.0f, "%.1fx")) changed = true;
                     if (ue_slider("csm_char", "角色阴影聚焦距离", &pbr.csm_char_dist, 10.0f, 100.0f, 25.0f, "%.0f m")) changed = true;
+                    if (ue_toggle("csm_true_sun", "真实太阳阴影角度 (解锁早晚长影)", &pbr.csm_true_sun_angle)) changed = true;
+                    if (pbr.csm_true_sun_angle) {
+                        if (ue_slider("csm_min_pitch", "阴影最低仰角 (越小影越长)", &pbr.csm_min_sun_pitch, 10.0f, 75.0f, 18.0f, "%.0f°")) changed = true;
+                    }
                     if (ue_slider("csm_dist", "场景级联切换距离", &pbr.csm_dist_scale, 1.00f, 2.50f, 1.50f, "%.2fx")) changed = true;
                     if (ue_slider("csm_dbias", "Depth Bias 倍率", &pbr.csm_depth_bias, 0.25f, 3.00f, 1.00f, "%.2fx")) changed = true;
                     if (ue_slider("csm_nbias", "Slope/Normal 偏移 Bias", &pbr.csm_normal_bias, 0.00f, 4.00f, 1.25f, "%.2f")) changed = true;

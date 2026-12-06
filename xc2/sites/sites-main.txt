@@ -128,3 +128,4 @@ inline 710084626c      # DrPixlShadowCacheMan::update C2 split dist after ldr s0
 inline 71008462cc      # DrPixlShadowCacheMan::update C2 depth bias before str w8,[x20,#8]
 inline 71008422b8      # SunShadowMask pass before gDistAlpha[0..3] upload (sync entry 0 with DIRSHW_FARMAX)
 inline 7100861448      # DrPixlShadowObjDir::update after fmov s3,#100.0f (live RT resize + DIRSHW_FARMAX + bias)
+inline 71008463a8      # DrPixlShadowCacheMan::update before deg2rad load (override baked env[892] shadow pitch with true sun elevation)

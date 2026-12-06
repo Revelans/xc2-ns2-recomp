@@ -1987,6 +1987,34 @@ static void arm_csm_shadow_hooks_301(uint64_t main_base) {
     nxrt::hook_add_inline(main_base + 0x8461f8ull, [](::Ctx* c, uint64_t, void*) { csm_scale_bias(c, 1.2e-4f); });
     nxrt::hook_add_inline(main_base + 0x8462ccull, [](::Ctx* c, uint64_t, void*) { csm_scale_bias(c, 5.0e-4f); });
 
+    // DrPixlShadowCacheMan::update (0x7100845f20): override baked overhead env[892] shadow pitch with true sun elevation
+    nxrt::hook_add_inline(main_base + 0x8463a8ull, [](::Ctx* c, uint64_t, void*) {
+        if (!c) return;
+        const auto cfg = nxrt::extras::pbr_lighting_live();
+        if (!cfg.csm_enable || !cfg.csm_true_sun_angle) return;
+        const uint64_t sun_ptr = c->x[8];
+        if (!sun_ptr || !nxrt::mem::is_mapped(sun_ptr + 272ull, 12)) return;
+        const float orig_pitch = c->v[2].f[0];
+        const float sx = c->v[0].f[0];
+        const float sz = c->v[1].f[0];
+        float sy = 0.0f;
+        std::memcpy(&sy, reinterpret_cast<const void*>(sun_ptr + 276ull), 4);
+        if (!std::isfinite(sx) || !std::isfinite(sy) || !std::isfinite(sz)) return;
+        const float horiz = std::hypot(sx, sz);
+        if (horiz < 1e-4f && std::fabs(sy) < 1e-4f) return;
+        const float true_pitch = std::atan2(std::fabs(sy), horiz) * 57.2957795f;
+        const float min_p = std::clamp(cfg.csm_min_sun_pitch, 10.0f, 75.0f);
+        const float applied = std::clamp(true_pitch, min_p, 85.0f);
+        static std::atomic<float> s_last_logged{-999.0f};
+        const float prev = s_last_logged.load(std::memory_order_relaxed);
+        if (prev < -100.0f || std::fabs(applied - prev) >= 2.0f) {
+            s_last_logged.store(applied, std::memory_order_relaxed);
+            NXLOG_I("xc2-csm", "shadow pitch override: env=%.1f deg, sun=(%.3f,%.3f,%.3f) true=%.1f deg -> applied=%.1f deg (min=%.0f)",
+                    orig_pitch, sx, sy, sz, true_pitch, applied, min_p);
+        }
+        c->v[2].f[0] = applied;
+    });
+
     // SunShadowMask pass (0x7100841b30): keep gDistAlpha[0] (character/dynamic shadow fade) in lockstep with csm_char_dist
     nxrt::hook_add_inline(main_base + 0x8422b8ull, [](::Ctx* c, uint64_t, void*) {
         if (!c || !c->x[2]) return;
@@ -2027,7 +2055,7 @@ static void arm_csm_shadow_hooks_301(uint64_t main_base) {
         }
     });
 
-    NXLOG_I("xc2-csm", "hooked CSM res/splits/bias (0x846078..0x8462cc) + gDistAlpha[0] (0x8422b8) + DrPixlShadowObjDir live resize (0x861448)");
+    NXLOG_I("xc2-csm", "hooked CSM res/splits/bias (0x846078..0x8462cc) + true sun pitch (0x8463a8) + gDistAlpha[0] (0x8422b8) + DrPixlShadowObjDir live resize (0x861448)");
 }
 
 static void arm_teardown_cadence_301(uint64_t main_base, int64_t fps) {
