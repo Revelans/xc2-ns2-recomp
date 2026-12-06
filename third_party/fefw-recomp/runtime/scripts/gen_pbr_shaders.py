@@ -1038,12 +1038,15 @@ void main() {
     float NdotV = clamp(dot(N_vs, V_vs), 0.0, 1.0);
     vec3 F = F0 + (max(vec3(1.0 - eff_rough), F0) - F0) * pow(1.0 - NdotV, 5.0);
 
+    float smooth_f = clamp(1.0 - eff_rough, 0.0, 1.0);
     vec3 hemi_sky = (R_ws.y >= 0.0)
         ? mix(hor, zen, pow(clamp(R_ws.y, 0.0, 1.0), 0.65))
         : mix(hor, gnd, pow(clamp(-R_ws.y, 0.0, 1.0), 0.55));
-    float sun_glint = pow(max(dot(R_ws, sun_dir_ws), 0.0), mix(128.0, 8.0, eff_rough));
-    vec3 sky_ibl_col = hemi_sky + max(hor, vec3(0.5)) * (sun_glint * 1.45);
-    float spec_occ = mix(0.30, 1.0, ao) * (1.0 - eff_rough * 0.72);
+    float sun_glint = pow(max(dot(R_ws, sun_dir_ws), 0.0), mix(128.0, 8.0, eff_rough)) * (smooth_f * smooth_f);
+    vec3 sky_ibl_col = min(hemi_sky, vec3(1.10)) + min(max(hor, vec3(0.45)), vec3(1.20)) * (sun_glint * 1.15);
+    float ibl_dist = mix(1.0 - smoothstep(45.0, 180.0, center_z), 1.0, smoothstep(0.25, 0.55, metalness));
+    float ibl_mat = (mat_id == 3u) ? 0.25 : 1.0;
+    float spec_occ = mix(0.25, 1.0, ao) * (smooth_f * smooth_f) * ibl_dist * ibl_mat;
     vec3 ibl_refl = (ubo.cfg3.x > 0.5) ? (sky_ibl_col * spec_occ * ubo.cfg3.y) : vec3(0.0);
 
     float ssr_a = (ubo.cfg2.z > 0.5) ? clamp(ssr_sample.a * ubo.cfg2.w, 0.0, 1.0) : 0.0;
@@ -1102,25 +1105,25 @@ void main() {
         float near_mask = smoothstep(start_z, start_z + 45.0, center_z);
         float dist_after = max(center_z - start_z, 0.0);
         float h_rel = max(V_ray_ws.y * center_z, 0.0);
-        float fog_t = (1.0 - exp(-dist_after * max(ubo.cfg5.x, 0.05) * 0.0014))
+        float fog_t = (1.0 - exp(-dist_after * max(ubo.cfg5.x, 0.05) * 0.00085))
                     * exp(-h_rel * 0.0030) * near_mask;
         float cos_t = dot(V_ray_ws, sun_dir_ws);
         float g = 0.72;
         float mie = (1.0 - g * g) / (12.56637 * pow(max(1.0 + g * g - 2.0 * g * cos_t, 0.02), 1.5));
 
-        vec3 base_sky = mix(hor, zen, 0.42);
+        vec3 base_sky = mix(zen, hor, 0.28);
         float sky_luma = dot(base_sky, vec3(0.2126, 0.7152, 0.0722));
         vec3 rich_sky = max(mix(vec3(sky_luma), base_sky, 1.35), vec3(0.0));
         rich_sky = rich_sky / (1.0 + max(sky_luma, 0.0) * 0.45);
-        vec3 atmo_col = rich_sky * 0.68;
+        vec3 atmo_col = min(rich_sky * 0.38, vec3(0.42));
 
-        float blend_a = clamp(fog_t * ubo.cfg4.w, 0.0, 0.55);
+        float blend_a = clamp(fog_t * ubo.cfg4.w, 0.0, 0.36);
         float halo_mask = smoothstep(start_z * 0.55, start_z + 75.0, center_z) * exp(-h_rel * 0.0025);
         vec3 sun_col = clamp(max(hor, vec3(0.55)), vec3(0.0), vec3(1.6));
-        vec3 halo_add = sun_col * min(mie * 1.4, 2.0) * halo_mask * ubo.cfg5.y * 0.14;
+        vec3 halo_add = sun_col * min(mie * 1.4, 2.0) * halo_mask * ubo.cfg5.y * 0.08;
         atmo_vis = atmo_col * blend_a + halo_add;
         if (ubo.cfg4.z > 0.5 && (ubo.cfg4.w > 0.001 || ubo.cfg5.y > 0.001)) {
-            out_rgb = out_rgb * (1.0 - blend_a * 0.85) + atmo_col * blend_a + halo_add;
+            out_rgb = mix(out_rgb, atmo_col, blend_a) + halo_add;
         }
     }
 
