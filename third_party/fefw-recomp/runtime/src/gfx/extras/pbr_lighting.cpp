@@ -183,7 +183,14 @@ struct CompUbo {
     float inv_v_row0[4];
     float inv_v_row1[4];
     float inv_v_row2[4];
+    float inv_v_trans[4];
     float manual_sun_ws[4];
+    float engine_sun_dir[4];
+    float engine_sun_col[4];
+    float engine_amb_col[4];
+    float engine_char_dir[4];
+    float pt_pos_rad[8][4];
+    float pt_col_int[8][4];
     float cfg0[4];
     float cfg1[4];
     float cfg2[4];
@@ -194,7 +201,7 @@ struct CompUbo {
     float cfg7[4];
     float cfg8[4];
 };
-static_assert(sizeof(CompUbo) == 240);
+static_assert(sizeof(CompUbo) == 576);
 
 // ---- Vulkan resource management ----------------------------------------------------------------------------------------------------
 struct TrackedTex {
@@ -269,6 +276,9 @@ struct State {
     CameraInfo direct_cam;
     CameraInfo ubo_cam;
     uint64_t frame_counter = 0;
+
+    std::mutex light_mu;
+    PbrLightSnapshot light_snap;
 
     std::mutex diag_mu;
     PbrDiagSnapshot diag;
@@ -827,6 +837,18 @@ void pbr_set_camera_matrices(const float view[16], const float vp[16]) {
     s.direct_cam = cam;
 }
 
+void pbr_set_light_snapshot(const PbrLightSnapshot& snap) {
+    State& s = st();
+    std::lock_guard<std::mutex> lk(s.light_mu);
+    s.light_snap = snap;
+}
+
+PbrLightSnapshot pbr_light_snapshot() {
+    State& s = st();
+    std::lock_guard<std::mutex> lk(s.light_mu);
+    return s.light_snap;
+}
+
 void pbr_capture_gbuffer(void* gfx_device, VkCommandBuffer cb,
                          VkImage col, VkFormat col_fmt,
                          VkImage etc, VkFormat etc_fmt,
@@ -1108,16 +1130,41 @@ VkImageView pbr_evaluate(void* gfx_device, VkCommandBuffer cb,
                        VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, 0,
                        VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
 
+        const PbrLightSnapshot ls = pbr_light_snapshot();
         const double ce = std::cos(cfg.sun_elevation), se = std::sin(cfg.sun_elevation);
         const double ca = std::cos(cfg.sun_azimuth), sa = std::sin(cfg.sun_azimuth);
-        const double wx = ce * ca, wy = se, wz = ce * sa;
+        double wx = ce * ca, wy = se, wz = ce * sa;
+        float cs_mode = cfg.auto_sun ? 1.0f : 0.0f;
+        float pt_radius = 0.0f;
         double lx = wx, ly = wy, lz = wz;
-        if (cam.valid) {
-            lx = cam.view.at(0, 0) * wx + cam.view.at(0, 1) * wy + cam.view.at(0, 2) * wz;
-            ly = cam.view.at(1, 0) * wx + cam.view.at(1, 1) * wy + cam.view.at(1, 2) * wz;
-            lz = cam.view.at(2, 0) * wx + cam.view.at(2, 1) * wy + cam.view.at(2, 2) * wz;
-            const double len = std::sqrt(lx * lx + ly * ly + lz * lz);
-            if (len > 1e-6) { lx /= len; ly /= len; lz /= len; }
+        bool is_pt_pos = false;
+
+        if (cfg.auto_sun && ls.valid) {
+            if (ls.sun_active) {
+                wx = ls.sun_dir_ws[0]; wy = ls.sun_dir_ws[1]; wz = ls.sun_dir_ws[2];
+                cs_mode = 2.0f;
+            } else if (ls.point_light_count > 0 && cam.valid) {
+                const auto& pt = ls.point_lights[0];
+                lx = cam.view.at(0, 0) * pt.pos_ws[0] + cam.view.at(0, 1) * pt.pos_ws[1] + cam.view.at(0, 2) * pt.pos_ws[2] + cam.view.at(0, 3);
+                ly = cam.view.at(1, 0) * pt.pos_ws[0] + cam.view.at(1, 1) * pt.pos_ws[1] + cam.view.at(1, 2) * pt.pos_ws[2] + cam.view.at(1, 3);
+                lz = cam.view.at(2, 0) * pt.pos_ws[0] + cam.view.at(2, 1) * pt.pos_ws[1] + cam.view.at(2, 2) * pt.pos_ws[2] + cam.view.at(2, 3);
+                pt_radius = pt.radius;
+                cs_mode = 3.0f;
+                is_pt_pos = true;
+            } else {
+                wx = ls.char_dir_ws[0]; wy = ls.char_dir_ws[1]; wz = ls.char_dir_ws[2];
+                cs_mode = 2.0f;
+            }
+        }
+        if (!is_pt_pos) {
+            lx = wx; ly = wy; lz = wz;
+            if (cam.valid) {
+                lx = cam.view.at(0, 0) * wx + cam.view.at(0, 1) * wy + cam.view.at(0, 2) * wz;
+                ly = cam.view.at(1, 0) * wx + cam.view.at(1, 1) * wy + cam.view.at(1, 2) * wz;
+                lz = cam.view.at(2, 0) * wx + cam.view.at(2, 1) * wy + cam.view.at(2, 2) * wz;
+                const double len = std::sqrt(lx * lx + ly * ly + lz * lz);
+                if (len > 1e-6) { lx /= len; ly /= len; lz /= len; }
+            }
         }
 
         ContactShadowsPush pc = {};
@@ -1146,10 +1193,11 @@ VkImageView pbr_evaluate(void* gfx_device, VkCommandBuffer cb,
             pc.v_row2[2] = 1.0f;
             pc.v_row0[3] = 0.0f;
         }
+        pc.v_row1[3] = pt_radius;
         pc.params[0] = 0.06f;
         pc.params[1] = static_cast<float>(frame_index & 63u);
         pc.params[2] = 0.0f;
-        pc.params[3] = cfg.auto_sun ? 1.0f : 0.0f;
+        pc.params[3] = cs_mode;
 
         VkDescriptorSet set = s.p_cs.sets[s.p_cs.next];
         s.p_cs.next = (s.p_cs.next + 1) % PipeObj::kRing;
@@ -1320,6 +1368,13 @@ VkImageView pbr_evaluate(void* gfx_device, VkCommandBuffer cb,
             ubo.inv_v_row2[c] = static_cast<float>(cam.view.at(c, 2));
         }
         ubo.inv_v_row0[3] = 1.0f;
+        M4 inv_v;
+        if (inverse(cam.view, inv_v)) {
+            ubo.inv_v_trans[0] = static_cast<float>(inv_v.at(0, 3));
+            ubo.inv_v_trans[1] = static_cast<float>(inv_v.at(1, 3));
+            ubo.inv_v_trans[2] = static_cast<float>(inv_v.at(2, 3));
+            ubo.inv_v_trans[3] = 1.0f;
+        }
     } else {
         ubo.inv_v_row0[0] = 1.0f;
         ubo.inv_v_row1[1] = 1.0f;
@@ -1333,11 +1388,41 @@ VkImageView pbr_evaluate(void* gfx_device, VkCommandBuffer cb,
     ubo.manual_sun_ws[2] = static_cast<float>(ce * sa);
     ubo.manual_sun_ws[3] = cfg.auto_sun ? 1.0f : 0.0f;
 
+    const PbrLightSnapshot ls = pbr_light_snapshot();
+    ubo.engine_sun_dir[0] = ls.sun_dir_ws[0];
+    ubo.engine_sun_dir[1] = ls.sun_dir_ws[1];
+    ubo.engine_sun_dir[2] = ls.sun_dir_ws[2];
+    ubo.engine_sun_dir[3] = (ls.valid && ls.sun_active) ? 1.0f : 0.0f;
+    ubo.engine_sun_col[0] = ls.sun_color[0];
+    ubo.engine_sun_col[1] = ls.sun_color[1];
+    ubo.engine_sun_col[2] = ls.sun_color[2];
+    ubo.engine_sun_col[3] = ls.sun_intensity;
+    ubo.engine_amb_col[0] = ls.ambient_color[0];
+    ubo.engine_amb_col[1] = ls.ambient_color[1];
+    ubo.engine_amb_col[2] = ls.ambient_color[2];
+    ubo.engine_amb_col[3] = ls.valid ? 1.0f : 0.0f;
+    ubo.engine_char_dir[0] = ls.char_dir_ws[0];
+    ubo.engine_char_dir[1] = ls.char_dir_ws[1];
+    ubo.engine_char_dir[2] = ls.char_dir_ws[2];
+    const uint32_t n_pts = ls.valid ? (std::min)(ls.point_light_count, PbrLightSnapshot::kMaxPointLights) : 0u;
+    ubo.engine_char_dir[3] = static_cast<float>(n_pts);
+    for (uint32_t i = 0; i < n_pts; ++i) {
+        const auto& pt = ls.point_lights[i];
+        ubo.pt_pos_rad[i][0] = pt.pos_ws[0];
+        ubo.pt_pos_rad[i][1] = pt.pos_ws[1];
+        ubo.pt_pos_rad[i][2] = pt.pos_ws[2];
+        ubo.pt_pos_rad[i][3] = pt.radius;
+        ubo.pt_col_int[i][0] = pt.color[0];
+        ubo.pt_col_int[i][1] = pt.color[1];
+        ubo.pt_col_int[i][2] = pt.color[2];
+        ubo.pt_col_int[i][3] = pt.intensity;
+    }
+
     ubo.cfg0[0] = std::clamp(cfg.gtao_strength, 0.0f, 2.0f);
     ubo.cfg0[1] = std::clamp(cfg.contact_shadows_strength, 0.0f, 1.0f);
     ubo.cfg0[2] = std::clamp(cfg.toon_protection, 0.0f, 1.0f);
     ubo.cfg0[3] = std::clamp(cfg.split_x, 0.0f, 1.0f);
-    ubo.cfg1[0] = static_cast<float>(std::clamp(cfg.debug_view, 0, 13));
+    ubo.cfg1[0] = static_cast<float>(std::clamp(cfg.debug_view, 0, 14));
     ubo.cfg1[1] = cfg.gtao_enable ? 1.0f : 0.0f;
     ubo.cfg1[2] = cfg.contact_shadows_enable ? 1.0f : 0.0f;
     ubo.cfg1[3] = cfg.ssgi_enable ? 1.0f : 0.0f;

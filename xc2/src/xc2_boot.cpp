@@ -1969,6 +1969,319 @@ static void csm_maybe_resize_char_shadow_rt(::Ctx* c, uint64_t obj, bool enable,
     NXLOG_I("xc2-csm", "DrPixlShadowObjDir (character/dynamic shadow) live resize: %.0f -> %.0f", cur_sz, target_sz);
 }
 
+static void compute_sim_sun_dir_301(float tod, float azim_offset_deg, float out_dir[3]) {
+    constexpr float kDegToRad = 3.14159265f / 180.0f;
+    float t = std::fmod(tod, 1.0f);
+    if (t < 0.0f) t += 1.0f;
+    const float hour = t * 24.0f;
+    float lx = 0.0f, ly = 1.0f, lz = 0.0f;
+    if (hour >= 5.5f && hour <= 19.0f) {
+        const float u = (hour - 5.5f) / 13.5f;
+        const float theta = u * 3.14159265f;
+        const float tilt = 24.0f * kDegToRad;
+        lx = std::cos(theta);
+        ly = (std::max)(std::sin(theta) * std::cos(tilt), 0.2079f);
+        lz = std::sin(theta) * std::sin(tilt);
+    } else {
+        const float night_h = (hour >= 19.0f) ? (hour - 19.0f) : (hour + 5.0f);
+        const float u = night_h / 10.5f;
+        const float theta = u * 3.14159265f;
+        const float tilt = 32.0f * kDegToRad;
+        lx = -std::cos(theta);
+        ly = (std::max)(std::sin(theta) * std::cos(tilt), 0.2588f);
+        lz = -std::sin(theta) * std::sin(tilt);
+    }
+    const float base_azim = (143.0f + azim_offset_deg) * kDegToRad;
+    const float ca = std::cos(base_azim);
+    const float sa = std::sin(base_azim);
+    const float rx = lx * ca - lz * sa;
+    const float rz = lx * sa + lz * ca;
+    const float len = std::sqrt(rx * rx + ly * ly + rz * rz);
+    const float inv = (len > 1e-5f) ? (1.0f / len) : 1.0f;
+    out_dir[0] = rx * inv;
+    out_dir[1] = ly * inv;
+    out_dir[2] = rz * inv;
+}
+
+static void sample_xc2_light_snapshot_301(uint64_t main_base) {
+    auto read_t = [](uint64_t addr, auto& out) -> bool {
+        if (addr < 0x10000ull || addr > (UINT64_MAX - sizeof(out))) return false;
+        if (!nxrt::mem::is_mapped(addr, sizeof(out))) return false;
+        std::memcpy(&out, reinterpret_cast<const void*>(addr), sizeof(out));
+        return true;
+    };
+    auto norm3 = [](const float v[3], float out[3], float sign) -> bool {
+        if (!std::isfinite(v[0]) || !std::isfinite(v[1]) || !std::isfinite(v[2])) return false;
+        const float len = std::sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]);
+        if (len < 1e-5f) return false;
+        const float inv = sign / len;
+        out[0] = v[0] * inv;
+        out[1] = v[1] * inv;
+        out[2] = v[2] * inv;
+        return true;
+    };
+    auto finite3 = [](const float v[3]) -> bool {
+        return std::isfinite(v[0]) && std::isfinite(v[1]) && std::isfinite(v[2]) &&
+               std::fabs(v[0]) < 1e6f && std::fabs(v[1]) < 1e6f && std::fabs(v[2]) < 1e6f;
+    };
+
+    uint64_t ctx = 0;
+    if (!read_t(main_base + 0x11c4090ull, ctx) || !ctx) return;
+    uint64_t light_man = 0;
+    if (!read_t(ctx + 1456ull, light_man) || !light_man) return;
+
+    // Verify core DrLightMan span is mapped before reading fields.
+    if (light_man < 0x10000ull || !nxrt::mem::is_mapped(light_man, 448)) return;
+
+    nxrt::extras::PbrLightSnapshot snap{};
+
+    float sun_travel[3] = {}, sun_col[3] = {}, amb_col[3] = {}, char_travel[3] = {};
+    float sun_int = 0.0f;
+    int32_t dir_count = 0;
+    if (!read_t(light_man + 272ull, sun_travel) ||
+        !read_t(light_man + 288ull, sun_col) ||
+        !read_t(light_man + 300ull, amb_col) ||
+        !read_t(light_man + 336ull, char_travel) ||
+        !read_t(light_man + 352ull, sun_int) ||
+        !read_t(light_man + 360ull, dir_count)) {
+        return;
+    }
+
+    if (!norm3(sun_travel, snap.sun_dir_ws, -1.0f)) {
+        snap.sun_dir_ws[0] = 0.0f; snap.sun_dir_ws[1] = 1.0f; snap.sun_dir_ws[2] = 0.0f;
+    }
+    if (finite3(sun_col)) {
+        snap.sun_color[0] = (std::max)(0.0f, sun_col[0]);
+        snap.sun_color[1] = (std::max)(0.0f, sun_col[1]);
+        snap.sun_color[2] = (std::max)(0.0f, sun_col[2]);
+    }
+    snap.sun_intensity = std::isfinite(sun_int) ? (std::max)(0.0f, sun_int) : 0.0f;
+    const float sun_col_max = (std::max)({snap.sun_color[0], snap.sun_color[1], snap.sun_color[2]});
+    snap.sun_active = (snap.sun_intensity > 1e-3f && sun_col_max > 1e-4f);
+
+    float tod = -1.0f;
+    if (read_t(ctx + 7520ull, tod) && std::isfinite(tod) && tod >= 0.0f && tod <= 2.0f) {
+        tod = std::fmod(tod, 1.0f);
+        if (tod < 0.0f) tod += 1.0f;
+        snap.has_time_of_day = true;
+        snap.time_of_day = tod;
+    }
+
+    const auto pbr_cfg = nxrt::extras::pbr_lighting_live();
+    if (pbr_cfg.sim_sun_arc && snap.has_time_of_day) {
+        compute_sim_sun_dir_301(snap.time_of_day, pbr_cfg.sim_sun_azim_offset, snap.sun_dir_ws);
+        snap.sun_simulated = true;
+    }
+
+    if (finite3(amb_col)) {
+        snap.ambient_color[0] = (std::max)(0.0f, amb_col[0]);
+        snap.ambient_color[1] = (std::max)(0.0f, amb_col[1]);
+        snap.ambient_color[2] = (std::max)(0.0f, amb_col[2]);
+    }
+    if (!norm3(char_travel, snap.char_dir_ws, -1.0f)) {
+        snap.char_dir_ws[0] = snap.sun_dir_ws[0];
+        snap.char_dir_ws[1] = snap.sun_dir_ws[1];
+        snap.char_dir_ws[2] = snap.sun_dir_ws[2];
+    }
+
+    if (dir_count >= 2) {
+        float sec_col[3] = {}, sec_travel[3] = {};
+        if (read_t(light_man + 376ull, sec_col) && read_t(light_man + 416ull, sec_travel) &&
+            finite3(sec_col) && norm3(sec_travel, snap.sec_dir_ws, -1.0f)) {
+            snap.has_secondary_dir = true;
+            snap.sec_color[0] = (std::max)(0.0f, sec_col[0]);
+            snap.sec_color[1] = (std::max)(0.0f, sec_col[1]);
+            snap.sec_color[2] = (std::max)(0.0f, sec_col[2]);
+        }
+    }
+
+    float cam_pos[3] = {};
+    const bool have_cam = read_t(main_base + 0x11a9b20ull, cam_pos) && finite3(cam_pos);
+
+    struct RankedLight {
+        nxrt::extras::PbrPointLight pt;
+        float score = 0.0f;
+    };
+    RankedLight cands[384];
+    uint32_t cand_count = 0;
+
+    auto walk_list = [&](uint64_t head_off, uint32_t max_nodes, uint64_t col_off, uint64_t rad_off) {
+        uint64_t node = 0;
+        if (!read_t(light_man + head_off, node)) return;
+        for (uint32_t i = 0; i < max_nodes && node >= 0x10000ull; ++i) {
+            if (!nxrt::mem::is_mapped(node, rad_off + 4ull)) break;
+            ++snap.total_point_lights;
+            uint64_t next = 0;
+            uint32_t flags = 0;
+            float pos[3] = {}, col[3] = {}, rad = 0.0f;
+            if (!read_t(node + 16ull, next) ||
+                !read_t(node + 28ull, flags) ||
+                !read_t(node + 112ull, pos) ||
+                !read_t(node + col_off, col) ||
+                !read_t(node + rad_off, rad)) {
+                break;
+            }
+            if ((flags & 0x40800001u) == 0u &&
+                finite3(pos) && finite3(col) &&
+                std::isfinite(rad) && rad > 0.05f && rad < 5000.0f) {
+                const float r = (std::max)(0.0f, col[0]);
+                const float g = (std::max)(0.0f, col[1]);
+                const float b = (std::max)(0.0f, col[2]);
+                const float max_c = (std::max)({r, g, b});
+                if (max_c > 1e-4f) {
+                    ++snap.visible_point_lights;
+                    const float luma = 0.2126f * r + 0.7152f * g + 0.0722f * b;
+                    float score = luma * rad;
+                    if (have_cam) {
+                        const float dx = pos[0] - cam_pos[0];
+                        const float dy = pos[1] - cam_pos[1];
+                        const float dz = pos[2] - cam_pos[2];
+                        const float dist_sq = dx * dx + dy * dy + dz * dz;
+                        score = (luma * rad * rad) / (dist_sq + rad * rad + 1.0f);
+                    }
+                    if (cand_count < std::size(cands)) {
+                        RankedLight& rl = cands[cand_count++];
+                        rl.pt.pos_ws[0] = pos[0];
+                        rl.pt.pos_ws[1] = pos[1];
+                        rl.pt.pos_ws[2] = pos[2];
+                        rl.pt.radius = rad;
+                        rl.pt.color[0] = r;
+                        rl.pt.color[1] = g;
+                        rl.pt.color[2] = b;
+                        rl.pt.intensity = luma;
+                        rl.score = score;
+                    }
+                }
+            }
+            if (next == node) break;
+            node = next;
+        }
+    };
+
+    walk_list(32ull, 256u, 144ull, 156ull);  // DrPointLight list (0xc0 stride)
+    walk_list(48ull, 128u, 176ull, 192ull);  // DrSpotLight list (0xf0 stride)
+
+    if (cand_count > nxrt::extras::PbrLightSnapshot::kMaxPointLights) {
+        std::partial_sort(cands, cands + nxrt::extras::PbrLightSnapshot::kMaxPointLights, cands + cand_count,
+                          [](const RankedLight& a, const RankedLight& b) { return a.score > b.score; });
+    } else if (cand_count > 1) {
+        std::sort(cands, cands + cand_count,
+                  [](const RankedLight& a, const RankedLight& b) { return a.score > b.score; });
+    }
+    snap.point_light_count = (std::min)(cand_count, nxrt::extras::PbrLightSnapshot::kMaxPointLights);
+    for (uint32_t i = 0; i < snap.point_light_count; ++i) {
+        snap.point_lights[i] = cands[i].pt;
+    }
+
+    snap.valid = true;
+    nxrt::extras::pbr_set_light_snapshot(snap);
+
+    static std::mutex s_log_mu;
+    static struct {
+        bool initialized = false;
+        int last_sun_flag = -1;
+        bool last_has_sec = false;
+        float last_sun_dir[3] = {0.0f, 1.0f, 0.0f};
+        float last_sec_dir[3] = {0.0f, 1.0f, 0.0f};
+        float last_sun_col[3] = {0.0f, 0.0f, 0.0f};
+        int64_t last_log_ms = 0;
+    } s_log;
+
+    const int sun_flag = snap.sun_active ? 1 : 0;
+    bool should_log = false;
+    {
+        const auto now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count();
+        std::lock_guard<std::mutex> lk(s_log_mu);
+        const bool first = !s_log.initialized;
+        const bool sun_flipped = (s_log.last_sun_flag != sun_flag);
+        const float sun_dot = snap.sun_dir_ws[0] * s_log.last_sun_dir[0] +
+                              snap.sun_dir_ws[1] * s_log.last_sun_dir[1] +
+                              snap.sun_dir_ws[2] * s_log.last_sun_dir[2];
+        const bool sun_dir_changed = (sun_dot < 0.9994f);
+        bool sec_dir_changed = (snap.has_secondary_dir != s_log.last_has_sec);
+        if (snap.has_secondary_dir && s_log.last_has_sec) {
+            const float sec_dot = snap.sec_dir_ws[0] * s_log.last_sec_dir[0] +
+                                  snap.sec_dir_ws[1] * s_log.last_sec_dir[1] +
+                                  snap.sec_dir_ws[2] * s_log.last_sec_dir[2];
+            if (sec_dot < 0.9994f) sec_dir_changed = true;
+        }
+        const bool col_changed =
+            (std::fabs(snap.sun_color[0] - s_log.last_sun_col[0]) > 0.25f) ||
+            (std::fabs(snap.sun_color[1] - s_log.last_sun_col[1]) > 0.25f) ||
+            (std::fabs(snap.sun_color[2] - s_log.last_sun_col[2]) > 0.25f);
+        const int64_t elapsed = now_ms - s_log.last_log_ms;
+        if (first || sun_flipped || elapsed >= 10000 ||
+            ((sun_dir_changed || sec_dir_changed || col_changed) && elapsed >= 1000)) {
+            should_log = true;
+            s_log.initialized = true;
+            s_log.last_sun_flag = sun_flag;
+            s_log.last_has_sec = snap.has_secondary_dir;
+            for (int i = 0; i < 3; ++i) {
+                s_log.last_sun_dir[i] = snap.sun_dir_ws[i];
+                s_log.last_sec_dir[i] = snap.sec_dir_ws[i];
+                s_log.last_sun_col[i] = snap.sun_color[i];
+            }
+            s_log.last_log_ms = now_ms;
+        }
+    }
+
+    if (should_log) {
+        const int tod_mins = snap.has_time_of_day ? (static_cast<int>(snap.time_of_day * 1440.0f) % 1440) : 0;
+        const int tod_hh = tod_mins / 60;
+        const int tod_mm = tod_mins % 60;
+        const float tod_raw = snap.has_time_of_day ? snap.time_of_day : -1.0f;
+        const int sim_flag = snap.sun_simulated ? 1 : 0;
+        if (snap.has_secondary_dir) {
+            NXLOG_I("xc2-light",
+                    "snapshot: sun=%d dc=%d tod=%02d:%02d(%.3f) sim=%d dir=(%.2f,%.2f,%.2f) col=(%.2f,%.2f,%.2f) int=%.2f "
+                    "amb=(%.2f,%.2f,%.2f) chr=(%.2f,%.2f,%.2f) sec=(%.2f,%.2f,%.2f) "
+                    "scol=(%.2f,%.2f,%.2f) pts=%u/%u/%u",
+                    sun_flag, dir_count, tod_hh, tod_mm, tod_raw, sim_flag,
+                    snap.sun_dir_ws[0], snap.sun_dir_ws[1], snap.sun_dir_ws[2],
+                    snap.sun_color[0], snap.sun_color[1], snap.sun_color[2], snap.sun_intensity,
+                    snap.ambient_color[0], snap.ambient_color[1], snap.ambient_color[2],
+                    snap.char_dir_ws[0], snap.char_dir_ws[1], snap.char_dir_ws[2],
+                    snap.sec_dir_ws[0], snap.sec_dir_ws[1], snap.sec_dir_ws[2],
+                    snap.sec_color[0], snap.sec_color[1], snap.sec_color[2],
+                    snap.point_light_count, snap.visible_point_lights, snap.total_point_lights);
+        } else {
+            NXLOG_I("xc2-light",
+                    "snapshot: sun=%d dc=%d tod=%02d:%02d(%.3f) sim=%d dir=(%.2f,%.2f,%.2f) col=(%.2f,%.2f,%.2f) int=%.2f "
+                    "amb=(%.2f,%.2f,%.2f) chr=(%.2f,%.2f,%.2f) pts=%u/%u/%u",
+                    sun_flag, dir_count, tod_hh, tod_mm, tod_raw, sim_flag,
+                    snap.sun_dir_ws[0], snap.sun_dir_ws[1], snap.sun_dir_ws[2],
+                    snap.sun_color[0], snap.sun_color[1], snap.sun_color[2], snap.sun_intensity,
+                    snap.ambient_color[0], snap.ambient_color[1], snap.ambient_color[2],
+                    snap.char_dir_ws[0], snap.char_dir_ws[1], snap.char_dir_ws[2],
+                    snap.point_light_count, snap.visible_point_lights, snap.total_point_lights);
+        }
+
+        uint64_t dl_node = 0;
+        if (read_t(light_man + 16ull, dl_node)) {
+            for (uint32_t i = 0; i < 6u && dl_node >= 0x10000ull; ++i) {
+                if (!nxrt::mem::is_mapped(dl_node, 152ull)) break;
+                uint64_t next = 0;
+                uint32_t flags = 0;
+                float dl_dir[3] = {}, dl_col[3] = {}, dl_int = 0.0f;
+                if (!read_t(dl_node + 16ull, next) ||
+                    !read_t(dl_node + 28ull, flags) ||
+                    !read_t(dl_node + 112ull, dl_dir) ||
+                    !read_t(dl_node + 128ull, dl_col) ||
+                    !read_t(dl_node + 144ull, dl_int)) {
+                    break;
+                }
+                NXLOG_I("xc2-light",
+                        "dir_list[%u]: fl=0x%x dir=(%.2f,%.2f,%.2f) col=(%.2f,%.2f,%.2f) int=%.2f",
+                        i, flags, dl_dir[0], dl_dir[1], dl_dir[2],
+                        dl_col[0], dl_col[1], dl_col[2], dl_int);
+                if (next == dl_node) break;
+                dl_node = next;
+            }
+        }
+    }
+}
+
 static void arm_csm_shadow_hooks_301(uint64_t main_base) {
     static std::atomic<bool> s_armed{false};
     if (s_armed.exchange(true, std::memory_order_relaxed)) return;
@@ -1987,18 +2300,35 @@ static void arm_csm_shadow_hooks_301(uint64_t main_base) {
     nxrt::hook_add_inline(main_base + 0x8461f8ull, [](::Ctx* c, uint64_t, void*) { csm_scale_bias(c, 1.2e-4f); });
     nxrt::hook_add_inline(main_base + 0x8462ccull, [](::Ctx* c, uint64_t, void*) { csm_scale_bias(c, 5.0e-4f); });
 
-    // DrPixlShadowCacheMan::update (0x7100845f20): override baked overhead env[892] shadow pitch with true sun elevation
+    // DrPixlShadowCacheMan::update (0x7100845f20): override baked overhead env[892] shadow pitch with true or simulated sun elevation
     nxrt::hook_add_inline(main_base + 0x8463a8ull, [](::Ctx* c, uint64_t, void*) {
         if (!c) return;
         const auto cfg = nxrt::extras::pbr_lighting_live();
-        if (!cfg.csm_enable || !cfg.csm_true_sun_angle) return;
-        const uint64_t sun_ptr = c->x[8];
-        if (!sun_ptr || !nxrt::mem::is_mapped(sun_ptr + 272ull, 12)) return;
+        if (!cfg.csm_enable || (!cfg.csm_true_sun_angle && !cfg.sim_sun_arc)) return;
         const float orig_pitch = c->v[2].f[0];
-        const float sx = c->v[0].f[0];
-        const float sz = c->v[1].f[0];
+        float sx = c->v[0].f[0];
+        float sz = c->v[1].f[0];
         float sy = 0.0f;
-        std::memcpy(&sy, reinterpret_cast<const void*>(sun_ptr + 276ull), 4);
+        bool use_sim = false;
+        if (cfg.sim_sun_arc) {
+            const auto snap = nxrt::extras::pbr_light_snapshot();
+            if (snap.valid && snap.has_time_of_day) {
+                float sim_dir[3] = {};
+                compute_sim_sun_dir_301(snap.time_of_day, cfg.sim_sun_azim_offset, sim_dir);
+                sx = -sim_dir[0];
+                sy = -sim_dir[1];
+                sz = -sim_dir[2];
+                c->v[0].f[0] = sx;
+                c->v[1].f[0] = sz;
+                use_sim = true;
+            }
+        }
+        if (!use_sim) {
+            if (!cfg.csm_true_sun_angle) return;
+            const uint64_t sun_ptr = c->x[8];
+            if (!sun_ptr || !nxrt::mem::is_mapped(sun_ptr + 272ull, 12)) return;
+            std::memcpy(&sy, reinterpret_cast<const void*>(sun_ptr + 276ull), 4);
+        }
         if (!std::isfinite(sx) || !std::isfinite(sy) || !std::isfinite(sz)) return;
         const float horiz = std::hypot(sx, sz);
         if (horiz < 1e-4f && std::fabs(sy) < 1e-4f) return;
@@ -2009,8 +2339,8 @@ static void arm_csm_shadow_hooks_301(uint64_t main_base) {
         const float prev = s_last_logged.load(std::memory_order_relaxed);
         if (prev < -100.0f || std::fabs(applied - prev) >= 2.0f) {
             s_last_logged.store(applied, std::memory_order_relaxed);
-            NXLOG_I("xc2-csm", "shadow pitch override: env=%.1f deg, sun=(%.3f,%.3f,%.3f) true=%.1f deg -> applied=%.1f deg (min=%.0f)",
-                    orig_pitch, sx, sy, sz, true_pitch, applied, min_p);
+            NXLOG_I("xc2-csm", "shadow pitch override (%s): env=%.1f deg, sun=(%.3f,%.3f,%.3f) true=%.1f deg -> applied=%.1f deg (min=%.0f)",
+                    use_sim ? "sim" : "engine", orig_pitch, sx, sy, sz, true_pitch, applied, min_p);
         }
         c->v[2].f[0] = applied;
     });
@@ -2055,7 +2385,13 @@ static void arm_csm_shadow_hooks_301(uint64_t main_base) {
         }
     });
 
-    NXLOG_I("xc2-csm", "hooked CSM res/splits/bias (0x846078..0x8462cc) + true sun pitch (0x8463a8) + gDistAlpha[0] (0x8422b8) + DrPixlShadowObjDir live resize (0x861448)");
+    // Sample DrLightMan (sun/moon, ambient, char light, top-8 point/spot lights) on main renderSyncSys (0xb8eaa0)
+    nxrt::hook_add_entry(main_base + 0xb8eaa0ull, [](::Ctx*, uint64_t, void*) -> int {
+        if (g_csm_main_base) sample_xc2_light_snapshot_301(g_csm_main_base);
+        return 0;
+    });
+
+    NXLOG_I("xc2-csm", "hooked CSM res/splits/bias (0x846078..0x8462cc) + true sun pitch (0x8463a8) + gDistAlpha[0] (0x8422b8) + DrPixlShadowObjDir live resize (0x861448) + DrLightMan snapshot (0xb8eaa0)");
 }
 
 static void arm_teardown_cadence_301(uint64_t main_base, int64_t fps) {

@@ -380,11 +380,11 @@ layout(set = 0, binding = 4, r16f) writeonly uniform image2D u_shadow_raw;
 layout(push_constant) uniform Push {
     vec4 dims;          // x: half_w, y: half_h, z: 1/half_w, w: 1/half_h
     vec4 proj_xy;       // x: |p32|/p00, y: |p32|/|p11|, z: jit_x, w: jit_y
-    vec4 light_dir_vs;  // xyz: normalized manual view-space dir toward light, w: ray_len (screen UV units)
+    vec4 light_dir_vs;  // xyz: normalized manual/engine view-space dir toward light, or point pos_vs when params.w > 2.5; w: ray_len
     vec4 v_row0;        // xyz: view rotation row 0, w: cam_valid
-    vec4 v_row1;        // xyz: view rotation row 1
+    vec4 v_row1;        // xyz: view rotation row 1, w: point_light_radius (when params.w > 2.5)
     vec4 v_row2;        // xyz: view rotation row 2
-    vec4 params;        // x: thickness, y: frame_idx, z: flip_nom_y, w: auto_sun
+    vec4 params;        // x: thickness, y: frame_idx, z: flip_nom_y, w: mode (0=manual, 1=sky_probe, 2=engine_dir, 3=engine_pt)
 } pc;
 
 float ign(vec2 p, float frame) {
@@ -432,8 +432,24 @@ void main() {
     }
 
     vec3 normal_vs = unpack_normal(textureLod(u_gbuf_nom, uv, 0.0).rg);
+    vec3 view_pos = uv_to_view(uv, center_z);
     vec3 ldir = normalize(pc.light_dir_vs.xyz);
-    if (pc.params.w > 0.5) {
+    float pt_fade = 1.0;
+    float max_pt_dist = 1e6;
+    if (pc.params.w > 2.5) {
+        vec3 to_pt = pc.light_dir_vs.xyz - view_pos;
+        float pt_dist = length(to_pt);
+        ldir = to_pt / max(pt_dist, 1e-4);
+        max_pt_dist = pt_dist;
+        float pt_rad = max(pc.v_row1.w, 0.5);
+        pt_fade = 1.0 - smoothstep(pt_rad * 0.65, pt_rad, pt_dist);
+        if (pt_fade <= 0.001) {
+            imageStore(u_shadow_raw, hp, vec4(1.0, 0.0, 0.0, 0.0));
+            return;
+        }
+    } else if (pc.params.w > 1.5) {
+        ldir = normalize(pc.light_dir_vs.xyz);
+    } else if (pc.params.w > 0.5) {
         vec4 sp = texelFetch(u_sky_probe, ivec2(3, 0), 0);
         vec3 virtual_vs = normalize(vec3(0.28, 0.86, 0.42));
         if (sp.w > 0.15 && length(sp.xyz) > 0.5) {
@@ -458,7 +474,7 @@ void main() {
         return;
     }
 
-    vec3 ray_start = uv_to_view(uv, center_z) + normal_vs * (0.012 * clamp(center_z * 0.1, 0.2, 3.5));
+    vec3 ray_start = view_pos + normal_vs * (0.012 * clamp(center_z * 0.1, 0.2, 3.5));
     vec2 end_uv = view_to_uv(ray_start + ldir * max(center_z * 0.25, 0.5));
     vec2 screen_delta = end_uv - uv;
     float screen_len = length(screen_delta);
@@ -467,7 +483,7 @@ void main() {
         return;
     }
 
-    float world_ray_len = clamp(pc.light_dir_vs.w * center_z * 1.35, 0.12, 8.0);
+    float world_ray_len = min(clamp(pc.light_dir_vs.w * center_z * 1.35, 0.12, 8.0), max_pt_dist);
     const int kSteps = 24;
     float jitter = ign(vec2(hp), 0.0);
     float max_occ = 0.0;
@@ -494,7 +510,7 @@ void main() {
 
     float n_fade = smoothstep(0.01, 0.18, n_dot_l);
     float dist_fade = 1.0 - smoothstep(180.0, 900.0, center_z);
-    float vis = 1.0 - clamp(max_occ * n_fade * dist_fade, 0.0, 1.0);
+    float vis = 1.0 - clamp(max_occ * n_fade * dist_fade * pt_fade, 0.0, 1.0);
     imageStore(u_shadow_raw, hp, vec4(vis, 0.0, 0.0, 0.0));
 }
 """
@@ -779,21 +795,28 @@ layout(set = 0, binding = 8) uniform sampler2D u_sky_probe;
 layout(set = 0, binding = 9, rgba16f) writeonly uniform image2D u_out;
 
 layout(set = 0, binding = 10, std140) uniform CompUbo {
-    vec4 dims;           // x: w, y: h, z: 1/w, w: 1/h
-    vec4 proj_xy;        // x: |p32|/p00, y: |p32|/|p11|, z: jit_x, w: jit_y
-    vec4 inv_v_row0;     // xyz: row 0 of inv(view) rotation, w: cam_valid
-    vec4 inv_v_row1;     // xyz: row 1 of inv(view) rotation
-    vec4 inv_v_row2;     // xyz: row 2 of inv(view) rotation
-    vec4 manual_sun_ws;  // xyz: normalized manual sun world dir, w: auto_sun
-    vec4 cfg0;           // x: gtao_strength, y: cs_strength, z: toon_protection, w: split_x
-    vec4 cfg1;           // x: debug_view, y: gtao_enable, z: cs_enable, w: ssgi_enable
-    vec4 cfg2;           // x: ssgi_strength, y: ssgi_saturation, z: ssr_enable, w: ssr_strength
-    vec4 cfg3;           // x: ibl_enable, y: ibl_strength, z: wetness, w: skylight_enable
-    vec4 cfg4;           // x: skylight_strength, y: shadow_contrast, z: atmo_enable, w: atmo_strength
-    vec4 cfg5;           // x: atmo_density, y: atmo_sun_halo, z: atmo_start_dist, w: relink_mode
-    vec4 cfg6;           // x: relink_ao_tint, y: relink_shadow_tint, z: relink_shadow_sat, w: relink_terminator_sss
-    vec4 cfg7;           // x: relink_rim_strength, y: relink_rim_width, z: relink_rough_floor, w: relink_metal_boost
-    vec4 cfg8;           // x: relink_foliage_sss, y: relink_black_lift, z: unused, w: unused
+    vec4 dims;             // x: w, y: h, z: 1/w, w: 1/h
+    vec4 proj_xy;          // x: |p32|/p00, y: |p32|/|p11|, z: jit_x, w: jit_y
+    vec4 inv_v_row0;       // xyz: row 0 of inv(view) rotation, w: cam_valid
+    vec4 inv_v_row1;       // xyz: row 1 of inv(view) rotation
+    vec4 inv_v_row2;       // xyz: row 2 of inv(view) rotation
+    vec4 inv_v_trans;      // xyz: camera world pos, w: inv_v_trans valid
+    vec4 manual_sun_ws;    // xyz: normalized manual sun world dir, w: auto_sun
+    vec4 engine_sun_dir;   // xyz: engine sun dir (toward sun), w: sun_active
+    vec4 engine_sun_col;   // rgb: engine sun color, a: sun_intensity
+    vec4 engine_amb_col;   // rgb: engine ambient color, a: snapshot_valid
+    vec4 engine_char_dir;  // xyz: engine char/toon key dir, w: point_light_count
+    vec4 pt_pos_rad[8];    // xyz: world pos, w: radius
+    vec4 pt_col_int[8];    // rgb: linear color, a: intensity
+    vec4 cfg0;             // x: gtao_strength, y: cs_strength, z: toon_protection, w: split_x
+    vec4 cfg1;             // x: debug_view, y: gtao_enable, z: cs_enable, w: ssgi_enable
+    vec4 cfg2;             // x: ssgi_strength, y: ssgi_saturation, z: ssr_enable, w: ssr_strength
+    vec4 cfg3;             // x: ibl_enable, y: ibl_strength, z: wetness, w: skylight_enable
+    vec4 cfg4;             // x: skylight_strength, y: shadow_contrast, z: atmo_enable, w: atmo_strength
+    vec4 cfg5;             // x: atmo_density, y: atmo_sun_halo, z: atmo_start_dist, w: relink_mode
+    vec4 cfg6;             // x: relink_ao_tint, y: relink_shadow_tint, z: relink_shadow_sat, w: relink_terminator_sss
+    vec4 cfg7;             // x: relink_rim_strength, y: relink_rim_width, z: relink_rough_floor, w: relink_metal_boost
+    vec4 cfg8;             // x: relink_foliage_sss, y: relink_black_lift, z: unused, w: unused
 } ubo;
 
 // Activision GTAO multi-bounce approximation (Jimenez et al.) ported from CS
@@ -811,11 +834,16 @@ vec3 uv_to_view(vec2 uv, float dist) {
                 -dist);
 }
 
+vec3 vs_to_ws_vec(vec3 v) {
+    if (ubo.inv_v_row0.w < 0.5) return v;
+    return vec3(dot(ubo.inv_v_row0.xyz, v),
+                dot(ubo.inv_v_row1.xyz, v),
+                dot(ubo.inv_v_row2.xyz, v));
+}
+
 vec3 vs_to_ws(vec3 v) {
     if (ubo.inv_v_row0.w < 0.5) return v;
-    return normalize(vec3(dot(ubo.inv_v_row0.xyz, v),
-                          dot(ubo.inv_v_row1.xyz, v),
-                          dot(ubo.inv_v_row2.xyz, v)));
+    return normalize(vs_to_ws_vec(v));
 }
 
 vec3 unpack_normal(vec2 g) {
@@ -856,6 +884,21 @@ vec3 hdr_debug_map(vec3 c) {
     return (v / (vec3(1.0) + v)) * 0.55;
 }
 
+bool draw_light_swatches(ivec2 p, vec3 sun_dir_ws, bool engine_sun_on, out vec3 sw_out) {
+    sw_out = vec3(0.0);
+    if (p.y < 16 || p.y >= 52 || p.x < 16) return false;
+    int n_pts = clamp(int(ubo.engine_char_dir.w + 0.5), 0, 8);
+    int total_slots = 3 + n_pts;
+    int rel_x = p.x - 16;
+    int slot = rel_x / 36;
+    if (slot >= total_slots || (rel_x % 36) >= 32) return false;
+    if (slot == 0) sw_out = sun_dir_ws * 0.5 + 0.5;
+    else if (slot == 1) sw_out = engine_sun_on ? (ubo.engine_sun_col.rgb * ubo.engine_sun_col.a) : vec3(0.20, 0.02, 0.02);
+    else if (slot == 2) sw_out = ubo.engine_amb_col.rgb;
+    else sw_out = ubo.pt_col_int[slot - 3].rgb;
+    return true;
+}
+
 void main() {
     ivec2 p = ivec2(gl_GlobalInvocationID.xy);
     if (p.x >= int(ubo.dims.x) || p.y >= int(ubo.dims.y)) return;
@@ -887,8 +930,12 @@ void main() {
     vec3 hor = max(texelFetch(u_sky_probe, ivec2(1, 0), 0).rgb, vec3(0.05));
     vec3 gnd = max(texelFetch(u_sky_probe, ivec2(2, 0), 0).rgb, vec3(0.02));
     vec4 sun_p = texelFetch(u_sky_probe, ivec2(3, 0), 0);
-    vec3 sun_dir_ws = (ubo.manual_sun_ws.w > 0.5 && sun_p.w > 0.15 && length(sun_p.xyz) > 0.5)
-        ? normalize(sun_p.xyz)
+    bool have_engine_lights = (ubo.engine_amb_col.w > 0.5);
+    bool engine_sun_on = have_engine_lights && (ubo.engine_sun_dir.w > 0.5);
+    vec3 sun_dir_ws = (ubo.manual_sun_ws.w > 0.5)
+        ? (have_engine_lights
+            ? (engine_sun_on ? normalize(ubo.engine_sun_dir.xyz) : normalize(ubo.engine_char_dir.xyz))
+            : ((sun_p.w > 0.15 && length(sun_p.xyz) > 0.5) ? normalize(sun_p.xyz) : normalize(ubo.manual_sun_ws.xyz)))
         : normalize(ubo.manual_sun_ws.xyz);
 
     int dbg = int(ubo.cfg1.x + 0.5);
@@ -930,6 +977,15 @@ void main() {
     }
 
     if (center_z <= 0.01 || center_z > 2000.0) {
+        if (dbg == 14) {
+            vec3 sw;
+            if (draw_light_swatches(p, sun_dir_ws, engine_sun_on, sw)) {
+                imageStore(u_out, p, vec4(hdr_debug_map(sw), 1.0));
+                return;
+            }
+            imageStore(u_out, p, vec4(scene.rgb * 0.18, 1.0));
+            return;
+        }
         if (dbg == 11) {
             // Top-left 4 swatches show live Sky Probe: Zenith | Horizon | Ground | Sun Dir
             if (p.y >= 16 && p.y < 52 && p.x >= 16 && p.x < 160) {
@@ -946,6 +1002,31 @@ void main() {
             return;
         }
         imageStore(u_out, p, scene);
+        return;
+    }
+
+    if (dbg == 14) {
+        vec3 sw;
+        if (draw_light_swatches(p, sun_dir_ws, engine_sun_on, sw)) {
+            imageStore(u_out, p, vec4(hdr_debug_map(sw), 1.0));
+            return;
+        }
+        vec3 view_pos = uv_to_view(uv, center_z);
+        vec3 world_pos = (ubo.inv_v_trans.w > 0.5) ? (ubo.inv_v_trans.xyz + vs_to_ws_vec(view_pos)) : vec3(0.0);
+        vec3 diag_vis = scene.rgb * 0.22;
+        int n_pts = clamp(int(ubo.engine_char_dir.w + 0.5), 0, 8);
+        if (ubo.inv_v_trans.w > 0.5) {
+            for (int i = 0; i < n_pts; ++i) {
+                vec3 pt_pos = ubo.pt_pos_rad[i].xyz;
+                float pt_rad = max(ubo.pt_pos_rad[i].w, 0.1);
+                vec3 pt_col = ubo.pt_col_int[i].rgb;
+                float d = length(world_pos - pt_pos);
+                float att = pow(clamp(1.0 - d / pt_rad, 0.0, 1.0), 2.0);
+                float ring = smoothstep(0.08, 0.0, abs(d - pt_rad));
+                diag_vis += pt_col * (att * 0.55 + ring * 0.20);
+            }
+        }
+        imageStore(u_out, p, vec4(hdr_debug_map(diag_vis), 1.0));
         return;
     }
 
@@ -968,6 +1049,12 @@ void main() {
     vec3 V_ray_ws = vs_to_ws(normalize(view_pos));
 
     const vec3 luma_w = vec3(0.2126, 0.7152, 0.0722);
+    vec3 sun_tint = vec3(1.0);
+    if (engine_sun_on) {
+        vec3 sc = max(ubo.engine_sun_col.rgb, vec3(0.0));
+        float sl = max(dot(sc, luma_w), 1e-4);
+        sun_tint = clamp(sc / sl, vec3(0.65), vec3(1.45));
+    }
     vec3 albedo_lin = is_clay ? vec3(0.5) : pow(max(gcol.rgb, vec3(0.0)), vec3(2.2));
     float metalness = getc.r;
     float roughness = clamp(1.0 - getc.g, 0.04, 0.995);
@@ -1053,7 +1140,7 @@ void main() {
         ? mix(hor, zen, pow(clamp(R_ws.y, 0.0, 1.0), 0.65))
         : mix(hor, gnd, pow(clamp(-R_ws.y, 0.0, 1.0), 0.55));
     float sun_glint = pow(max(dot(R_ws, sun_dir_ws), 0.0), mix(128.0, 8.0, eff_rough)) * (smooth_f * smooth_f);
-    vec3 sky_ibl_col = min(hemi_sky, vec3(0.55)) + min(max(hor, vec3(0.35)), vec3(0.75)) * (sun_glint * 0.90);
+    vec3 sky_ibl_col = min(hemi_sky, vec3(0.55)) + min(max(hor, vec3(0.35)) * sun_tint, vec3(0.75)) * (sun_glint * 0.90);
     float dist_nonmetal = 1.0 - smoothstep(30.0, 110.0, center_z);
     float dist_metal = 1.0 - smoothstep(80.0, 260.0, center_z);
     float refl_dist = mix(dist_nonmetal, dist_metal, smoothstep(0.25, 0.55, metalness));
@@ -1137,7 +1224,7 @@ void main() {
         float blend_a = clamp(fog_t * ubo.cfg4.w, 0.0, 0.22);
         float halo_mask = smoothstep(start_z * 0.55, start_z + 75.0, center_z) * exp(-h_rel * 0.0025);
         float fwd_gate = pow(max(cos_t, 0.0), 4.0);
-        vec3 sun_col = clamp(max(hor, vec3(0.55)), vec3(0.0), vec3(1.6));
+        vec3 sun_col = clamp(max(hor, vec3(0.55)) * sun_tint, vec3(0.0), vec3(1.6));
         vec3 halo_add = sun_col * min(mie * 1.4, 2.0) * halo_mask * fwd_gate * ubo.cfg5.y * 0.04;
         atmo_vis = atmo_col * blend_a + halo_add;
         if (ubo.cfg4.z > 0.5 && (ubo.cfg4.w > 0.001 || ubo.cfg5.y > 0.001)) {

@@ -296,40 +296,42 @@ void hdr_resolve_levels(const HdrSettings& s, bool display_hdr, float display_pe
 
 namespace {
 std::mutex g_pbr_mu;
+std::once_flag g_pbr_init_once;
 std::atomic<uint32_t> g_pbr_seq{0};
 PbrLightingLive g_pbr_live;
+
+void init_pbr_live_once() {
+    const bool force_on = config_get_bool("pbr", "force_enable", false);
+    const char* csm_env = std::getenv("NXRT_CSM_FORCE_ENABLE");
+    const bool force_csm = csm_env && csm_env[0] && csm_env[0] != '0';
+    const char* csm_res_env = std::getenv("NXRT_CSM_FORCE_RES");
+    const float force_csm_res = csm_res_env ? std::clamp(static_cast<float>(std::atof(csm_res_env)), 1.0f, 4.0f) : 0.0f;
+    const char* relink_env = std::getenv("NXRT_PBR_FORCE_RELINK");
+    const bool force_relink = relink_env && relink_env[0] && relink_env[0] != '0';
+
+    std::lock_guard<std::mutex> lk(g_pbr_mu);
+    if (force_on) g_pbr_live.enabled = true;
+    if (force_csm) g_pbr_live.csm_enable = true;
+    if (force_csm_res >= 1.0f) g_pbr_live.csm_res_scale = force_csm_res;
+    if (force_relink) g_pbr_live.relink_mode = true;
+}
 }  // namespace
 
 PbrLightingLive pbr_lighting_live() {
-    static const bool force_on = config_get_bool("pbr", "force_enable", false);
-    static const bool force_csm = []() {
-        const char* v = std::getenv("NXRT_CSM_FORCE_ENABLE");
-        return v && v[0] && v[0] != '0';
-    }();
-    static const float force_csm_res = []() {
-        const char* v = std::getenv("NXRT_CSM_FORCE_RES");
-        return v ? std::clamp(static_cast<float>(std::atof(v)), 1.0f, 4.0f) : 0.0f;
-    }();
-    static const bool force_relink = []() {
-        const char* v = std::getenv("NXRT_PBR_FORCE_RELINK");
-        return v && v[0] && v[0] != '0';
-    }();
+    std::call_once(g_pbr_init_once, init_pbr_live_once);
     for (;;) {
         const uint32_t a = g_pbr_seq.load(std::memory_order_acquire);
         if (a & 1u) continue;
         PbrLightingLive copy = g_pbr_live;
         std::atomic_thread_fence(std::memory_order_acquire);
         if (g_pbr_seq.load(std::memory_order_relaxed) == a) {
-            if (force_on) copy.enabled = true;
-            if (force_csm) copy.csm_enable = true;
-            if (force_csm_res >= 1.0f) copy.csm_res_scale = force_csm_res;
-            if (force_relink) copy.relink_mode = true;
             return copy;
         }
     }
 }
 
 void set_pbr_lighting_live(const PbrLightingLive& s) {
+    std::call_once(g_pbr_init_once, init_pbr_live_once);
     std::lock_guard<std::mutex> lk(g_pbr_mu);
     const uint32_t a = g_pbr_seq.load(std::memory_order_relaxed);
     g_pbr_seq.store(a + 1, std::memory_order_relaxed);

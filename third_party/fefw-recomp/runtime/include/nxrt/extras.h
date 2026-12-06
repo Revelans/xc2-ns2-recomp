@@ -220,6 +220,8 @@ struct PbrLightingLive {
     float csm_char_dist = 25.0f;
     bool csm_true_sun_angle = true;
     float csm_min_sun_pitch = 18.0f;
+    bool sim_sun_arc = false;
+    float sim_sun_azim_offset = 0.0f;
     bool relink_mode = false;
     float relink_ao_tint = 0.65f;
     float relink_shadow_tint = 0.45f;
@@ -235,6 +237,36 @@ struct PbrLightingLive {
 PbrLightingLive pbr_lighting_live();
 void set_pbr_lighting_live(const PbrLightingLive& s);
 void pbr_set_camera_matrices(const float view[16], const float vp[16]);
+
+struct PbrPointLight {
+    float pos_ws[3] = {};
+    float radius = 0.0f;
+    float color[3] = {};
+    float intensity = 0.0f;
+};
+
+struct PbrLightSnapshot {
+    static constexpr uint32_t kMaxPointLights = 8;
+    bool valid = false;
+    bool sun_active = false;
+    bool has_time_of_day = false;
+    float time_of_day = 0.0f;
+    bool sun_simulated = false;
+    float sun_dir_ws[3] = {0.0f, 1.0f, 0.0f};   // normalized dir pointing TOWARD sun
+    float sun_color[3] = {1.0f, 1.0f, 1.0f};
+    float sun_intensity = 0.0f;
+    float ambient_color[3] = {0.0f, 0.0f, 0.0f};
+    float char_dir_ws[3] = {0.0f, 1.0f, 0.0f};  // normalized dir pointing TOWARD character/toon key light
+    bool has_secondary_dir = false;
+    float sec_dir_ws[3] = {0.0f, 1.0f, 0.0f};
+    float sec_color[3] = {0.0f, 0.0f, 0.0f};
+    uint32_t total_point_lights = 0;
+    uint32_t visible_point_lights = 0;
+    uint32_t point_light_count = 0;
+    PbrPointLight point_lights[kMaxPointLights] = {};
+};
+void pbr_set_light_snapshot(const PbrLightSnapshot& snap);
+PbrLightSnapshot pbr_light_snapshot();
 
 struct PbrDiagSnapshot {
     uint64_t gbuf_seen_frames = 0;

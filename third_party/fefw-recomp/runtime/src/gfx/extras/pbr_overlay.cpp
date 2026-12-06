@@ -108,7 +108,7 @@ bool parse_json_float(const std::string& json, const char* key, float& out) {
 }
 
 PbrLightingLive clamped_pbr(PbrLightingLive s) {
-    s.debug_view = std::clamp(s.debug_view, 0, 13);
+    s.debug_view = std::clamp(s.debug_view, 0, 14);
     s.gtao_strength = std::clamp(s.gtao_strength, 0.0f, 2.0f);
     s.gtao_radius = std::clamp(s.gtao_radius, 0.2f, 4.0f);
     s.contact_shadows_strength = std::clamp(s.contact_shadows_strength, 0.0f, 1.0f);
@@ -138,6 +138,7 @@ PbrLightingLive clamped_pbr(PbrLightingLive s) {
     s.csm_normal_bias = std::clamp(s.csm_normal_bias, 0.0f, 4.0f);
     s.csm_char_dist = std::clamp(s.csm_char_dist, 10.0f, 100.0f);
     s.csm_min_sun_pitch = std::clamp(s.csm_min_sun_pitch, 10.0f, 75.0f);
+    s.sim_sun_azim_offset = std::clamp(s.sim_sun_azim_offset, -180.0f, 180.0f);
     s.relink_ao_tint = std::clamp(s.relink_ao_tint, 0.0f, 1.0f);
     s.relink_shadow_tint = std::clamp(s.relink_shadow_tint, 0.0f, 1.0f);
     s.relink_shadow_sat = std::clamp(s.relink_shadow_sat, 0.8f, 1.6f);
@@ -205,6 +206,8 @@ bool read_preset_file(const std::filesystem::path& path, PbrLightingLive& out) {
     any |= parse_json_float(text, "csm_char_dist", tmp.csm_char_dist);
     any |= parse_json_bool(text, "csm_true_sun_angle", tmp.csm_true_sun_angle);
     any |= parse_json_float(text, "csm_min_sun_pitch", tmp.csm_min_sun_pitch);
+    any |= parse_json_bool(text, "sim_sun_arc", tmp.sim_sun_arc);
+    any |= parse_json_float(text, "sim_sun_azim_offset", tmp.sim_sun_azim_offset);
     any |= parse_json_bool(text, "relink_mode", tmp.relink_mode);
     any |= parse_json_float(text, "relink_ao_tint", tmp.relink_ao_tint);
     any |= parse_json_float(text, "relink_shadow_tint", tmp.relink_shadow_tint);
@@ -273,6 +276,8 @@ bool write_preset_file(const std::filesystem::path& path, const PbrLightingLive&
         "  \"csm_char_dist\": %.1f,\n"
         "  \"csm_true_sun_angle\": %s,\n"
         "  \"csm_min_sun_pitch\": %.1f,\n"
+        "  \"sim_sun_arc\": %s,\n"
+        "  \"sim_sun_azim_offset\": %.1f,\n"
         "  \"relink_mode\": %s,\n"
         "  \"relink_ao_tint\": %.3f,\n"
         "  \"relink_shadow_tint\": %.3f,\n"
@@ -303,6 +308,7 @@ bool write_preset_file(const std::filesystem::path& path, const PbrLightingLive&
         s.csm_depth_bias, s.csm_normal_bias,
         s.csm_char_dist,
         s.csm_true_sun_angle ? "true" : "false", s.csm_min_sun_pitch,
+        s.sim_sun_arc ? "true" : "false", s.sim_sun_azim_offset,
         s.relink_mode ? "true" : "false",
         s.relink_ao_tint, s.relink_shadow_tint, s.relink_shadow_sat,
         s.relink_terminator_sss, s.relink_rim_strength, s.relink_rim_width,
@@ -737,7 +743,8 @@ void pbr_overlay_draw(bool* open, uint32_t viewport_w, uint32_t viewport_h, floa
             "10 SSR 屏幕反射",
             "11 Sky IBL + 探针色卡",
             "12 大气散射与空气透视",
-            "13 灰模校准 (Clay)"
+            "13 灰模校准 (Clay)",
+            "14 全光源诊断 (Lights)"
         };
         {
             const float orig_x = ImGui::GetCursorPosX();
@@ -778,6 +785,47 @@ void pbr_overlay_draw(bool* open, uint32_t viewport_w, uint32_t viewport_h, floa
 
             if (ImGui::CollapsingHeader("Sky IBL 天光反射 & 湿润", ImGuiTreeNodeFlags_DefaultOpen)) {
                 if (ue_toggle("auto_sun", "自动追踪天空与太阳方向", &pbr.auto_sun)) changed = true;
+                if (ue_toggle("sim_sun_arc", "模拟真实昼夜太阳轨迹 (按时钟东升西落)", &pbr.sim_sun_arc)) changed = true;
+                if (pbr.sim_sun_arc) {
+                    if (ue_slider("sim_sun_azim", "太阳轨迹方位偏移", &pbr.sim_sun_azim_offset, -180.0f, 180.0f, 0.0f, "%.0f°")) changed = true;
+                }
+                {
+                    const PbrLightSnapshot ls = pbr_light_snapshot();
+                    if (ls.valid) {
+                        const float horiz = std::hypot(ls.sun_dir_ws[0], ls.sun_dir_ws[2]);
+                        const float pitch = std::atan2(ls.sun_dir_ws[1], horiz) * 57.2957795f;
+                        const float azim = std::atan2(ls.sun_dir_ws[2], ls.sun_dir_ws[0]) * 57.2957795f;
+                        const char* sun_label = ls.sun_simulated
+                            ? (ls.sun_active ? "模拟昼夜太阳" : "模拟昼夜月亮")
+                            : (ls.sun_active ? "太阳/主光" : "无直射太阳(洞穴/室内)");
+                        if (ls.has_time_of_day) {
+                            const int tod_mins = static_cast<int>(ls.time_of_day * 1440.0f) % 1440;
+                            ImGui::TextColored(ls.sun_active ? ImVec4(1.0f, 0.88f, 0.45f, 1.0f) : ImVec4(0.62f, 0.72f, 0.90f, 1.0f),
+                                               "引擎实景光源: %s (%02d:%02d) | 仰角 %.0f° 方位 %.0f°",
+                                               sun_label, tod_mins / 60, tod_mins % 60, pitch, azim);
+                        } else {
+                            ImGui::TextColored(ls.sun_active ? ImVec4(1.0f, 0.88f, 0.45f, 1.0f) : ImVec4(0.62f, 0.72f, 0.90f, 1.0f),
+                                               "引擎实景光源: %s | 仰角 %.0f° 方位 %.0f°",
+                                               sun_label, pitch, azim);
+                        }
+                        ImGui::TextDisabled("主光 RGB(%.2f,%.2f,%.2f)×%.2f | 环境 RGB(%.2f,%.2f,%.2f)",
+                                            ls.sun_color[0], ls.sun_color[1], ls.sun_color[2], ls.sun_intensity,
+                                            ls.ambient_color[0], ls.ambient_color[1], ls.ambient_color[2]);
+                        ImGui::TextDisabled("动态点光源: Top %u / 可见 %u / 总计 %u%s",
+                                            ls.point_light_count, ls.visible_point_lights, ls.total_point_lights,
+                                            ls.has_secondary_dir ? " | 含副方向光" : "");
+                        if (ls.has_secondary_dir) {
+                            const float sec_horiz = std::hypot(ls.sec_dir_ws[0], ls.sec_dir_ws[2]);
+                            const float sec_pitch = std::atan2(ls.sec_dir_ws[1], sec_horiz) * 57.2957795f;
+                            const float sec_azim = std::atan2(ls.sec_dir_ws[2], ls.sec_dir_ws[0]) * 57.2957795f;
+                            ImGui::TextDisabled("副方向光: 仰角 %.0f° 方位 %.0f° | RGB(%.2f,%.2f,%.2f)",
+                                                sec_pitch, sec_azim,
+                                                ls.sec_color[0], ls.sec_color[1], ls.sec_color[2]);
+                        }
+                    } else {
+                        ImGui::TextDisabled("引擎实景光源: 等待主渲染帧采样...");
+                    }
+                }
                 if (ue_toggle("ibl_on", "启用 Sky IBL 天光高光", &pbr.ibl_enable)) changed = true;
                 if (pbr.ibl_enable) {
                     if (ue_slider("ibl_str", "天光反射强度", &pbr.ibl_strength, 0.0f, 2.5f, 0.85f, "%.2f")) changed = true;
