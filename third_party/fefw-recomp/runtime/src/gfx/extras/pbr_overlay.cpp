@@ -11,6 +11,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
 #include <filesystem>
 #include <fstream>
 #include <mutex>
@@ -114,6 +115,8 @@ PbrLightingLive clamped_pbr(PbrLightingLive s) {
     s.contact_shadows_strength = std::clamp(s.contact_shadows_strength, 0.0f, 1.0f);
     s.contact_shadows_length = std::clamp(s.contact_shadows_length, 0.02f, 0.25f);
     s.toon_protection = std::clamp(s.toon_protection, 0.0f, 1.0f);
+    s.char_shadow_weight = std::clamp(s.char_shadow_weight, 0.0f, 1.0f);
+    s.char_armor_spec = std::clamp(s.char_armor_spec, 0.5f, 2.0f);
     s.split_x = std::clamp(s.split_x, 0.0f, 1.0f);
     s.sun_azimuth = std::clamp(s.sun_azimuth, 0.0f, 6.2832f);
     s.sun_elevation = std::clamp(s.sun_elevation, 0.05f, 1.50f);
@@ -176,6 +179,8 @@ bool read_preset_file(const std::filesystem::path& path, PbrLightingLive& out) {
     any |= parse_json_float(text, "contact_shadows_strength", tmp.contact_shadows_strength);
     any |= parse_json_float(text, "contact_shadows_length", tmp.contact_shadows_length);
     any |= parse_json_float(text, "toon_protection", tmp.toon_protection);
+    any |= parse_json_float(text, "char_shadow_weight", tmp.char_shadow_weight);
+    any |= parse_json_float(text, "char_armor_spec", tmp.char_armor_spec);
     any |= parse_json_float(text, "split_x", tmp.split_x);
     any |= parse_json_float(text, "sun_azimuth", tmp.sun_azimuth);
     any |= parse_json_float(text, "sun_elevation", tmp.sun_elevation);
@@ -253,6 +258,8 @@ bool write_preset_file(const std::filesystem::path& path, const PbrLightingLive&
         "  \"contact_shadows_strength\": %.3f,\n"
         "  \"contact_shadows_length\": %.3f,\n"
         "  \"toon_protection\": %.3f,\n"
+        "  \"char_shadow_weight\": %.3f,\n"
+        "  \"char_armor_spec\": %.3f,\n"
         "  \"split_x\": %.3f,\n"
         "  \"sun_azimuth\": %.3f,\n"
         "  \"sun_elevation\": %.3f,\n"
@@ -312,7 +319,8 @@ bool write_preset_file(const std::filesystem::path& path, const PbrLightingLive&
         s.enabled ? "true" : "false", s.debug_view,
         s.gtao_enable ? "true" : "false", s.gtao_strength, s.gtao_radius,
         s.contact_shadows_enable ? "true" : "false", s.contact_shadows_strength, s.contact_shadows_length,
-        s.toon_protection, s.split_x, s.sun_azimuth, s.sun_elevation,
+        s.toon_protection, s.char_shadow_weight, s.char_armor_spec,
+        s.split_x, s.sun_azimuth, s.sun_elevation,
         s.ssgi_enable ? "true" : "false", s.ssgi_strength, s.ssgi_saturation,
         s.temporal_denoise ? "true" : "false",
         s.ssr_enable ? "true" : "false", s.ssr_strength, s.ssr_max_roughness,
@@ -751,6 +759,15 @@ void pbr_overlay_draw(bool* open, uint32_t viewport_w, uint32_t viewport_h, floa
             ImGui::SameLine();
             if (ImGui::Button("全增强 (100%)", ImVec2(bw, 0))) { pbr.split_x = 1.0f; changed = true; }
         }
+        if (ImGui::Button("一键导出 14 层诊断图包 [Shift+F12]", ImVec2(-1.0f, 0.0f))) {
+            pbr_request_diag_pack();
+        }
+        {
+            std::string done_dir;
+            if (pbr_diag_pack_tick(false, nullptr, &done_dir) == false && !done_dir.empty()) {
+                ImGui::TextDisabled("最近导出: %s", done_dir.c_str());
+            }
+        }
 
         static constexpr const char* kDbgItems[] = {
             "0  最终合成 (Final)",
@@ -952,7 +969,9 @@ void pbr_overlay_draw(bool* open, uint32_t viewport_w, uint32_t viewport_h, floa
 
             if (ImGui::CollapsingHeader("降噪与二次元保护", ImGuiTreeNodeFlags_DefaultOpen)) {
                 if (ue_toggle("temp_on", "时域降噪 (Temporal)", &pbr.temporal_denoise)) changed = true;
-                if (ue_slider("toon_prot", "角色保护 (MatID=2)", &pbr.toon_protection, 0.0f, 1.0f, 0.75f, "%.2f")) changed = true;
+                if (ue_slider("toon_prot", "面部/肤色卡通保护 (MatID=2)", &pbr.toon_protection, 0.0f, 1.0f, 0.75f, "%.2f")) changed = true;
+                if (ue_slider("char_shw_w", "角色服饰/脚底接触影权重", &pbr.char_shadow_weight, 0.0f, 1.0f, 0.70f, "%.2f")) changed = true;
+                if (ue_slider("char_arm_sp", "角色金属护甲/武器高光增益", &pbr.char_armor_spec, 0.5f, 2.0f, 1.25f, "%.2fx")) changed = true;
             }
 
             if (ImGui::CollapsingHeader("外置预设与热重载 (Presets)", ImGuiTreeNodeFlags_DefaultOpen)) {
@@ -1126,6 +1145,249 @@ void pbr_overlay_draw(bool* open, uint32_t viewport_w, uint32_t viewport_h, floa
     ImGui::PopStyleVar(4);
 
     if (open) *open = keep_open;
+}
+
+namespace {
+
+struct DiagPackStep {
+    const char* filename;
+    int view;
+    float split_x;
+};
+
+constexpr DiagPackStep kDiagPackSteps[] = {
+    {"00_vanilla.png", 0, 0.0f},
+    {"01_final.png", 0, 1.0f},
+    {"02_albedo.png", 1, 1.0f},
+    {"03_normal.png", 2, 1.0f},
+    {"04_roughness.png", 3, 1.0f},
+    {"05_metalness.png", 4, 1.0f},
+    {"06_matid.png", 5, 1.0f},
+    {"07_gtao.png", 6, 1.0f},
+    {"08_contact_shadow.png", 7, 1.0f},
+    {"09_ssgi.png", 9, 1.0f},
+    {"10_sky_ibl.png", 11, 1.0f},
+    {"11_lights.png", 14, 1.0f},
+    {"12_shadow_mask.png", 15, 1.0f},
+    {"13_ptlight_pbr.png", 16, 1.0f},
+};
+
+struct DiagPackState {
+    std::mutex mu;
+    bool pending_start = false;
+    bool active = false;
+    bool armed = false;
+    int step = 0;
+    std::filesystem::path out_dir;
+    PbrLightingLive saved_cfg{};
+    std::string last_done_dir;
+};
+
+DiagPackState& dp_state() {
+    static DiagPackState s;
+    return s;
+}
+
+std::string json_escape_str(const char* raw) {
+    if (!raw) return "";
+    std::string out;
+    for (const char* p = raw; *p; ++p) {
+        const unsigned char ch = static_cast<unsigned char>(*p);
+        if (ch == '"' || ch == '\\') {
+            out.push_back('\\');
+            out.push_back(static_cast<char>(ch));
+        } else if (ch >= 0x20 && ch < 0x7f) {
+            out.push_back(static_cast<char>(ch));
+        }
+    }
+    return out;
+}
+
+void write_diag_pack_meta(const std::filesystem::path& dir, const char* ts_str,
+                          const PbrLightingLive& cfg, const PbrLightSnapshot& ls,
+                          const PbrDiagSnapshot& diag) {
+    const std::filesystem::path p = dir / "meta.json";
+    FILE* f = std::fopen(p.string().c_str(), "w");
+    if (!f) return;
+    const uint32_t n_pts = (std::min)(ls.point_light_count, PbrLightSnapshot::kMaxPointLights);
+    std::fprintf(f,
+        "{\n"
+        "  \"timestamp\": \"%s\",\n"
+        "  \"pbr_settings\": {\n"
+        "    \"enabled\": %s,\n"
+        "    \"debug_view\": %d,\n"
+        "    \"split_x\": %.3f,\n"
+        "    \"relink_mode\": %s,\n"
+        "    \"toon_protection\": %.3f,\n"
+        "    \"char_shadow_weight\": %.3f,\n"
+        "    \"char_armor_spec\": %.3f,\n"
+        "    \"csm_enable\": %s,\n"
+        "    \"csm_res_scale\": %.2f,\n"
+        "    \"csm_char_dist\": %.1f,\n"
+        "    \"csm_true_sun_angle\": %s,\n"
+        "    \"csm_min_sun_pitch\": %.1f,\n"
+        "    \"sim_sun_arc\": %s,\n"
+        "    \"sim_sun_azim_offset\": %.1f,\n"
+        "    \"sun_smooth_time\": %.2f,\n"
+        "    \"cloud_shadow_override\": %s,\n"
+        "    \"cloud_shadow_speed\": %.2f,\n"
+        "    \"cloud_shadow_strength\": %.2f,\n"
+        "    \"cloud_shadow_scale\": %.2f,\n"
+        "    \"gtao_strength\": %.3f,\n"
+        "    \"contact_shadows_strength\": %.3f,\n"
+        "    \"ssgi_strength\": %.3f,\n"
+        "    \"ssr_strength\": %.3f,\n"
+        "    \"ibl_strength\": %.3f,\n"
+        "    \"skylight_strength\": %.3f,\n"
+        "    \"shadow_contrast\": %.3f,\n"
+        "    \"point_light_pbr_strength\": %.3f\n"
+        "  },\n"
+        "  \"light_snapshot\": {\n"
+        "    \"valid\": %s,\n"
+        "    \"sun_active\": %s,\n"
+        "    \"sun_weight\": %.3f,\n"
+        "    \"has_time_of_day\": %s,\n"
+        "    \"time_of_day\": %.4f,\n"
+        "    \"sun_simulated\": %s,\n"
+        "    \"sun_dir_ws\": [%.4f, %.4f, %.4f],\n"
+        "    \"sun_color\": [%.3f, %.3f, %.3f],\n"
+        "    \"sun_intensity\": %.3f,\n"
+        "    \"ambient_color\": [%.3f, %.3f, %.3f],\n"
+        "    \"char_dir_ws\": [%.4f, %.4f, %.4f],\n"
+        "    \"has_secondary_dir\": %s,\n"
+        "    \"sec_dir_ws\": [%.4f, %.4f, %.4f],\n"
+        "    \"sec_color\": [%.3f, %.3f, %.3f],\n"
+        "    \"total_point_lights\": %u,\n"
+        "    \"visible_point_lights\": %u,\n"
+        "    \"point_light_count\": %u,\n"
+        "    \"point_lights\": [\n",
+        ts_str,
+        cfg.enabled ? "true" : "false", cfg.debug_view, cfg.split_x,
+        cfg.relink_mode ? "true" : "false",
+        cfg.toon_protection, cfg.char_shadow_weight, cfg.char_armor_spec,
+        cfg.csm_enable ? "true" : "false", cfg.csm_res_scale, cfg.csm_char_dist,
+        cfg.csm_true_sun_angle ? "true" : "false", cfg.csm_min_sun_pitch,
+        cfg.sim_sun_arc ? "true" : "false", cfg.sim_sun_azim_offset, cfg.sun_smooth_time,
+        cfg.cloud_shadow_override ? "true" : "false",
+        cfg.cloud_shadow_speed, cfg.cloud_shadow_strength, cfg.cloud_shadow_scale,
+        cfg.gtao_strength, cfg.contact_shadows_strength, cfg.ssgi_strength,
+        cfg.ssr_strength, cfg.ibl_strength, cfg.skylight_strength,
+        cfg.shadow_contrast, cfg.point_light_pbr_strength,
+        ls.valid ? "true" : "false", ls.sun_active ? "true" : "false", ls.sun_weight,
+        ls.has_time_of_day ? "true" : "false", ls.time_of_day,
+        ls.sun_simulated ? "true" : "false",
+        ls.sun_dir_ws[0], ls.sun_dir_ws[1], ls.sun_dir_ws[2],
+        ls.sun_color[0], ls.sun_color[1], ls.sun_color[2], ls.sun_intensity,
+        ls.ambient_color[0], ls.ambient_color[1], ls.ambient_color[2],
+        ls.char_dir_ws[0], ls.char_dir_ws[1], ls.char_dir_ws[2],
+        ls.has_secondary_dir ? "true" : "false",
+        ls.sec_dir_ws[0], ls.sec_dir_ws[1], ls.sec_dir_ws[2],
+        ls.sec_color[0], ls.sec_color[1], ls.sec_color[2],
+        ls.total_point_lights, ls.visible_point_lights, n_pts);
+    for (uint32_t i = 0; i < n_pts; ++i) {
+        const auto& pt = ls.point_lights[i];
+        std::fprintf(f,
+            "      {\"pos_ws\": [%.3f, %.3f, %.3f], \"radius\": %.2f, \"color\": [%.3f, %.3f, %.3f], \"intensity\": %.3f}%s\n",
+            pt.pos_ws[0], pt.pos_ws[1], pt.pos_ws[2], pt.radius,
+            pt.color[0], pt.color[1], pt.color[2], pt.intensity,
+            (i + 1 < n_pts) ? "," : "");
+    }
+    std::fprintf(f,
+        "    ]\n"
+        "  },\n"
+        "  \"diag_snapshot\": {\n"
+        "    \"scene_w\": %u,\n"
+        "    \"scene_h\": %u,\n"
+        "    \"gbuf_w\": %u,\n"
+        "    \"gbuf_h\": %u,\n"
+        "    \"cam_source\": %d,\n"
+        "    \"capture_trigger\": \"%s\",\n"
+        "    \"tonemap_hash\": \"%s\",\n"
+        "    \"last_skip\": \"%s\"\n"
+        "  }\n"
+        "}\n",
+        diag.scene_w, diag.scene_h, diag.gbuf_w, diag.gbuf_h, diag.cam_source,
+        json_escape_str(diag.capture_trigger).c_str(),
+        json_escape_str(diag.tonemap_hash).c_str(),
+        json_escape_str(diag.last_skip).c_str());
+    std::fclose(f);
+}
+
+}  // namespace
+
+void pbr_request_diag_pack() {
+    DiagPackState& dp = dp_state();
+    std::lock_guard<std::mutex> lk(dp.mu);
+    if (!dp.active) dp.pending_start = true;
+}
+
+bool pbr_diag_pack_active() {
+    DiagPackState& dp = dp_state();
+    std::lock_guard<std::mutex> lk(dp.mu);
+    return dp.active || dp.pending_start;
+}
+
+bool pbr_diag_pack_tick(bool capture_busy, std::string* out_shot_path, std::string* out_done_dir) {
+    DiagPackState& dp = dp_state();
+    std::lock_guard<std::mutex> lk(dp.mu);
+    if (!dp.active && !dp.pending_start) {
+        if (out_done_dir && !dp.last_done_dir.empty()) *out_done_dir = dp.last_done_dir;
+        return false;
+    }
+    if (capture_busy) return true;
+
+    if (!dp.active && dp.pending_start) {
+        dp.pending_start = false;
+        dp.active = true;
+        dp.armed = true;
+        dp.step = 0;
+        dp.saved_cfg = pbr_lighting_live();
+
+        const std::time_t t = std::time(nullptr);
+        std::tm tmv{};
+        localtime_s(&tmv, &t);
+        char ts[32];
+        std::snprintf(ts, sizeof ts, "%04d%02d%02d-%02d%02d%02d",
+                      tmv.tm_year + 1900, tmv.tm_mon + 1, tmv.tm_mday,
+                      tmv.tm_hour, tmv.tm_min, tmv.tm_sec);
+        dp.out_dir = std::filesystem::path("shots_pbr") / ts;
+        std::error_code ec;
+        std::filesystem::create_directories(dp.out_dir, ec);
+
+        write_diag_pack_meta(dp.out_dir, ts, dp.saved_cfg, pbr_light_snapshot(), pbr_diag_snapshot());
+
+        PbrLightingLive step_cfg = dp.saved_cfg;
+        step_cfg.enabled = true;
+        step_cfg.debug_view = kDiagPackSteps[0].view;
+        step_cfg.split_x = kDiagPackSteps[0].split_x;
+        set_pbr_lighting_live(step_cfg);
+        return true;
+    }
+
+    if (dp.active && dp.armed) {
+        constexpr int kCount = static_cast<int>(sizeof(kDiagPackSteps) / sizeof(kDiagPackSteps[0]));
+        if (out_shot_path && dp.step >= 0 && dp.step < kCount) {
+            *out_shot_path = (dp.out_dir / kDiagPackSteps[dp.step].filename).string();
+        }
+        ++dp.step;
+        if (dp.step < kCount) {
+            PbrLightingLive step_cfg = dp.saved_cfg;
+            step_cfg.enabled = true;
+            step_cfg.debug_view = kDiagPackSteps[dp.step].view;
+            step_cfg.split_x = kDiagPackSteps[dp.step].split_x;
+            set_pbr_lighting_live(step_cfg);
+        } else {
+            set_pbr_lighting_live(dp.saved_cfg);
+            dp.active = false;
+            dp.armed = false;
+            dp.last_done_dir = dp.out_dir.string();
+            if (out_done_dir) *out_done_dir = dp.last_done_dir;
+            NXLOG_I("pbr-pack", "diagnostic pack exported (%d layers + meta.json) -> %s",
+                    kCount, dp.last_done_dir.c_str());
+        }
+        return true;
+    }
+    return false;
 }
 
 }  // namespace nxrt::extras

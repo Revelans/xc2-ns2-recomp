@@ -185,6 +185,8 @@ struct PbrLightingLive {
     float contact_shadows_strength = 0.65f;
     float contact_shadows_length = 0.08f;
     float toon_protection = 0.75f;
+    float char_shadow_weight = 0.70f;
+    float char_armor_spec = 1.25f;
     float split_x = 1.0f;
     float sun_azimuth = 0.65f;
     float sun_elevation = 0.70f;
@@ -296,5 +298,9 @@ struct PbrDiagSnapshot {
     char last_skip[64] = {};
 };
 PbrDiagSnapshot pbr_diag_snapshot();
+
+void pbr_request_diag_pack();
+bool pbr_diag_pack_active();
+bool pbr_diag_pack_tick(bool capture_busy, std::string* out_shot_path, std::string* out_done_dir);
 
 }  // namespace nxrt::extras

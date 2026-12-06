@@ -655,10 +655,15 @@ void LiveInput::live(nxrt::hid::InputSnapshot &out) {
         static const bool shot_raw = std::getenv("NXRT_SHOT_RAW") != nullptr;
         const bool f12 = down(VK_F12) || tapped(VK_F12);
         if (f12 && !f12_was_down) {
-            f12_left = shot_burst;
-            shot_raw_have = false;
-            shot_raw_idx = 0;
-            NXLOG_I("input", "F12: %d frame(s) into %s", shot_burst, shot_raw ? "shots_raw" : "shots_manual");
+            if (down(VK_SHIFT)) {
+                nxrt::extras::pbr_request_diag_pack();
+                NXLOG_I("input", "Shift+F12: requested PBR 14-layer diagnostic pack into shots_pbr/");
+            } else {
+                f12_left = shot_burst;
+                shot_raw_have = false;
+                shot_raw_idx = 0;
+                NXLOG_I("input", "F12: %d frame(s) into %s", shot_burst, shot_raw ? "shots_raw" : "shots_manual");
+            }
         }
         f12_was_down = f12;
         const bool f3 = down(VK_F3) || tapped(VK_F3);

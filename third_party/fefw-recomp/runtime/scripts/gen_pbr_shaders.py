@@ -258,7 +258,7 @@ void main() {
     vec4 etc = textureLod(u_gbuf_etc, uv, 0.0);
     vec2 nom_rg = textureLod(u_gbuf_nom, uv, 0.0).rg;
     uint mat_id = uint(etc.a * 255.0 + 0.1) & 3u;
-    if (mat_id == 0u || (nom_rg.x + nom_rg.y) < 0.002) {
+    if ((mat_id == 0u && center_z > 120.0) || (nom_rg.x + nom_rg.y) < 0.002) {
         imageStore(u_gi_raw, hp, vec4(0.0, 0.0, 0.0, 1.0));
         return;
     }
@@ -456,7 +456,7 @@ void main() {
     }
 
     uint mat_id = uint(textureLod(u_gbuf_etc, uv, 0.0).a * 255.0 + 0.1) & 3u;
-    if (mat_id == 0u) {
+    if (mat_id == 0u && center_z > 120.0) {
         imageStore(u_shadow_raw, hp, vec4(1.0, 0.0, 0.0, 0.0));
         return;
     }
@@ -484,6 +484,7 @@ void main() {
                 vec3 to_l = cs_ubo.pt_pos_rad[i].xyz - world_pos;
                 float dist2 = dot(to_l, to_l);
                 float rad = max(cs_ubo.pt_pos_rad[i].w, 0.25);
+                if (rad > 45.0 && cs_ubo.pt_col_int[i].w < 0.15) continue;
                 if (dist2 >= rad * rad || dist2 <= 1e-5) continue;
                 vec3 L_ws = to_l * inversesqrt(dist2);
                 float nl = dot(N_ws, L_ws);
@@ -561,8 +562,8 @@ void main() {
         return;
     }
 
-    float ray_mul = (pc.params.w > 2.5) ? 2.4 : 1.35;
-    float world_ray_len = min(clamp(pc.light_dir_vs.w * center_z * ray_mul, (pc.params.w > 2.5) ? 0.25 : 0.12, 8.0), max_pt_dist);
+    float ray_mul = (pc.params.w > 2.5) ? 3.6 : 1.35;
+    float world_ray_len = min(clamp(pc.light_dir_vs.w * center_z * ray_mul, (pc.params.w > 2.5) ? 0.45 : 0.12, (pc.params.w > 2.5) ? 5.5 : 8.0), max_pt_dist);
     const int kSteps = 24;
     float jitter = ign(vec2(hp), 0.0);
     float max_occ = 0.0;
@@ -899,6 +900,7 @@ layout(set = 0, binding = 11, std140) uniform CompUbo {
     vec4 cfg6;             // x: relink_ao_tint, y: relink_shadow_tint, z: relink_shadow_sat, w: relink_terminator_sss
     vec4 cfg7;             // x: relink_rim_strength, y: relink_rim_width, z: relink_rough_floor, w: relink_metal_boost
     vec4 cfg8;             // x: relink_foliage_sss, y: relink_black_lift, z: shadow_mask_valid, w: point_light_pbr_strength
+    vec4 cfg9;             // x: char_shadow_weight, y: char_armor_spec, z/w: reserved
 } ubo;
 
 // Activision GTAO multi-bounce approximation (Jimenez et al.) ported from CS
@@ -1137,7 +1139,7 @@ void main() {
 
     uint flags = uint(getc.a * 255.0 + 0.1);
     uint mat_id = flags & 3u;
-    if (mat_id == 0u && dbg != 11 && dbg != 12) {
+    if (mat_id == 0u && center_z > 120.0 && dbg != 11 && dbg != 12) {
         imageStore(u_out, p, (dbg == 16) ? vec4(0.0, 0.0, 0.0, 1.0) : scene);
         return;
     }
@@ -1174,6 +1176,28 @@ void main() {
     }
     vec3 albedo_wet = albedo_lin * mix(1.0, 0.72, wet_mask * (1.0 - metalness));
 
+    float char_metal = (mat_id == 2u) ? smoothstep(0.20, 0.55, metalness) : 0.0;
+    float char_skin = 0.0;
+    if (mat_id == 2u) {
+        float nonmetal = 1.0 - smoothstep(0.02, 0.15, metalness);
+        float warm_rg = smoothstep(0.02, 0.08, gcol.r - gcol.g);
+        float warm_gb = smoothstep(-0.01, 0.05, gcol.g - gcol.b);
+        float bright_r = smoothstep(0.38, 0.58, gcol.r);
+        float sat_ok = 1.0 - smoothstep(0.42, 0.65, gcol.r - gcol.b);
+        char_skin = nonmetal * warm_rg * warm_gb * bright_r * sat_ok;
+    }
+    float char_armor_spec = max(ubo.cfg9.y, 0.5);
+    float char_cs_scale = (mat_id == 2u)
+        ? mix(mix(ubo.cfg9.x, char_scale * 0.35, char_skin), max(ubo.cfg9.x, 0.85), char_metal)
+        : 1.0;
+    float char_ao_scale = (mat_id == 2u)
+        ? mix(mix(is_relink ? char_scale * 0.40 : char_scale, char_scale * (is_relink ? 0.15 : 0.45), char_skin),
+              max(char_scale, 0.85), char_metal)
+        : 1.0;
+    float char_sky_scale = (mat_id == 2u)
+        ? mix(mix(char_scale, char_scale * 0.65, char_skin), max(char_scale, 0.85), char_metal)
+        : 1.0;
+
     float raw_scene_luma = dot(max(scene.rgb, vec3(0.0)), luma_w);
     float raw_albedo_luma = max(dot(pow(max(gcol.rgb, vec3(0.0)), vec3(2.2)), luma_w), 0.04);
     float est_lit = clamp(raw_scene_luma / raw_albedo_luma, 0.0, 2.0);
@@ -1185,8 +1209,7 @@ void main() {
 
     // 1) Multi-bounce XeGTAO & Screen-Space Contact Shadows
     if (ubo.cfg1.y > 0.5 && ubo.cfg0.x > 0.001) {
-        float ao_char = (is_relink && mat_id == 2u) ? (char_scale * 0.25) : char_scale;
-        float eff_ao = mix(1.0, ao, clamp(ubo.cfg0.x * ao_char, 0.0, 1.0));
+        float eff_ao = mix(1.0, ao, clamp(ubo.cfg0.x * char_ao_scale, 0.0, 1.0));
         vec3 mb_ao = multi_bounce_ao(is_clay ? vec3(0.5) : gcol.rgb, eff_ao);
         if (is_relink && ubo.cfg6.x > 0.001) {
             vec3 tinted_ao = mix(mb_ao, mb_ao * cool_hue, clamp((1.0 - eff_ao) * ubo.cfg6.x, 0.0, 1.0));
@@ -1196,7 +1219,7 @@ void main() {
         }
     }
     if (ubo.cfg1.z > 0.5 && ubo.cfg0.y > 0.001) {
-        float eff_cs = mix(1.0, cs, clamp(ubo.cfg0.y * char_scale, 0.0, 1.0));
+        float eff_cs = mix(1.0, cs, clamp(ubo.cfg0.y * char_cs_scale, 0.0, 1.0));
         out_rgb *= eff_cs;
     }
 
@@ -1204,9 +1227,9 @@ void main() {
     if (ubo.cfg3.w > 0.5 && ubo.cfg4.x > 0.001) {
         float sky_str = ubo.cfg4.x;
         float sky_vis = clamp(N_ws.y * 0.5 + 0.5, 0.0, 1.0) * ao;
-        float sky_mod = mix(1.0 - 0.30 * sky_str * char_scale, 1.0 + 0.16 * sky_str * char_scale, sky_vis);
+        float sky_mod = mix(1.0 - 0.30 * sky_str * char_sky_scale, 1.0 + 0.16 * sky_str * char_sky_scale, sky_vis);
         vec3 cool_zen = normalize(zen) * 1.35;
-        vec3 shadow_tint = mix(vec3(1.0), cool_zen, clamp((1.0 - sky_vis) * 0.18 * sky_str * char_scale, 0.0, 0.45));
+        vec3 shadow_tint = mix(vec3(1.0), cool_zen, clamp((1.0 - sky_vis) * 0.18 * sky_str * char_sky_scale, 0.0, 0.45));
         out_rgb = out_rgb * sky_mod * shadow_tint;
     }
     if (is_relink && (ubo.cfg6.y > 0.001 || abs(ubo.cfg6.z - 1.0) > 0.005)) {
@@ -1221,7 +1244,8 @@ void main() {
         out_rgb *= mix(1.0, 0.76, wet_mask * (1.0 - metalness));
     }
     if (ubo.cfg3.w > 0.5 && ubo.cfg4.y > 0.001) {
-        float sc = clamp(ubo.cfg4.y, 0.0, 1.0) * ((mat_id == 2u) ? char_scale * 0.25 : 1.0);
+        float char_sc_w = (mat_id == 2u) ? mix(char_scale * 0.25 * (1.0 - 0.6 * char_skin), 0.70, char_metal) : 1.0;
+        float sc = clamp(ubo.cfg4.y, 0.0, 1.0) * char_sc_w;
         float lum = max(dot(out_rgb, luma_w), 1e-4);
         float target_lum = pow(lum / 0.18, 1.0 + sc * 0.42) * 0.18;
         out_rgb *= mix(1.0, clamp(target_lum / lum, 0.45, 1.85), sc);
@@ -1258,13 +1282,17 @@ void main() {
     float refl_dist = mix(dist_nonmetal, dist_metal, smoothstep(0.25, 0.55, metalness));
     float ibl_mat = (mat_id == 3u) ? 0.25 : 1.0;
     float spec_occ = mix(0.25, 1.0, ao) * (smooth_f * smooth_f) * refl_dist * ibl_mat;
-    vec3 ibl_refl = (ubo.cfg3.x > 0.5) ? (sky_ibl_col * spec_occ * ubo.cfg3.y) : vec3(0.0);
+    float night_ibl = have_engine_lights ? mix(mix(0.55, 1.0, smoothstep(0.25, 0.55, metalness)), 1.0, sun_w) : 1.0;
+    vec3 ibl_refl = (ubo.cfg3.x > 0.5) ? (sky_ibl_col * spec_occ * ubo.cfg3.y * night_ibl) : vec3(0.0);
 
     float ssr_a = (ubo.cfg2.z > 0.5) ? clamp(ssr_sample.a * ubo.cfg2.w * refl_dist * smooth_f, 0.0, 1.0) : 0.0;
     vec3 final_refl = (ubo.cfg3.x > 0.5)
         ? mix(ibl_refl, max(ssr_sample.rgb, vec3(0.0)), ssr_a)
         : (max(ssr_sample.rgb, vec3(0.0)) * ssr_a);
-    float refl_char = (mat_id == 2u) ? ((metalness > 0.45) ? 0.90 : (is_relink ? 0.0 : char_scale * 0.18)) : 1.0;
+    float nonmetal_refl = is_relink ? 0.0 : (char_scale * 0.18 * (1.0 - 0.75 * char_skin));
+    float refl_char = (mat_id == 2u)
+        ? mix(nonmetal_refl, clamp(0.90 * char_armor_spec, 0.0, 1.5), smoothstep(0.30, 0.60, metalness))
+        : 1.0;
     float metal_gain = (is_relink && metalness > 0.45) ? ubo.cfg7.w : 1.0;
     vec3 refl_w = clamp(F * refl_char * metal_gain, vec3(0.0), vec3(0.95));
 
@@ -1295,8 +1323,12 @@ void main() {
             float a2 = a * a;
             float k = ((pt_rough + 1.0) * (pt_rough + 1.0)) * 0.125;
             float Gv = NdotV / (NdotV * (1.0 - k) + k);
-            float pt_spec_char = (mat_id == 2u) ? ((metalness > 0.35) ? 1.0 : char_scale * 0.25) : 1.0;
-            float pt_diff_char = (mat_id == 2u) ? mix(0.25, 0.70, char_scale) : 1.0;
+            float pt_spec_char = (mat_id == 2u)
+                ? mix(char_scale * 0.20 * (1.0 - 0.65 * char_skin), char_armor_spec, char_metal)
+                : 1.0;
+            float pt_diff_char = (mat_id == 2u)
+                ? mix(mix(0.35, 0.75, char_scale), 0.85, char_metal) * mix(1.0, 0.85, char_skin)
+                : 1.0;
             float metal_pt_boost = mix(0.55, 1.85, smoothstep(0.25, 0.70, metalness));
             vec3 pt_accum = vec3(0.0);
             for (int i = 0; i < n_pts; ++i) {
@@ -1331,7 +1363,8 @@ void main() {
                 vec3 lcol = raw_lcol / (1.0 + lmax * 0.15);
                 pt_accum += lcol * att * (spec * NdotL * pt_spec_char * metal_pt_boost + diff_fill) * mix(0.35, 1.0, ao);
             }
-            pt_pbr_out = min(pt_accum * ubo.cfg8.w, vec3(3.0));
+            float pt_cs_vis = (ubo.cfg1.z > 0.5 && sun_w < 0.15) ? mix(0.25, 1.0, cs) : 1.0;
+            pt_pbr_out = min(pt_accum * ubo.cfg8.w * pt_cs_vis, vec3(3.0));
             out_rgb += pt_pbr_out;
         }
     }

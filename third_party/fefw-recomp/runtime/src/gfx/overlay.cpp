@@ -2043,6 +2043,14 @@ void Overlay::draw(const FrameInfo& f) {
     Impl& s = *impl_;
     s.update_title_note();
     extras::pbr_overlay_tick_hotreload();
+    {
+        std::string pack_shot, pack_done;
+        if (extras::pbr_diag_pack_tick(s.ctx.renderer->capture_pending(), &pack_shot, &pack_done)) {
+            if (!pack_shot.empty()) s.ctx.renderer->request_screenshot(pack_shot);
+            s.last_frame = std::chrono::steady_clock::now();
+            return;
+        }
+    }
     if (s.want_hide.exchange(false)) set_visible(false);   // the menu asked to close during the last frame (mu is not held here)
     if (s.want_picker_close.exchange(false) && s.picker_open.load(std::memory_order_relaxed)) toggle_picker();
     const bool p_open = s.picker_open.load(std::memory_order_relaxed);

@@ -200,8 +200,9 @@ struct CompUbo {
     float cfg6[4];
     float cfg7[4];
     float cfg8[4];
+    float cfg9[4];
 };
-static_assert(sizeof(CompUbo) == 576);
+static_assert(sizeof(CompUbo) == 592);
 
 // ---- Vulkan resource management ----------------------------------------------------------------------------------------------------
 struct TrackedTex {
@@ -1138,6 +1139,10 @@ VkImageView pbr_evaluate(void* gfx_device, VkCommandBuffer cb,
     ubo.cfg8[1] = std::clamp(cfg.relink_black_lift, 0.0f, 0.01f);
     ubo.cfg8[2] = e->shadow_mask_valid ? 1.0f : 0.0f;
     ubo.cfg8[3] = cfg.point_light_pbr_enable ? std::clamp(cfg.point_light_pbr_strength, 0.0f, 2.5f) : 0.0f;
+    ubo.cfg9[0] = std::clamp(cfg.char_shadow_weight, 0.0f, 1.0f);
+    ubo.cfg9[1] = std::clamp(cfg.char_armor_spec, 0.5f, 2.0f);
+    ubo.cfg9[2] = 0.0f;
+    ubo.cfg9[3] = 0.0f;
 
     const uint32_t cslot = s.p_comp.next;
     s.p_comp.next = (s.p_comp.next + 1) % PipeObj::kRing;
