@@ -222,6 +222,8 @@ struct PbrLightingLive {
     float csm_min_sun_pitch = 18.0f;
     bool sim_sun_arc = false;
     float sim_sun_azim_offset = 0.0f;
+    bool point_light_pbr_enable = true;
+    float point_light_pbr_strength = 0.85f;
     bool relink_mode = false;
     float relink_ao_tint = 0.65f;
     float relink_shadow_tint = 0.45f;

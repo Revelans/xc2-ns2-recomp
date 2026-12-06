@@ -483,7 +483,8 @@ void main() {
         return;
     }
 
-    float world_ray_len = min(clamp(pc.light_dir_vs.w * center_z * 1.35, 0.12, 8.0), max_pt_dist);
+    float ray_mul = (pc.params.w > 2.5) ? 2.4 : 1.35;
+    float world_ray_len = min(clamp(pc.light_dir_vs.w * center_z * ray_mul, (pc.params.w > 2.5) ? 0.25 : 0.12, 8.0), max_pt_dist);
     const int kSteps = 24;
     float jitter = ign(vec2(hp), 0.0);
     float max_occ = 0.0;
@@ -817,7 +818,7 @@ layout(set = 0, binding = 11, std140) uniform CompUbo {
     vec4 cfg5;             // x: atmo_density, y: atmo_sun_halo, z: atmo_start_dist, w: relink_mode
     vec4 cfg6;             // x: relink_ao_tint, y: relink_shadow_tint, z: relink_shadow_sat, w: relink_terminator_sss
     vec4 cfg7;             // x: relink_rim_strength, y: relink_rim_width, z: relink_rough_floor, w: relink_metal_boost
-    vec4 cfg8;             // x: relink_foliage_sss, y: relink_black_lift, z: shadow_mask_valid, w: unused
+    vec4 cfg8;             // x: relink_foliage_sss, y: relink_black_lift, z: shadow_mask_valid, w: point_light_pbr_strength
 } ubo;
 
 // Activision GTAO multi-bounce approximation (Jimenez et al.) ported from CS
@@ -1193,6 +1194,57 @@ void main() {
 
     if (!is_clay && ((ubo.cfg3.x > 0.5 && ubo.cfg3.y > 0.001) || ssr_a > 0.001)) {
         out_rgb = mix(out_rgb, final_refl, refl_w * 0.65);
+    }
+
+    // 4.2) Top-8 Engine Dynamic Point-Light Local PBR Shading (GGX Specular + Soft Wrap Diffuse)
+    if (!is_clay && ubo.cfg8.w > 0.001 && ubo.inv_v_trans.w > 0.5) {
+        int n_pts = clamp(int(ubo.engine_char_dir.w + 0.5), 0, 8);
+        if (n_pts > 0) {
+            vec3 world_pos = ubo.inv_v_trans.xyz + vs_to_ws_vec(view_pos);
+            vec3 V_ws = -V_ray_ws;
+            float pt_rough = clamp(max(eff_rough, 0.16), 0.16, 0.995);
+            float a = pt_rough * pt_rough;
+            float a2 = a * a;
+            float k = ((pt_rough + 1.0) * (pt_rough + 1.0)) * 0.125;
+            float Gv = NdotV / (NdotV * (1.0 - k) + k);
+            float pt_spec_char = (mat_id == 2u) ? ((metalness > 0.35) ? 1.0 : char_scale * 0.25) : 1.0;
+            float pt_diff_char = (mat_id == 2u) ? mix(0.25, 0.70, char_scale) : 1.0;
+            float metal_pt_boost = mix(0.55, 1.85, smoothstep(0.25, 0.70, metalness));
+            vec3 pt_accum = vec3(0.0);
+            for (int i = 0; i < n_pts; ++i) {
+                vec3 to_l = ubo.pt_pos_rad[i].xyz - world_pos;
+                float dist2 = dot(to_l, to_l);
+                float rad = max(ubo.pt_pos_rad[i].w, 0.25);
+                if (dist2 >= rad * rad || dist2 <= 1e-5) continue;
+                float ratio = sqrt(dist2) / rad;
+                float r2 = ratio * ratio;
+                float win = clamp(1.0 - r2 * r2, 0.0, 1.0);
+                float att = (win * win) / (1.0 + dist2 / max(rad * rad * 0.22, 1.0));
+
+                vec3 L_ws = to_l * inversesqrt(dist2);
+                float raw_nl = dot(N_ws, L_ws);
+                float NdotL = max(raw_nl, 0.0);
+                vec3 spec = vec3(0.0);
+                if (NdotL > 0.0) {
+                    vec3 H = normalize(V_ws + L_ws);
+                    float NdotH = max(dot(N_ws, H), 0.0);
+                    float VdotH = max(dot(V_ws, H), 0.0);
+                    float denom = NdotH * NdotH * (a2 - 1.0) + 1.0;
+                    float D = a2 / max(3.14159265 * denom * denom, 1e-5);
+                    float Gl = NdotL / (NdotL * (1.0 - k) + k);
+                    vec3 F_pt = F0 + (1.0 - F0) * pow(1.0 - VdotH, 5.0);
+                    spec = min((D * Gv * Gl * F_pt) / max(4.0 * NdotV * NdotL, 1e-4), vec3(4.5));
+                }
+
+                float wrap_nl = clamp((raw_nl + 0.35) / 1.35, 0.0, 1.0);
+                vec3 diff_fill = albedo_wet * (1.0 - metalness * 0.85) * wrap_nl * 0.045 * pt_diff_char;
+                vec3 raw_lcol = max(ubo.pt_col_int[i].rgb, vec3(0.0));
+                float lmax = max(raw_lcol.r, max(raw_lcol.g, raw_lcol.b));
+                vec3 lcol = raw_lcol / (1.0 + lmax * 0.15);
+                pt_accum += lcol * att * (spec * NdotL * pt_spec_char * metal_pt_boost + diff_fill) * mix(0.35, 1.0, ao);
+            }
+            out_rgb += min(pt_accum * ubo.cfg8.w, vec3(3.0));
+        }
     }
 
     // 4.5) Relink Stylized Material Passes: Character Terminator SSS, Depth Rim Light, Foliage Backlit SSS

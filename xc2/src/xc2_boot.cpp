@@ -2102,8 +2102,111 @@ static void sample_xc2_light_snapshot_301(uint64_t main_base) {
         nxrt::extras::PbrPointLight pt;
         float score = 0.0f;
     };
-    RankedLight cands[384];
+    RankedLight cands[512];
     uint32_t cand_count = 0;
+
+    auto push_candidate = [&](const float pos[3], const float col[3], float rad) {
+        if (!finite3(pos) || !finite3(col) || !std::isfinite(rad) || rad <= 0.05f || rad >= 5000.0f) return;
+        const float r = (std::max)(0.0f, col[0]);
+        const float g = (std::max)(0.0f, col[1]);
+        const float b = (std::max)(0.0f, col[2]);
+        const float max_c = (std::max)({r, g, b});
+        if (max_c <= 1e-4f) return;
+        ++snap.visible_point_lights;
+        const float luma = 0.2126f * r + 0.7152f * g + 0.0722f * b;
+        float score = luma * rad;
+        if (have_cam) {
+            const float dx = pos[0] - cam_pos[0];
+            const float dy = pos[1] - cam_pos[1];
+            const float dz = pos[2] - cam_pos[2];
+            const float dist_sq = dx * dx + dy * dy + dz * dz;
+            score = (luma * rad * rad) / (dist_sq + rad * rad + 1.0f);
+        }
+        if (cand_count < std::size(cands)) {
+            RankedLight& rl = cands[cand_count++];
+            rl.pt.pos_ws[0] = pos[0];
+            rl.pt.pos_ws[1] = pos[1];
+            rl.pt.pos_ws[2] = pos[2];
+            rl.pt.radius = rad;
+            rl.pt.color[0] = r;
+            rl.pt.color[1] = g;
+            rl.pt.color[2] = b;
+            rl.pt.intensity = luma;
+            rl.score = score;
+        }
+    };
+
+    auto sample_tiled_collector = [&]() {
+        uint64_t dr_draw = 0, dr_light_pass = 0, pos_collector = 0, tiled = 0;
+        if (!read_t(ctx + 128ull, dr_draw) || !dr_draw) return;
+        if (!read_t(dr_draw + 24ull, dr_light_pass) || !dr_light_pass) return;
+        if (!read_t(dr_light_pass + 80ull, pos_collector) || !pos_collector) return;
+        if (!read_t(pos_collector + 32ull, tiled) || tiled < 0x10000ull) return;
+        if (!nxrt::mem::is_mapped(tiled, 928)) return;
+
+        int32_t ring_idx = -1;
+        if (!read_t(main_base + 0x11c4f40ull, ring_idx) || ring_idx < 0 || ring_idx >= 4) return;
+
+        uint64_t cam_man = 0, cam = 0;
+        if (!read_t(ctx + 1448ull, cam_man) || !cam_man) return;
+        if (!read_t(cam_man + 16ull, cam) || cam < 0x10000ull) return;
+        if (!nxrt::mem::is_mapped(cam, 128)) return;
+
+        float m0[3] = {}, m1[3] = {}, m2[3] = {}, tv[3] = {};
+        if (!read_t(cam + 64ull, m0) ||
+            !read_t(cam + 80ull, m1) ||
+            !read_t(cam + 96ull, m2) ||
+            !read_t(cam + 112ull, tv)) {
+            return;
+        }
+        if (!finite3(m0) || !finite3(m1) || !finite3(m2) || !finite3(tv)) return;
+        auto len_sq_ok = [](const float v[3]) {
+            const float ls = v[0] * v[0] + v[1] * v[1] + v[2] * v[2];
+            return ls >= 0.5f && ls <= 2.0f;
+        };
+        if (!len_sq_ok(m0) || !len_sq_ok(m1) || !len_sq_ok(m2)) return;
+
+        auto vs_to_ws = [&](const float v[3], float out[3]) {
+            const float dx = v[0] - tv[0];
+            const float dy = v[1] - tv[1];
+            const float dz = v[2] - tv[2];
+            out[0] = dx * m0[0] + dy * m0[1] + dz * m0[2];
+            out[1] = dx * m1[0] + dy * m1[1] + dz * m1[2];
+            out[2] = dx * m2[0] + dy * m2[1] + dz * m2[2];
+        };
+
+        uint32_t pt_count = 0, sp_count = 0;
+        if (!read_t(tiled + 232ull, pt_count)) pt_count = 0;
+        if (!read_t(tiled + 236ull, sp_count)) sp_count = 0;
+        if (pt_count > 256u) pt_count = 256u;
+        if (sp_count > 256u) sp_count = 256u;
+
+        uint64_t pt_buf = 0, sp_buf = 0;
+        read_t(tiled + 24ull + static_cast<uint64_t>(ring_idx) * 8ull, pt_buf);
+        read_t(tiled + 80ull + static_cast<uint64_t>(ring_idx) * 8ull, sp_buf);
+
+        auto ingest_tiled_buf = [&](uint64_t buf, uint32_t count, uint64_t stride) {
+            if (buf < 0x10000ull || count == 0) return;
+            if (!nxrt::mem::is_mapped(buf, static_cast<size_t>(count) * stride)) return;
+            for (uint32_t i = 0; i < count; ++i) {
+                const uint64_t entry = buf + static_cast<uint64_t>(i) * stride;
+                float col[3] = {}, pos_vs[3] = {}, rad = 0.0f;
+                if (!read_t(entry + 0ull, col) ||
+                    !read_t(entry + 16ull, pos_vs) ||
+                    !read_t(entry + 28ull, rad)) {
+                    break;
+                }
+                ++snap.total_point_lights;
+                if (!finite3(pos_vs)) continue;
+                float pos[3] = {};
+                vs_to_ws(pos_vs, pos);
+                push_candidate(pos, col, rad);
+            }
+        };
+
+        ingest_tiled_buf(pt_buf, pt_count, 48ull);
+        ingest_tiled_buf(sp_buf, sp_count, 64ull);
+    };
 
     auto walk_list = [&](uint64_t head_off, uint32_t max_nodes, uint64_t col_off, uint64_t rad_off) {
         uint64_t node = 0;
@@ -2121,45 +2224,19 @@ static void sample_xc2_light_snapshot_301(uint64_t main_base) {
                 !read_t(node + rad_off, rad)) {
                 break;
             }
-            if ((flags & 0x40800001u) == 0u &&
-                finite3(pos) && finite3(col) &&
-                std::isfinite(rad) && rad > 0.05f && rad < 5000.0f) {
-                const float r = (std::max)(0.0f, col[0]);
-                const float g = (std::max)(0.0f, col[1]);
-                const float b = (std::max)(0.0f, col[2]);
-                const float max_c = (std::max)({r, g, b});
-                if (max_c > 1e-4f) {
-                    ++snap.visible_point_lights;
-                    const float luma = 0.2126f * r + 0.7152f * g + 0.0722f * b;
-                    float score = luma * rad;
-                    if (have_cam) {
-                        const float dx = pos[0] - cam_pos[0];
-                        const float dy = pos[1] - cam_pos[1];
-                        const float dz = pos[2] - cam_pos[2];
-                        const float dist_sq = dx * dx + dy * dy + dz * dz;
-                        score = (luma * rad * rad) / (dist_sq + rad * rad + 1.0f);
-                    }
-                    if (cand_count < std::size(cands)) {
-                        RankedLight& rl = cands[cand_count++];
-                        rl.pt.pos_ws[0] = pos[0];
-                        rl.pt.pos_ws[1] = pos[1];
-                        rl.pt.pos_ws[2] = pos[2];
-                        rl.pt.radius = rad;
-                        rl.pt.color[0] = r;
-                        rl.pt.color[1] = g;
-                        rl.pt.color[2] = b;
-                        rl.pt.intensity = luma;
-                        rl.score = score;
-                    }
-                }
+            if ((flags & 0x40800001u) == 0u) {
+                push_candidate(pos, col, rad);
             }
             if (next == node) break;
             node = next;
         }
     };
 
-    walk_list(32ull, 256u, 144ull, 156ull);  // DrPointLight list (0xc0 stride)
-    walk_list(48ull, 128u, 176ull, 192ull);  // DrSpotLight list (0xf0 stride)
+    sample_tiled_collector();
+    if (snap.total_point_lights == 0) {
+        walk_list(32ull, 256u, 144ull, 156ull);  // DrPointLight list (0xc0 stride)
+        walk_list(48ull, 128u, 176ull, 192ull);  // DrSpotLight list (0xf0 stride)
+    }
 
     if (cand_count > nxrt::extras::PbrLightSnapshot::kMaxPointLights) {
         std::partial_sort(cands, cands + nxrt::extras::PbrLightSnapshot::kMaxPointLights, cands + cand_count,
@@ -2386,12 +2463,17 @@ static void arm_csm_shadow_hooks_301(uint64_t main_base) {
     });
 
     // Sample DrLightMan (sun/moon, ambient, char light, top-8 point/spot lights) on main renderSyncSys (0xb8eaa0)
+    // and at deferred light pass entry (0x841120) right after DrEnv + DrLightMan lights are submitted to tiled collector.
     nxrt::hook_add_entry(main_base + 0xb8eaa0ull, [](::Ctx*, uint64_t, void*) -> int {
         if (g_csm_main_base) sample_xc2_light_snapshot_301(g_csm_main_base);
         return 0;
     });
+    nxrt::hook_add_entry(main_base + 0x841120ull, [](::Ctx*, uint64_t, void*) -> int {
+        if (g_csm_main_base) sample_xc2_light_snapshot_301(g_csm_main_base);
+        return 0;
+    });
 
-    NXLOG_I("xc2-csm", "hooked CSM res/splits/bias (0x846078..0x8462cc) + true sun pitch (0x8463a8) + gDistAlpha[0] (0x8422b8) + DrPixlShadowObjDir live resize (0x861448) + DrLightMan snapshot (0xb8eaa0)");
+    NXLOG_I("xc2-csm", "hooked CSM res/splits/bias (0x846078..0x8462cc) + true sun pitch (0x8463a8) + gDistAlpha[0] (0x8422b8) + DrPixlShadowObjDir live resize (0x861448) + DrLightMan snapshot (0xb8eaa0, 0x841120)");
 }
 
 static void arm_teardown_cadence_301(uint64_t main_base, int64_t fps) {

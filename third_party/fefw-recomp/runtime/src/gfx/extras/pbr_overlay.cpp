@@ -139,6 +139,7 @@ PbrLightingLive clamped_pbr(PbrLightingLive s) {
     s.csm_char_dist = std::clamp(s.csm_char_dist, 10.0f, 100.0f);
     s.csm_min_sun_pitch = std::clamp(s.csm_min_sun_pitch, 10.0f, 75.0f);
     s.sim_sun_azim_offset = std::clamp(s.sim_sun_azim_offset, -180.0f, 180.0f);
+    s.point_light_pbr_strength = std::clamp(s.point_light_pbr_strength, 0.0f, 2.5f);
     s.relink_ao_tint = std::clamp(s.relink_ao_tint, 0.0f, 1.0f);
     s.relink_shadow_tint = std::clamp(s.relink_shadow_tint, 0.0f, 1.0f);
     s.relink_shadow_sat = std::clamp(s.relink_shadow_sat, 0.8f, 1.6f);
@@ -208,6 +209,8 @@ bool read_preset_file(const std::filesystem::path& path, PbrLightingLive& out) {
     any |= parse_json_float(text, "csm_min_sun_pitch", tmp.csm_min_sun_pitch);
     any |= parse_json_bool(text, "sim_sun_arc", tmp.sim_sun_arc);
     any |= parse_json_float(text, "sim_sun_azim_offset", tmp.sim_sun_azim_offset);
+    any |= parse_json_bool(text, "point_light_pbr_enable", tmp.point_light_pbr_enable);
+    any |= parse_json_float(text, "point_light_pbr_strength", tmp.point_light_pbr_strength);
     any |= parse_json_bool(text, "relink_mode", tmp.relink_mode);
     any |= parse_json_float(text, "relink_ao_tint", tmp.relink_ao_tint);
     any |= parse_json_float(text, "relink_shadow_tint", tmp.relink_shadow_tint);
@@ -278,6 +281,8 @@ bool write_preset_file(const std::filesystem::path& path, const PbrLightingLive&
         "  \"csm_min_sun_pitch\": %.1f,\n"
         "  \"sim_sun_arc\": %s,\n"
         "  \"sim_sun_azim_offset\": %.1f,\n"
+        "  \"point_light_pbr_enable\": %s,\n"
+        "  \"point_light_pbr_strength\": %.3f,\n"
         "  \"relink_mode\": %s,\n"
         "  \"relink_ao_tint\": %.3f,\n"
         "  \"relink_shadow_tint\": %.3f,\n"
@@ -309,6 +314,7 @@ bool write_preset_file(const std::filesystem::path& path, const PbrLightingLive&
         s.csm_char_dist,
         s.csm_true_sun_angle ? "true" : "false", s.csm_min_sun_pitch,
         s.sim_sun_arc ? "true" : "false", s.sim_sun_azim_offset,
+        s.point_light_pbr_enable ? "true" : "false", s.point_light_pbr_strength,
         s.relink_mode ? "true" : "false",
         s.relink_ao_tint, s.relink_shadow_tint, s.relink_shadow_sat,
         s.relink_terminator_sss, s.relink_rim_strength, s.relink_rim_width,
@@ -831,6 +837,10 @@ void pbr_overlay_draw(bool* open, uint32_t viewport_w, uint32_t viewport_h, floa
                 if (pbr.ibl_enable) {
                     if (ue_slider("ibl_str", "天光反射强度", &pbr.ibl_strength, 0.0f, 2.5f, 0.85f, "%.2f")) changed = true;
                     if (ue_slider("wetness", "路面/岩石湿润度", &pbr.wetness, 0.0f, 1.0f, 0.15f, "%.2f")) changed = true;
+                }
+                if (ue_toggle("pt_pbr_on", "动态点光源 PBR 局部高光/补光 (Top-8)", &pbr.point_light_pbr_enable)) changed = true;
+                if (pbr.point_light_pbr_enable) {
+                    if (ue_slider("pt_pbr_str", "点光源 PBR 强度", &pbr.point_light_pbr_strength, 0.0f, 2.5f, 0.85f, "%.2f")) changed = true;
                 }
             }
 
