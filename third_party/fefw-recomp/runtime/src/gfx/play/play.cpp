@@ -264,9 +264,12 @@ struct G {
     LastDevice last_dev = LastDevice::None;
     // [prompts] style keyboard: the short label per prompt slot, and the settings epoch it was computed for (guarded by mu).
     // key_labels_pub lets a per-frame caller skip the lock while the bindings have not changed.
+    // Rows: 0..11 are the twelve button cells, 12..15 the four axis pairs. It must match PromptKeyLabels::label exactly: a
+    // shorter array here let the axis rows run past the end and wrote their characters into the next member, which is how
+    // pad_cfg_prompt_style below ended up holding 'L' or 0 instead of the saved style (#182).
     uint64_t key_labels_epoch = ~0ull;
     std::atomic<uint64_t> key_labels_pub{0};
-    char key_labels[12][16] = {};
+    char key_labels[16][16] = {};
     int last_pad_kind = 0;
     uint64_t settings_epoch = 1;
 
@@ -1799,6 +1802,7 @@ PromptKeyLabels live_prompt_key_labels() {
             }
         }
     }
+    static_assert(sizeof st.key_labels == sizeof out.label, "key_labels must have the same rows and width as PromptKeyLabels::label");
     std::memcpy(out.label, st.key_labels, sizeof out.label);
     st.key_labels_pub.store(out.epoch, std::memory_order_release);
     return out;

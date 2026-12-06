@@ -31,6 +31,10 @@ bool install_movie_decoder_layer();
 // True once install_movie_decoder_hle() routed the decoder to the host: the game module then puts its player on the CPU-frame path.
 bool movie_decoder_enabled();
 
+// True when [media] movies = skip: core/switch2.cpp answers the movie open with an error even on the default path (the
+// library's own decoder on the host nn::codec), so "skip" keeps the same meaning whichever decoder is installed.
+bool movies_skip_requested();
+
 // True while at least one host movie/cutscene video decoder is active.
 bool is_movie_playing();
 

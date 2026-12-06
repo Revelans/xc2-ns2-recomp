@@ -21,8 +21,10 @@
 
 // VMA handles (the allocator header is only included by the .cpp files).
 struct VmaAllocator_T;
+struct VmaPool_T;
 struct VmaAllocation_T;
 typedef struct VmaAllocator_T* VmaAllocator;
+typedef struct VmaPool_T* VmaPool;
 typedef struct VmaAllocation_T* VmaAllocation;
 
 namespace nxrt::extras { class LowLatency; }
@@ -219,6 +221,10 @@ public:
     // Live allocation counters of the allocator (for leak checks).
     struct MemoryStats { uint64_t allocations = 0, blocks = 0, bytes = 0; };
     MemoryStats memory_stats();
+    // The dedicated [gfx] vma_tex_pool pool of sampled-only images (vk_device.cpp): whether it is in use, and what it
+    // holds. Empty counters when the switch is off or the device has no memory type for it.
+    bool stream_texture_pool_active() const { return stream_tex_pool_ != nullptr; }
+    MemoryStats stream_texture_pool_stats();
 
     struct Impl;                          // implementation detail (vk_device.cpp)
 
@@ -236,6 +242,7 @@ private:
     uint32_t timestamp_valid_bits_ = 0;
     mutable std::mutex queue_mutex_;
     VmaAllocator vma_ = nullptr;
+    VmaPool stream_tex_pool_ = nullptr;   // [gfx] vma_tex_pool; null when off or unsupported
     VkPhysicalDeviceProperties props_ = {};
     DeviceFeatures features_;
     DeviceLimitsExt limits_;
@@ -312,6 +319,12 @@ public:
         // window texture could start while the draws that fill it were still running.
         VkSemaphore wait = VK_NULL_HANDLE;
         uint64_t wait_value = 0;
+        // Present-timeline ordering: waits for the last present of a reused window texture before the frame overwrites it,
+        // and signals this present's completion on the present timeline.
+        VkSemaphore extra_wait = VK_NULL_HANDLE;
+        uint64_t extra_wait_value = 0;
+        VkSemaphore extra_signal = VK_NULL_HANDLE;
+        uint64_t extra_signal_value = 0;
     };
     // Runs the overlay hook, finishes and submits the command buffer (GPU timestamp 1), saves a requested screenshot and
     // presents.

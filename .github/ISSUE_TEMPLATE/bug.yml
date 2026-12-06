@@ -11,11 +11,40 @@ body:
         - **Content policy:** Do **not** upload or link to game files, dumps, keys, lifted binaries, or external voice/subtitle packs.
 
         **提交前请顺手确认：** 先在启动器 **关于 → 检查更新** 升级到最新版；N 卡横条黑线通常是 NVIDIA App 全局强开了 DLSS 模型 M/L 覆盖；NS1 模组/金手指与 NS2 3.0.1 不直接通用；**严禁在 Issue 中上传或分享游戏本体、密钥、举升程序及任何外部语音/字幕包或其下载链接。**
+
+        ---
+
+        **Best-effort areas — PRs are very welcome:**
+
+        - **Ultrawide (21:9 / 32:9) is experimental.** The 3D camera is widened, but the game's UI still
+          lays out for 16:9, so anything anchored in world space (shop names, quest icons, enemy HP bars,
+          gathering points, bond lines) drifts from the character it belongs to. Fixing that means patching a
+          family of world-to-screen paths inside the game, not one function; it is **not planned for now**.
+          16:9 is the layout the game was designed for. **If you want to take it on, a PR is welcome.**
+        - **DLSS issues are usually environmental.** A global DLSS model override in NVIDIA App or the driver
+          (model M / L), an outdated driver, or frame-generation on top of a capture path causes the black-line
+          artefacts and the silent fallback to TAAU. Reset the override to "Application controlled" and try
+          once before reporting; if it still reproduces on defaults, say so and attach the report zip.
+
+        **以下为 best-effort 范围，欢迎 PR：**
+        - **超宽屏（21:9 / 32:9）属实验性支持**：3D 相机已加宽，但游戏 UI 仍按 16:9 布局，所以世界锚定的
+          元素（店名、任务图标、敌人血条、采集点、牵绊线）会与角色错位。要修需要改游戏内一整族
+          world-to-screen 换算，不是单个函数，**近期没有计划**；16:9 才是游戏原本的布局。**愿意接手的话，
+          欢迎提交 PR。**
+        - **DLSS 问题多数是环境导致的**：NVIDIA App / 驱动里全局强开了 DLSS 模型 M/L、驱动过旧、或
+          帧生成叠在 capture 路径上，都会造成横条黑线或静默回退到 TAAU。先把它设回「由应用决定」再试
+          一次；默认设置下仍能复现，请说明并附 report zip。
   - type: input
     id: build
     attributes:
-      label: Build (optional)
-      description: Release tag or commit you ran; the report zip carries it too.
+      label: Build (required)
+      description: |
+        The exact build you ran: the release tag plus the version line the launcher or the log prints
+        (About -> version, or the first lines of `play-*.log`). A report without it cannot be matched
+        against a change, so the form will not submit until this is filled in.
+      placeholder: v0.3.5 (or 0.3.5-3-g80620fe)
+    validations:
+      required: true
   - type: dropdown
     id: os
     attributes:

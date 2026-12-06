@@ -8,6 +8,9 @@
 # build.ps1 uses build\sites-main.txt when it exists and falls back to this file, so put your own additions
 # in build\sites-main.txt and leave this one alone.
 
+# manual-exposure lock: writes back->ovr = 1 and back->val for the current env ring slot; counted by xc2_boot.cpp
+# so the #113 back-flag preservation only runs while the game is still locking (issue #185)
+entryhook 710085f420
 entryhook 7100781798   # mtl::MemManager::allocate
 entryhook 710077ef28   # mtl::MemManager::initialize
 entryhook 710077f770   # mtl::MemManager::create(char const*)
@@ -100,3 +103,7 @@ entryhook 7100bbb0c0   # ml::ScnObjCam::updateViewMatrix (override 16:9 camera a
 entryhook 71003420d0   # Driver outfit model (equipped accessories)
 entryhook 7100341b50   # Blade outfit model (Poppi parts, Aux Cores, New Style option)
 midhook 7100028eb8     # f_7100028200 reload: null model-table guard so a wardrobe mod slot doesn't fault
+
+# High-resolution separable hexagonal DoF bokeh fix (3.0.1, #195)
+entryhook 7100859f80   # DoF hexagonal bokeh blur pass (enable 12-tap and scale DofPixel above 720p)
+entryhook 710085a830   # DoF composite pass (restore saved DoF params immediately after blur pass)

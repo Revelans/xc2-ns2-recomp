@@ -256,6 +256,33 @@ uint64_t import_resolve(uint32_t import_id) {
     return target;
 }
 
+uint64_t import_resolve_named(uint32_t import_id, const char** out_name) {
+    Entry* e = by_index(NX_IMPORT_MODULE(import_id));
+    uint32_t sym = NX_IMPORT_SYM(import_id);
+    if (!e || sym >= e->ncache || !e->nx->syms[sym].name) {
+        if (out_name) *out_name = "";
+        return 0;
+    }
+    const char* name = e->nx->syms[sym].name;
+    if (out_name) *out_name = name;
+    g_import_counts.add(0);
+    uint64_t hit = e->cache[sym].load(std::memory_order_acquire);
+    if (hit) return hit;
+    uint64_t target = 0;
+    if (module_symbol_overridden(name)) {
+        target = hle_address(name);
+    } else {
+        target = nxmodule_find_export(name, e->nx);
+        if (!target) {
+            uint64_t a = module_find_symbol(name);
+            if (a && fn_lookup(a)) target = a;
+        }
+        if (!target) target = hle_address(name);
+    }
+    e->cache[sym].store(target, std::memory_order_release);
+    return target;
+}
+
 void import_cache_invalidate() {
     std::lock_guard<std::mutex> lk(g_lock);
     invalidate_caches_locked();

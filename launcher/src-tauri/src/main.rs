@@ -1001,9 +1001,16 @@ fn delete_mod(app: AppHandle, state: State<play::PlayState>, name: String) -> Re
 }
 
 #[derive(Serialize, Clone)]
+struct VoiceSubtitlePack {
+    stem: String,
+    /// Human-readable name taken from the pack's own meta.display_name, when it has one.
+    label: Option<String>,
+}
+
+#[derive(Serialize, Clone)]
 struct VoiceSubtitlesStatus {
     dir: String,
-    packs: Vec<String>,
+    packs: Vec<VoiceSubtitlePack>,
 }
 
 #[derive(Serialize, Clone)]
@@ -1012,8 +1019,21 @@ struct VoiceSubtitlesImportResult {
     status: VoiceSubtitlesStatus,
 }
 
+/// The pack's own display name, from its optional meta block:
+/// {"meta": {"display_name": "English (UNBURGER)"}, "speakers": {...}, "cues": {...}}
+/// A pack may also be a bare {speakers, cues} object, in which case the UI falls back to the stem.
+fn voice_pack_label(path: &Path) -> Option<String> {
+    let raw = fs::read(path).ok()?;
+    let root: serde_json::Value = serde_json::from_slice(&raw).ok()?;
+    let name = root.get("meta")?.get("display_name")?.as_str()?.trim();
+    if name.is_empty() {
+        return None;
+    }
+    Some(name.chars().take(64).collect())
+}
+
 fn list_voice_subtitles(dir: &Path) -> VoiceSubtitlesStatus {
-    let mut packs: Vec<String> = fs::read_dir(dir)
+    let mut packs: Vec<VoiceSubtitlePack> = fs::read_dir(dir)
         .ok()
         .into_iter()
         .flatten()
@@ -1031,11 +1051,12 @@ fn list_voice_subtitles(dir: &Path) -> VoiceSubtitlesStatus {
             if stem.is_empty() {
                 return None;
             }
-            Some(stem.to_string())
+            let label = voice_pack_label(&p);
+            Some(VoiceSubtitlePack { stem: stem.to_string(), label })
         })
         .collect();
-    packs.sort();
-    packs.dedup();
+    packs.sort_by(|a, b| a.stem.cmp(&b.stem));
+    packs.dedup_by(|a, b| a.stem == b.stem);
     VoiceSubtitlesStatus { dir: dump::fwd(dir), packs }
 }
 
@@ -1692,7 +1713,15 @@ mod tests {
         assert!(import_voice_subtitles_from(&bad, &dst).is_err());
 
         let st = list_voice_subtitles(&dst);
-        assert_eq!(st.packs, vec!["en".to_string()]);
+        assert_eq!(st.packs.len(), 1);
+        assert_eq!(st.packs[0].stem, "en");
+        assert!(st.packs[0].label.is_none());
+
+        // A pack that carries meta.display_name reports it; a bare pack keeps reporting none.
+        fs::write(dst.join("en_named.json"), br#"{"meta":{"display_name":"English (UNBURGER)"},"speakers":{},"cues":{"voice_01010101_Play":{"text_full":"Hi"}}}"#).unwrap();
+        let st = list_voice_subtitles(&dst);
+        let named = st.packs.iter().find(|p| p.stem == "en_named").expect("named pack listed");
+        assert_eq!(named.label.as_deref(), Some("English (UNBURGER)"));
         let _ = fs::remove_dir_all(&root);
     }
 

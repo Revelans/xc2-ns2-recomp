@@ -11,7 +11,7 @@ use flate2::read::DeflateDecoder;
 use serde::Serialize;
 use std::collections::HashSet;
 use std::fs;
-use std::io;
+use std::io::{self, Read, Seek, SeekFrom};
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -77,60 +77,86 @@ fn safe_rel_path(raw: &str) -> Option<PathBuf> {
     (!out.as_os_str().is_empty()).then_some(out)
 }
 
-/// Pure-Rust ZIP extractor (Stored=0 and Deflate=8 via `flate2`) with path-traversal protection.
-pub fn extract_zip(archive: &Path, dst: &Path) -> Result<(), String> {
-    let data = fs::read(archive).map_err(|e| format!("cannot read {}: {e}", archive.display()))?;
-    if data.len() < 22 {
+/// Pure-Rust streaming ZIP extractor (Stored=0 and Deflate=8 via `flate2`) with path-traversal protection.
+/// When `only` is `Some(wanted)`, only entries whose normalized path appears in `wanted` are extracted.
+pub fn extract_zip_entries(archive: &Path, dst: &Path, only: Option<&[&str]>) -> Result<(), String> {
+    let mut file = fs::File::open(archive).map_err(|e| format!("cannot read {}: {e}", archive.display()))?;
+    let file_len = file
+        .metadata()
+        .map_err(|e| format!("cannot stat {}: {e}", archive.display()))?
+        .len();
+    if file_len < 22 {
         return Err("Archive is too small to be a valid ZIP file.".into());
     }
     // Locate End of Central Directory (PK\x05\x06) searching backwards within max comment length (65535 + 22).
-    let min_pos = data.len().saturating_sub(65535 + 22);
+    let tail_start = file_len.saturating_sub(65535 + 22);
+    let tail_len = (file_len - tail_start) as usize;
+    let mut tail = vec![0u8; tail_len];
+    file.seek(SeekFrom::Start(tail_start))
+        .and_then(|_| file.read_exact(&mut tail))
+        .map_err(|e| format!("cannot read {}: {e}", archive.display()))?;
     let mut eocd = None;
-    for i in (min_pos..=data.len() - 22).rev() {
-        if &data[i..i + 4] == b"PK\x05\x06" {
-            let comment_len = u16::from_le_bytes([data[i + 20], data[i + 21]]) as usize;
-            if i + 22 + comment_len == data.len() {
+    for i in (0..=tail.len() - 22).rev() {
+        if &tail[i..i + 4] == b"PK\x05\x06" {
+            let comment_len = u16::from_le_bytes([tail[i + 20], tail[i + 21]]) as usize;
+            if i + 22 + comment_len == tail.len() {
                 eocd = Some(i);
                 break;
             }
         }
     }
-    let eocd_off = eocd.ok_or_else(|| "Invalid or corrupted ZIP file (missing central directory).".to_string())?;
-    let mut cd_entries = u16::from_le_bytes([data[eocd_off + 10], data[eocd_off + 11]]) as u64;
-    let mut cd_size = u32::from_le_bytes(data[eocd_off + 12..eocd_off + 16].try_into().unwrap()) as u64;
-    let mut cd_off = u32::from_le_bytes(data[eocd_off + 16..eocd_off + 20].try_into().unwrap()) as u64;
+    let eocd_tail = eocd.ok_or_else(|| "Invalid or corrupted ZIP file (missing central directory).".to_string())?;
+    let eocd_off = tail_start + eocd_tail as u64;
+    let mut cd_entries = u16::from_le_bytes([tail[eocd_tail + 10], tail[eocd_tail + 11]]) as u64;
+    let mut cd_size = u32::from_le_bytes(tail[eocd_tail + 12..eocd_tail + 16].try_into().unwrap()) as u64;
+    let mut cd_off = u32::from_le_bytes(tail[eocd_tail + 16..eocd_tail + 20].try_into().unwrap()) as u64;
 
     // Basic ZIP64 EOCD locator check (PK\x06\x07) 20 bytes before EOCD.
     if (cd_entries == 0xFFFF || cd_size == 0xFFFF_FFFF || cd_off == 0xFFFF_FFFF) && eocd_off >= 20 {
-        let loc = eocd_off - 20;
-        if &data[loc..loc + 4] == b"PK\x06\x07" {
-            let z64_off = u64::from_le_bytes(data[loc + 8..loc + 16].try_into().unwrap()) as usize;
-            if z64_off + 56 <= data.len() && &data[z64_off..z64_off + 4] == b"PK\x06\x06" {
-                cd_entries = u64::from_le_bytes(data[z64_off + 32..z64_off + 40].try_into().unwrap());
-                cd_size = u64::from_le_bytes(data[z64_off + 40..z64_off + 48].try_into().unwrap());
-                cd_off = u64::from_le_bytes(data[z64_off + 48..z64_off + 56].try_into().unwrap());
+        let mut loc = [0u8; 20];
+        file.seek(SeekFrom::Start(eocd_off - 20))
+            .and_then(|_| file.read_exact(&mut loc))
+            .map_err(|e| format!("cannot read ZIP64 locator in {}: {e}", archive.display()))?;
+        if &loc[0..4] == b"PK\x06\x07" {
+            let z64_off = u64::from_le_bytes(loc[8..16].try_into().unwrap());
+            if z64_off.checked_add(56).is_some_and(|end| end <= file_len) {
+                let mut z64 = [0u8; 56];
+                file.seek(SeekFrom::Start(z64_off))
+                    .and_then(|_| file.read_exact(&mut z64))
+                    .map_err(|e| format!("cannot read ZIP64 EOCD in {}: {e}", archive.display()))?;
+                if &z64[0..4] == b"PK\x06\x06" {
+                    cd_entries = u64::from_le_bytes(z64[32..40].try_into().unwrap());
+                    cd_size = u64::from_le_bytes(z64[40..48].try_into().unwrap());
+                    cd_off = u64::from_le_bytes(z64[48..56].try_into().unwrap());
+                }
             }
         }
     }
 
-    let cd_end = cd_off.checked_add(cd_size).ok_or("ZIP central directory overflow")? as usize;
-    if cd_end > data.len() {
+    let cd_end_file = cd_off.checked_add(cd_size).ok_or("ZIP central directory overflow")?;
+    if cd_end_file > file_len {
         return Err("ZIP central directory extends past end of file.".into());
     }
+    let cd_len = usize::try_from(cd_size).map_err(|_| "ZIP central directory too large".to_string())?;
+    let mut cd = vec![0u8; cd_len];
+    file.seek(SeekFrom::Start(cd_off))
+        .and_then(|_| file.read_exact(&mut cd))
+        .map_err(|e| format!("cannot read ZIP central directory in {}: {e}", archive.display()))?;
 
     fs::create_dir_all(dst).map_err(|e| format!("cannot create staging dir: {e}"))?;
-    let mut pos = cd_off as usize;
+    let mut pos = 0usize;
+    let cd_end = cd.len();
     for _ in 0..cd_entries {
-        if pos + 46 > cd_end || &data[pos..pos + 4] != b"PK\x01\x02" {
+        if pos + 46 > cd_end || &cd[pos..pos + 4] != b"PK\x01\x02" {
             return Err("Corrupted ZIP central directory entry.".into());
         }
-        let method = u16::from_le_bytes([data[pos + 10], data[pos + 11]]);
-        let mut comp_sz = u32::from_le_bytes(data[pos + 20..pos + 24].try_into().unwrap()) as u64;
-        let mut uncomp_sz = u32::from_le_bytes(data[pos + 24..pos + 28].try_into().unwrap()) as u64;
-        let name_len = u16::from_le_bytes([data[pos + 28], data[pos + 29]]) as usize;
-        let extra_len = u16::from_le_bytes([data[pos + 30], data[pos + 31]]) as usize;
-        let comment_len = u16::from_le_bytes([data[pos + 32], data[pos + 33]]) as usize;
-        let mut lfh_off = u32::from_le_bytes(data[pos + 42..pos + 46].try_into().unwrap()) as u64;
+        let method = u16::from_le_bytes([cd[pos + 10], cd[pos + 11]]);
+        let mut comp_sz = u32::from_le_bytes(cd[pos + 20..pos + 24].try_into().unwrap()) as u64;
+        let mut uncomp_sz = u32::from_le_bytes(cd[pos + 24..pos + 28].try_into().unwrap()) as u64;
+        let name_len = u16::from_le_bytes([cd[pos + 28], cd[pos + 29]]) as usize;
+        let extra_len = u16::from_le_bytes([cd[pos + 30], cd[pos + 31]]) as usize;
+        let comment_len = u16::from_le_bytes([cd[pos + 32], cd[pos + 33]]) as usize;
+        let mut lfh_off = u32::from_le_bytes(cd[pos + 42..pos + 46].try_into().unwrap()) as u64;
 
         let name_start = pos + 46;
         let extra_start = name_start + name_len;
@@ -138,15 +164,15 @@ pub fn extract_zip(archive: &Path, dst: &Path) -> Result<(), String> {
         if next_pos > cd_end {
             return Err("Truncated ZIP entry metadata.".into());
         }
-        let raw_name = String::from_utf8_lossy(&data[name_start..extra_start]).into_owned();
+        let raw_name = String::from_utf8_lossy(&cd[name_start..extra_start]).into_owned();
 
         // Parse ZIP64 extra field (header ID 0x0001) if needed.
         if comp_sz == 0xFFFF_FFFF || uncomp_sz == 0xFFFF_FFFF || lfh_off == 0xFFFF_FFFF {
             let mut ep = extra_start;
             let ep_end = extra_start + extra_len;
             while ep + 4 <= ep_end {
-                let hid = u16::from_le_bytes([data[ep], data[ep + 1]]);
-                let hlen = u16::from_le_bytes([data[ep + 2], data[ep + 3]]) as usize;
+                let hid = u16::from_le_bytes([cd[ep], cd[ep + 1]]);
+                let hlen = u16::from_le_bytes([cd[ep + 2], cd[ep + 3]]) as usize;
                 ep += 4;
                 if ep + hlen > ep_end {
                     break;
@@ -154,15 +180,15 @@ pub fn extract_zip(archive: &Path, dst: &Path) -> Result<(), String> {
                 if hid == 0x0001 {
                     let mut zp = ep;
                     if uncomp_sz == 0xFFFF_FFFF && zp + 8 <= ep + hlen {
-                        uncomp_sz = u64::from_le_bytes(data[zp..zp + 8].try_into().unwrap());
+                        uncomp_sz = u64::from_le_bytes(cd[zp..zp + 8].try_into().unwrap());
                         zp += 8;
                     }
                     if comp_sz == 0xFFFF_FFFF && zp + 8 <= ep + hlen {
-                        comp_sz = u64::from_le_bytes(data[zp..zp + 8].try_into().unwrap());
+                        comp_sz = u64::from_le_bytes(cd[zp..zp + 8].try_into().unwrap());
                         zp += 8;
                     }
                     if lfh_off == 0xFFFF_FFFF && zp + 8 <= ep + hlen {
-                        lfh_off = u64::from_le_bytes(data[zp..zp + 8].try_into().unwrap());
+                        lfh_off = u64::from_le_bytes(cd[zp..zp + 8].try_into().unwrap());
                     }
                     break;
                 }
@@ -170,6 +196,13 @@ pub fn extract_zip(archive: &Path, dst: &Path) -> Result<(), String> {
             }
         }
         pos = next_pos;
+
+        if let Some(wanted) = only {
+            let norm = raw_name.replace('\\', "/");
+            if !wanted.iter().any(|w| *w == norm) {
+                continue;
+            }
+        }
 
         let is_dir = raw_name.ends_with('/') || raw_name.ends_with('\\');
         let Some(rel) = safe_rel_path(&raw_name) else {
@@ -184,24 +217,34 @@ pub fn extract_zip(archive: &Path, dst: &Path) -> Result<(), String> {
             fs::create_dir_all(parent).map_err(|e| format!("cannot create parent {}: {e}", parent.display()))?;
         }
 
-        let lfh = lfh_off as usize;
-        if lfh + 30 > data.len() || &data[lfh..lfh + 4] != b"PK\x03\x04" {
+        if lfh_off.checked_add(30).is_none_or(|end| end > file_len) {
             return Err(format!("Corrupted local file header for '{raw_name}'."));
         }
-        let lfh_name_len = u16::from_le_bytes([data[lfh + 26], data[lfh + 27]]) as usize;
-        let lfh_extra_len = u16::from_le_bytes([data[lfh + 28], data[lfh + 29]]) as usize;
-        let payload_start = lfh + 30 + lfh_name_len + lfh_extra_len;
-        let payload_end = payload_start.checked_add(comp_sz as usize).ok_or("ZIP payload overflow")?;
-        if payload_end > data.len() {
+        let mut lfh = [0u8; 30];
+        file.seek(SeekFrom::Start(lfh_off))
+            .and_then(|_| file.read_exact(&mut lfh))
+            .map_err(|e| format!("cannot read local file header for '{raw_name}': {e}"))?;
+        if &lfh[0..4] != b"PK\x03\x04" {
+            return Err(format!("Corrupted local file header for '{raw_name}'."));
+        }
+        let lfh_name_len = u16::from_le_bytes([lfh[26], lfh[27]]) as u64;
+        let lfh_extra_len = u16::from_le_bytes([lfh[28], lfh[29]]) as u64;
+        let payload_start = lfh_off
+            .checked_add(30 + lfh_name_len + lfh_extra_len)
+            .ok_or("ZIP payload offset overflow")?;
+        let payload_end = payload_start.checked_add(comp_sz).ok_or("ZIP payload overflow")?;
+        if payload_end > file_len {
             return Err(format!("Truncated ZIP payload for '{raw_name}'."));
         }
-        let payload = &data[payload_start..payload_end];
+        file.seek(SeekFrom::Start(payload_start))
+            .map_err(|e| format!("cannot seek ZIP payload for '{raw_name}': {e}"))?;
+        let mut limited = file.by_ref().take(comp_sz);
 
         let mut out_file = fs::File::create(&target).map_err(|e| format!("cannot write {}: {e}", target.display()))?;
         match method {
-            0 => io::copy(&mut &payload[..], &mut out_file).map_err(|e| format!("write failed: {e}"))?,
+            0 => io::copy(&mut limited, &mut out_file).map_err(|e| format!("write failed: {e}"))?,
             8 => {
-                let mut dec = DeflateDecoder::new(payload);
+                let mut dec = DeflateDecoder::new(limited);
                 io::copy(&mut dec, &mut out_file).map_err(|e| format!("deflate failed for '{raw_name}': {e}"))?
             }
             other => {
@@ -213,6 +256,11 @@ pub fn extract_zip(archive: &Path, dst: &Path) -> Result<(), String> {
         let _ = uncomp_sz;
     }
     Ok(())
+}
+
+/// Pure-Rust ZIP extractor (Stored=0 and Deflate=8 via `flate2`) with path-traversal protection.
+pub fn extract_zip(archive: &Path, dst: &Path) -> Result<(), String> {
+    extract_zip_entries(archive, dst, None)
 }
 
 fn extract_7z_via_tar(archive: &Path, dst: &Path) -> Result<(), String> {
@@ -911,6 +959,26 @@ mod tests {
         assert_eq!(s2.folder, "MyCheats");
         assert!(mods.join("MyCheats/cheats/8BEF68ED1EEBC24B.txt").is_file());
 
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn extract_zip_entries_filters_to_requested_paths() {
+        let root = temp_stage_dir("zip-filter-test").unwrap();
+        let archive = root.join("sdk.zip");
+        let out = root.join("out");
+        make_test_zip(
+            &archive,
+            &[
+                ("bin/x64/keep.dll", b"kept-dll"),
+                ("docs/skip.txt", b"ignored"),
+                ("license.txt", b"kept-lic"),
+            ],
+        );
+        extract_zip_entries(&archive, &out, Some(&["bin/x64/keep.dll", "license.txt"])).unwrap();
+        assert_eq!(fs::read(out.join("bin/x64/keep.dll")).unwrap(), b"kept-dll");
+        assert_eq!(fs::read(out.join("license.txt")).unwrap(), b"kept-lic");
+        assert!(!out.join("docs/skip.txt").exists());
         let _ = fs::remove_dir_all(&root);
     }
 

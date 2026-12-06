@@ -893,10 +893,23 @@ bool install_movie_decoder_hle() {
             NXLOG_I(kTag, "[media] video_decoder = guest: movie::VideoDecoder left to the library (diagnostic)");
             return;
         }
+        // The CPU-frame layer replaces the library's own VideoDecoder, and the player has to consume CPU frames for it to
+        // show anything (games/fefw does that with an inline hook; XC2 does not). Before this gate, "off" and any unknown
+        // value fell through and installed it - the documented "video disabled" became a black picture, and the per-frame
+        // timer poke was missing as well (video_codec.cpp returns before install_player_trace when it is off).
+        const std::string vdec_mode = config_get_str("media", "video_decoder", "library");
+        if (vdec_mode != "hle" && vdec_mode != "host") {
+            NXLOG_I(kTag, "[media] video_decoder = %s: the host movie::VideoDecoder is not installed (only 'hle'/'host' take it)",
+                    vdec_mode.c_str());
+            return;
+        }
         g_log = config_get_bool("media", "video_decoder_log", false);
         // Same default as video_codec.cpp: half the cores, 4 to 8, for the 4K AV1 films.
     const int64_t def_threads = std::min<int64_t>(8, std::max<int64_t>(4, static_cast<int64_t>(std::thread::hardware_concurrency()) / 2));
-    g_threads = static_cast<int>(std::clamp<int64_t>(config_get_int("media", "video_decoder_threads", def_threads), 1, 16));
+    // 0 means "half the cores" (config/keys.tsv); an explicit 0 has to fall back to the default instead of clamping to one.
+    int64_t want_threads = config_get_int("media", "video_decoder_threads", def_threads);
+    if (want_threads <= 0) want_threads = def_threads;
+    g_threads = static_cast<int>(std::clamp<int64_t>(want_threads, 1, 16));
         for (const Import& im : kImports) {
             hle_register(im.name, im.fn);
             module_override_symbol(im.name);
@@ -907,6 +920,15 @@ bool install_movie_decoder_hle() {
                 sizeof kImports / sizeof kImports[0]);
     });
     return g_enabled;
+}
+
+// True when [media] movies = skip: core/switch2.cpp fails the movie open even when the default nn::codec path is installed,
+// so "skip" means the same thing in both paths. Without this the skip only returned from the CPU-frame installer while the
+// library's own decoder kept playing, with no host AudioDecoder for the placeholder track to end.
+bool movies_skip_requested() {
+    const game::Info& gi = game::info();
+    if (gi.platform != game::Platform::Switch2 || !gi.movie_video_decoder) return false;
+    return config_get_str("media", "movies", "host") == "skip";
 }
 
 

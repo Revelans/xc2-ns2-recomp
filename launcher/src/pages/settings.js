@@ -26,15 +26,36 @@ function voiceLangOptions() {
     ['en', 'settings.voiceLang.en'],
     ['ja', 'settings.voiceLang.ja'],
   ];
-  const seen = new Set(base.map(([v]) => v));
-  const extra = [];
-  for (const stem of installedVoiceLangs) {
-    const code = String(stem).trim().toLowerCase();
+  const baseCodes = base.map(([v]) => v);
+  const seen = new Set(baseCodes);
+  const all = base.map(([code, label]) => ({ code, label }));
+  for (const pack of installedVoiceLangs) {
+    const stem = typeof pack === 'string' ? pack : pack && pack.stem;
+    const code = String(stem ?? '').trim().toLowerCase();
     if (!code || seen.has(code)) continue;
     seen.add(code);
-    extra.push([code, VOICE_LANG_NAMES[code] || code]);
+    // Prefer the pack's own meta.display_name, then a known native language name, then the stem.
+    const own = pack && typeof pack === 'object' ? String(pack.label ?? '').trim() : '';
+    all.push({ code, label: own || VOICE_LANG_NAMES[code] || code });
   }
-  return [...base, ...extra];
+  // Keep variant packs (en_unburger, zh_hans_x, ...) next to their base language instead of
+  // letting them fall wherever the file stem sorts: group rank, then base first, then stem.
+  const rankOf = (code) => {
+    for (let i = 0; i < baseCodes.length; i++) {
+      const b = baseCodes[i];
+      if (code === b) return [i, 0];
+      if (code.startsWith(b + '_') || code.startsWith(b + '-')) return [i, 1];
+    }
+    return [baseCodes.length, 0];
+  };
+  all.sort((x, y) => {
+    const [gx, kx] = rankOf(x.code);
+    const [gy, ky] = rankOf(y.code);
+    if (gx !== gy) return gx - gy;
+    if (kx !== ky) return kx - ky;
+    return x.code.localeCompare(y.code);
+  });
+  return all.map(({ code, label }) => [code, label]);
 }
 
 const SECTIONS = [

@@ -630,7 +630,16 @@ void dismount_nia_dromarch(::Ctx* c, uint64_t scratch_drv_handle, uint32_t drive
     nxrt::dispatch_call(c, g_main_base + 0x263170ull);  // close Driver handle
 }
 
-BladeCycleInput read_blade_cycle_input(uint64_t req, bool next) {
+bool is_mythra_active_on_rex(::Ctx* c) {
+    if (!c || !g_main_base) return false;
+    nxrt::dispatch_call(c, g_main_base + 0x27cb70ull);  // isMythraActive (save_data + 0x10ae7d)
+    if ((c->x[0] & 1ull) == 0) return false;
+    c->x[0] = kBladeMythraId;
+    nxrt::dispatch_call(c, g_main_base + 0x283e90ull);  // getBladeSlot(1002) -> 3 when Mythra is equipped on Rex
+    return static_cast<int32_t>(c->x[0]) == static_cast<int32_t>(kMythraBladeSlot);
+}
+
+BladeCycleInput read_blade_cycle_input(::Ctx* c, uint64_t req, bool next) {
     auto* slots = reinterpret_cast<const uint8_t*>(req);
     BladeCycleInput in{};
     std::memcpy(&in.driver_id, slots, sizeof(uint32_t));
@@ -639,10 +648,13 @@ BladeCycleInput read_blade_cycle_input(uint64_t req, bool next) {
     read_guest(req + 260ull, in.cur_leader_type);
     read_guest(req + 264ull, in.cur_leader_id);
     in.next = next;
+    if (in.driver_id == kDriverRexId) {
+        in.mythra_active = is_mythra_active_on_rex(c);
+    }
     return in;
 }
 
-LeaderSafetyInput read_leader_safety_input(uint64_t req, int active) {
+LeaderSafetyInput read_leader_safety_input(::Ctx* c, uint64_t req, int active) {
     auto* slots = reinterpret_cast<const uint8_t*>(req);
     LeaderSafetyInput in{};
     in.active_count = active;
@@ -654,6 +666,18 @@ LeaderSafetyInput read_leader_safety_input(uint64_t req, int active) {
     std::memcpy(in.raw_blades, slots + 8, sizeof(in.raw_blades));
     read_guest(req + 260ull, in.cur_leader_type);
     read_guest(req + 264ull, in.cur_leader_id);
+    if (find_driver_slot(in.drivers, active, kDriverRexId) >= 0 && is_mythra_active_on_rex(c)) {
+        in.mythra_active = true;
+        for (int s = 0; s < active && s < 3; ++s) {
+            if (in.drivers[s] != kDriverRexId) continue;
+            for (int b = 0; b < 3; ++b) {
+                if (in.slot_blades[s][b] == kBladePyraId) {
+                    in.slot_blades[s][b] = kBladeMythraId;
+                    if (s == 0) in.raw_blades[b] = kBladeMythraId;
+                }
+            }
+        }
+    }
     return in;
 }
 
@@ -670,7 +694,7 @@ uint32_t lead_with_stock_driver(::Ctx* c, uint64_t req, const LeaderSafetyInput&
 // who is no longer in the party at all leaves the next scene standing still, so Rex takes over as a Driver.
 // True when it repaired: the caller then drops the step it was about to take.
 bool repair_orphan_leader(::Ctx* c, uint64_t req, int active) {
-    const LeaderSafetyInput in = read_leader_safety_input(req, active);
+    const LeaderSafetyInput in = read_leader_safety_input(c, req, active);
     const LeaderSafetyPlan plan = plan_leader_safety_repair(in);
     if (!plan.needs_repair) return false;
     const uint32_t lead_id = plan.lead_slot >= 0 && plan.lead_slot < 3 ? in.drivers[plan.lead_slot] : 0u;
@@ -721,7 +745,7 @@ void guard_orphan_blade_leader(::Ctx* c) {
         g_battle_seen = true;
     } else {
         const int active = init_party_change_request(c, req);
-        const LeaderSafetyInput in = read_leader_safety_input(req, active);
+        const LeaderSafetyInput in = read_leader_safety_input(c, req, active);
         bool acted = false;
         if (g_battle_seen) acted = restore_pre_battle_leader(c, req, in);
         g_battle_seen = false;
@@ -743,7 +767,7 @@ void save_io_hook(const char* path, int64_t offset, uint8_t* data, uint64_t size
 
 void cycle_field_blade(::Ctx* c, CycleMode mode, uint64_t req) {
     auto* slots = reinterpret_cast<uint8_t*>(req);
-    const BladeCycleInput in = read_blade_cycle_input(req, mode == CycleMode::NextBlade);
+    const BladeCycleInput in = read_blade_cycle_input(c, req, mode == CycleMode::NextBlade);
 
     const BladeCyclePlan plan = plan_blade_cycle(in);
     if (!plan.valid) {
@@ -925,7 +949,7 @@ void update_lb_hud(::Ctx* c, bool state_ready) {
                     std::memcpy(&id32, slots + i * kPartySlotBytes, sizeof(uint32_t));
                     drv_ids[i] = static_cast<uint16_t>(id32);
                 }
-                const BladeCycleInput blade_in = read_blade_cycle_input(scratch, true);
+                const BladeCycleInput blade_in = read_blade_cycle_input(c, scratch, true);
                 preview = compute_field_switch_hud(lb, rb, state_ready, active, drv_ids, blade_in);
             }
         }
@@ -961,7 +985,7 @@ void restore_stock_state(::Ctx* c) {
         g_restore_pending.store(false, std::memory_order_relaxed);  // the feature never changes the Torna leader
     } else if (!mode.in_battle) {
         const int active = init_party_change_request(c, req);
-        const LeaderSafetyInput in = read_leader_safety_input(req, active);
+        const LeaderSafetyInput in = read_leader_safety_input(c, req, active);
         if (stock_restore_needed(in)) {
             const bool rex = find_driver_slot(in.drivers, active, kDriverRexId) >= 0;
             const uint32_t task_id = lead_with_stock_driver(c, req, in);

@@ -515,9 +515,20 @@ void trace_read(const fs::RomfsImage* img, int64_t off, int64_t size) {
     // spends that budget long before a cutscene plays, and "the demuxer read 540 KB and stopped" needs the reads of the film's
     // own file (2026-11-22).
     if (nxrt::media::media_film_active()) {
+        // Name the file. A 0x30-byte read at a record start is the engine fetching an xbc1 header, which carries the file's
+        // own name at +0x14; resolving it here (and not only under [fs] trace_reads, whose 6000-line budget the loading
+        // screen spends long before a cutscene) is what makes a film-time read say which resource the game streams while
+        // an inserted film plays (2026-12-05, the CG2 preload).
+        char name[29] = {};
+        if (img && size == 0x30) {
+            uint8_t hdr[0x30];
+            if (img->read(static_cast<uint64_t>(off), hdr, sizeof hdr) && std::memcmp(hdr, "xbc1", 4) == 0)
+                std::memcpy(name, hdr + 0x14, 28);
+        }
         static std::atomic<uint32_t> fn{0};
         if (fn.fetch_add(1, std::memory_order_relaxed) < 20000)
-            NXLOG_I("fs", "film read off=%lld size=%lld", static_cast<long long>(off), static_cast<long long>(size));
+            NXLOG_I("fs", "film read off=%lld size=%lld%s%s", static_cast<long long>(off), static_cast<long long>(size),
+                    name[0] ? " file=" : "", name);
     }
     static const bool on = config_get_bool("fs", "trace_reads", false);
     static const bool stack_on = !config_get_str("fs", "trace_stack_file", "").empty();

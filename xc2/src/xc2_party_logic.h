@@ -24,7 +24,10 @@ constexpr uint8_t kFaceNorth = 0x8u;  // Xbox Y / Switch X
 
 constexpr uint32_t kDriverRexId = 1u;
 constexpr uint32_t kDriverNiaId = 2u;
+constexpr uint16_t kBladePyraId = 1001u;
+constexpr uint16_t kBladeMythraId = 1002u;
 constexpr uint16_t kBladeDromarchId = 1004u;
+constexpr uint32_t kMythraBladeSlot = 3u;
 constexpr uint32_t kLeaderTypeDriver = 3u;
 constexpr uint32_t kLeaderTypeBlade = 4u;
 constexpr size_t kPartySlotBytes = 20u;
@@ -130,6 +133,7 @@ struct BladeCycleInput {
     uint32_t cur_leader_type = kLeaderTypeDriver;
     uint32_t cur_leader_id = 0;
     bool next = true;
+    bool mythra_active = false;
 };
 
 struct BladeCyclePlan {
@@ -149,6 +153,7 @@ struct LeaderSafetyInput {
     uint16_t slot_blades[3][3] = {};      // every slot's Blades (slot_blades[0] == raw_blades)
     uint32_t cur_leader_type = kLeaderTypeDriver;
     uint32_t cur_leader_id = 0;
+    bool mythra_active = false;
 };
 
 struct LeaderSafetyPlan {
@@ -176,6 +181,13 @@ inline int find_driver_slot(const uint32_t drivers[3], int active_count, uint32_
     return -1;
 }
 
+inline uint32_t blade_slot_index_for_driver(uint32_t driver_id, uint16_t blade_id, int b, bool mythra_active) {
+    if (driver_id == kDriverRexId && blade_id == kBladeMythraId && mythra_active) {
+        return kMythraBladeSlot;
+    }
+    return static_cast<uint32_t>(b);
+}
+
 // If the current leader Blade/Driver is not actually in the active party, repair by falling back to Rex.
 // Pyra and Mythra stay separately leadable when their CHR id is present in the equipped Blade list.
 inline LeaderSafetyPlan plan_leader_safety_repair(const LeaderSafetyInput& in) {
@@ -192,7 +204,7 @@ inline LeaderSafetyPlan plan_leader_safety_repair(const LeaderSafetyInput& in) {
                         out.reason = "leading blade's driver not in front";
                         out.lead_slot = s;
                         out.keep_blade = true;
-                        out.blade_index = static_cast<uint32_t>(b);
+                        out.blade_index = blade_slot_index_for_driver(in.drivers[s], in.slot_blades[s][b], b, in.mythra_active);
                         return out;
                     }
                 }
@@ -273,7 +285,7 @@ inline AfterBattlePlan plan_after_battle(const PreBattleLeader& pre, const Leade
             out.leader_type = kLeaderTypeBlade;
             out.leader_id = pre.id;
             out.set_blade_index = true;
-            out.blade_index = static_cast<uint32_t>(b);
+            out.blade_index = blade_slot_index_for_driver(now.drivers[s], now.slot_blades[s][b], b, now.mythra_active);
             return out;
         }
     }
@@ -347,8 +359,13 @@ inline BladeCyclePlan plan_blade_cycle(const BladeCycleInput& in) {
 
     for (int i = 0; i < 3; ++i) {
         if (in.raw_blades[i] == 0u) continue;
-        eq_blades[num_blades] = in.raw_blades[i];
-        eq_slot_idx[num_blades] = static_cast<uint32_t>(i);
+        if (in.driver_id == kDriverRexId && in.raw_blades[i] == kBladePyraId && in.mythra_active) {
+            eq_blades[num_blades] = kBladeMythraId;
+            eq_slot_idx[num_blades] = kMythraBladeSlot;
+        } else {
+            eq_blades[num_blades] = in.raw_blades[i];
+            eq_slot_idx[num_blades] = static_cast<uint32_t>(i);
+        }
         if (in.driver_id == kDriverNiaId) {
             if (in.raw_blades[i] == kBladeDromarchId) dromarch_ring_pos = num_blades + 1;
             else if (non_dromarch_slot_idx < 0) non_dromarch_slot_idx = i;

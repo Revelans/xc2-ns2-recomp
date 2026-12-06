@@ -4,14 +4,16 @@ import { statusText, stepTitle } from '../rusttext.js';
 
 const hex = (c) => '0x' + (c >>> 0).toString(16).toUpperCase().padStart(8, '0');
 
-function voicePackLabel(stem) {
+function voicePackLabel(pack) {
+  const stem = typeof pack === 'string' ? pack : (pack && pack.stem) || '';
   const s = String(stem).trim().toLowerCase();
   if (s === 'zh_hans' || s === 'zh_cn') return t('settings.voiceLang.zhHans');
   if (s === 'zh_hant' || s === 'zh_tw') return t('settings.voiceLang.zhHant');
   if (s === 'en') return t('settings.voiceLang.en');
   if (s === 'ja') return t('settings.voiceLang.ja');
-  // Any other installed pack: its native name when we know the code, the raw stem otherwise.
-  return VOICE_LANG_NAMES[s] || stem;
+  // A pack that names itself in meta.display_name wins; then a known native language name; then the stem.
+  const own = pack && typeof pack === 'object' ? String(pack.label ?? '').trim() : '';
+  return own || VOICE_LANG_NAMES[s] || stem;
 }
 
 function statusChip(s) {

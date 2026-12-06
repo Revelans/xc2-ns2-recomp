@@ -237,11 +237,15 @@ void install_switch2_hle() {
         hle_register(sym, vi_query_hdr_status_sdr);
         module_override_symbol(sym);
     }
-    if (!media::video_codec_enabled() && !media::movie_decoder_enabled()) {
-        const bool at_open = game::info().movie_fail_at_open;
+    // "skip" has to fail the open on the default path too: there the decoder is the library's own (host nn::codec), so the
+    // check below would pass and the film would keep playing with no host AudioDecoder for its placeholder track.
+    const bool skip_movies = media::movies_skip_requested();
+    if ((!media::video_codec_enabled() && !media::movie_decoder_enabled()) || skip_movies) {
+        const bool at_open = skip_movies || game::info().movie_fail_at_open;
         const char* sym = at_open ? "_ZN2nn5movie14MediaExtractor11SetUriMediaEPKci" : "_ZN2nn5movie10InitializeEv";
         hle_register(sym, at_open ? movie_open_unavailable : movie_initialize_unavailable);
         module_override_symbol(sym);
+        if (skip_movies) NXLOG_I("switch2", "[media] movies = skip: every movie fails to open (the player moves on as after a skip)");
     }
     install_fiber_hle();
     services::install_npad_hle();   // hid.cpp: nn::hid::detail::GetNpadStates on the host (NXRT_HID_NPAD_HLE=1, HANDOVER 86.18)

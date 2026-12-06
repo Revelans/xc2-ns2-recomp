@@ -358,3 +358,106 @@ NXTEST(av1_delayed_frames_drain_on_eos) {
     CHECK_EQ(after.decode_errors, before.decode_errors);
     game::set_current(saved_info);
 }
+
+// A Flush has to rebuild the output queues rather than append to them, and drop the stream's end-of-stream bookkeeping.
+// The old code pushed every registered buffer into pend/fifo again (one picture could land in the same buffer twice and
+// the client could acquire it twice), and a latched eos_queued swallowed the next stream's end, leaving the player to
+// wait out its ~35 s timeout. Both are what a loop / seek / stop-start on the same decoder hits ([media] audit A1/B3).
+NXTEST(flush_rebuilds_queues_and_resets_the_end_of_stream) {
+    const game::Info* saved_info = &game::info();
+    game::Info sw2 = *saved_info;
+    sw2.platform = game::Platform::Switch2;
+    sw2.movie_video_decoder = true;
+    game::set_current(&sw2);
+    CHECK(media::install_video_codec_hle());
+
+    alignas(16) uint8_t pref[64]{};
+    {
+        ::Ctx c{};
+        static thread_local unsigned char stack[512];
+        c.x[31] = reinterpret_cast<uint64_t>(stack + 256);
+        c.x[30] = 0x7100000100ull;
+        c.x[8] = reinterpret_cast<uint64_t>(pref);
+        c.x[0] = 3840;
+        c.x[1] = 2160;
+        c.x[2] = 3;
+        c.x[3] = 0;
+        dispatch_call(&c, hle_address("_ZN2nn5codec25MakeDecodeImagePreferenceEttNS0_24VideoDecoderOutputFormatENS0_15ImageTilingModeE"));
+    }
+    size_t pool_sz = 0, pool_align = 0;
+    call_hle("_ZN2nn5codec31CalculateDecoderImagePoolBufferEPmS1_RKNS0_27VideoDecoderImagePreferenceEj",
+             {reinterpret_cast<uint64_t>(&pool_sz), reinterpret_cast<uint64_t>(&pool_align), reinterpret_cast<uint64_t>(pref), 2});
+    std::vector<uint8_t> pool_mem(pool_sz + 4096);
+    alignas(16) uint8_t pool_obj[64]{};
+    call_hle("_ZN2nn5codec26InitializeDecoderImagePoolEPNS0_25VideoDecoderImagePoolTypeEPvmRKNS0_27VideoDecoderImagePreferenceEj",
+             {reinterpret_cast<uint64_t>(pool_obj), reinterpret_cast<uint64_t>(pool_mem.data()), pool_sz, reinterpret_cast<uint64_t>(pref), 2});
+
+    alignas(16) uint8_t vdec_obj[64]{};
+    call_hle("_ZN2nn5codec36InitializeAv1DecoderByTransferMemoryEPNS0_14Av1DecoderTypeEPvmmttjNS0_23VideoDecoderInputFormatENS0_24VideoDecoderOutputFormatENS0_22VideoDecoderOutputModeE",
+             {reinterpret_cast<uint64_t>(vdec_obj), 0, 0, 0, 3840, 2160, 1, 0, 3, 1});
+    for (uint32_t i = 0; i < 2; ++i)
+        call_hle("_ZN2nn5codec24RegisterAv1DecoderBufferEPNS0_14Av1DecoderTypeEjPNS0_25VideoDecoderImagePoolTypeEj",
+                 {reinterpret_cast<uint64_t>(vdec_obj), i, reinterpret_cast<uint64_t>(pool_obj), i});
+    call_hle("_ZN2nn5codec15StartAv1DecoderEPNS0_14Av1DecoderTypeE", {reinterpret_cast<uint64_t>(vdec_obj)});
+
+    auto acquire = [&](uint32_t* idx) {
+        uint64_t fence[2]{};
+        return call_hle("_ZN2nn5codec29AcquireAv1DecoderOutputBufferEPjPNS_2gs16NativeSyncHandleEPNS0_14Av1DecoderTypeE",
+                        {reinterpret_cast<uint64_t>(idx), reinterpret_cast<uint64_t>(fence), reinterpret_cast<uint64_t>(vdec_obj)});
+    };
+    auto flush = [&] { call_hle("_ZN2nn5codec15FlushAv1DecoderEPNS0_14Av1DecoderTypeE", {reinterpret_cast<uint64_t>(vdec_obj)}); };
+    auto submit_eos = [&] {
+        return call_hle("_ZN2nn5codec27SubmitAv1DecoderInputBufferEPNS0_14Av1DecoderTypeEPKvmNS_8TimeSpanEb",
+                        {reinterpret_cast<uint64_t>(vdec_obj), 0, 0, 0, 1});
+    };
+    auto wait_for_eos = [&]() {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+        while (std::chrono::steady_clock::now() < deadline) {
+            uint32_t i = 0;
+            uint64_t fence[2]{};
+            if (acquire(&i) != static_cast<uint64_t>(0)) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                continue;
+            }
+            while (!call_hle("_ZN2nn2gs17TryWaitNativeSyncERKNS0_16NativeSyncHandleE", {reinterpret_cast<uint64_t>(fence)})) {
+                if (std::chrono::steady_clock::now() >= deadline) break;
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+            if (std::chrono::steady_clock::now() >= deadline) break;
+            uint16_t pw = 0, ph = 0, d0 = 0, d1 = 0;
+            int64_t pts = 0;
+            uint8_t eos = 0;
+            call_hle("_ZN2nn5codec35GetAv1DecoderOutputBufferPropertiesEPtS1_S1_S1_PNS_8TimeSpanEPbPNS0_14Av1DecoderTypeEj",
+                     {reinterpret_cast<uint64_t>(&pw), reinterpret_cast<uint64_t>(&ph), reinterpret_cast<uint64_t>(&d0),
+                      reinterpret_cast<uint64_t>(&d1), reinterpret_cast<uint64_t>(&pts), reinterpret_cast<uint64_t>(&eos),
+                      reinterpret_cast<uint64_t>(vdec_obj), i});
+            if (eos) return true;
+            call_hle("_ZN2nn5codec29ReleaseAv1DecoderOutputBufferEPNS0_14Av1DecoderTypeEjNS_2gs16NativeSyncHandleE",
+                     {reinterpret_cast<uint64_t>(vdec_obj), i, 0, 0});
+        }
+        return false;
+    };
+
+    // 1) Flush while both registered buffers are still waiting: the queues must be rebuilt, not appended to. Appending
+    //    leaves four fifo entries for two buffers, so the third Acquire would succeed instead of answering 3604.
+    flush();
+    uint32_t i0 = 0, i1 = 0, i2 = 0;
+    const uint64_t a0 = acquire(&i0), a1 = acquire(&i1), a2 = acquire(&i2);
+    CHECK_EQ(a0, static_cast<uint64_t>(0));
+    CHECK_EQ(a1, static_cast<uint64_t>(0));
+    CHECK(a2 != static_cast<uint64_t>(0));   // 3604: only two buffers exist
+
+    // 2) An end of stream after a Flush still reaches a buffer.
+    flush();
+    CHECK_EQ(submit_eos(), static_cast<uint64_t>(0));
+    CHECK(wait_for_eos());
+
+    // 3) ... and the Flush dropped the latch, so a second stream's end is delivered too (the old eos_queued swallowed it).
+    flush();
+    CHECK_EQ(submit_eos(), static_cast<uint64_t>(0));
+    CHECK(wait_for_eos());
+
+    call_hle("_ZN2nn5codec18FinalizeAv1DecoderEPNS0_14Av1DecoderTypeE", {reinterpret_cast<uint64_t>(vdec_obj)});
+    call_hle("_ZN2nn5codec24FinalizeDecoderImagePoolEPNS0_25VideoDecoderImagePoolTypeE", {reinterpret_cast<uint64_t>(pool_obj)});
+    game::set_current(saved_info);
+}

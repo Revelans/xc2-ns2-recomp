@@ -43,7 +43,7 @@ body:
     id: fps
     attributes:
       label: Frame rate
-      description: The "hitch: N frames in 10 s: mean X fps, 1% low Y" line from the log is ideal.
+      description: 'The "hitch: N frames in 10 s: mean X fps, 1% low Y" line from the log is ideal.'
     validations:
       required: true
   - type: dropdown

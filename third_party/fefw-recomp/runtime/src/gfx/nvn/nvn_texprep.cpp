@@ -364,7 +364,10 @@ void init_once() {
         }
         s.budget = static_cast<uint64_t>(std::max<int64_t>(16, config_get_int("nvn", "tex_prep_mb", 512))) << 20;
         s.min_bytes = static_cast<uint64_t>(std::max<int64_t>(0, config_get_int("nvn", "tex_prep_min_kb", 8))) << 10;
-        s.early_bytes = static_cast<uint64_t>(std::max<int64_t>(0, config_get_int("nvn", "tex_prep_early_kb", 1024))) << 10;
+        // Default 64 KiB (1024 before 2026-12-05): mid-sized textures are prepared as soon as they are registered, so the
+        // upload burst a scene (or a film's return) needs is spread instead of arriving in one frame. Measured 2026-12-05:
+        // Torigoth entry 187-203 -> 66 ms; DLC CG2 return 265 -> 103 ms (handover 182, DECISIONS 711-713).
+        s.early_bytes = static_cast<uint64_t>(std::max<int64_t>(0, config_get_int("nvn", "tex_prep_early_kb", 64))) << 10;
         s.stage_bytes = static_cast<uint64_t>(std::max<int64_t>(0, config_get_int("nvn", "tex_prep_stage_kb", 1024))) << 10;
         s.verify = config_get_bool("nvn", "tex_prep_verify", false);
         const unsigned hw = std::max(1u, std::thread::hardware_concurrency());

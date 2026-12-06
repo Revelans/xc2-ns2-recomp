@@ -59,6 +59,46 @@ Players can install a pack in two ways:
 
 ---
 
+### Pack metadata (optional)
+
+A pack may carry an optional top-level `meta` object. The runtime only reads `speakers` and `cues`, so adding `meta` is safe and older loaders ignore it:
+
+```json
+"meta": {
+  "pack_version": "1.3",
+  "language": "en_unburger",
+  "display_name": "English (UNBURGER)"
+}
+```
+
+- `display_name` - the name the launcher shows in **Settings -> In-Game Features -> Voice subtitle language**. Without it the file stem is shown. This is the supported way to give a variant pack a readable name; do not rely on the launcher knowing your code.
+- Packs whose stem extends a built-in code (`en_unburger`, `en-retranslated`, ...) are listed **right after that base language** in the selector.
+
+**Only `display_name` is read by anything.** The launcher uses it for the selector label; the game itself reads
+neither it nor any other field in `meta`. Everything else below is descriptive — for humans, pack managers and
+bug reports — and may be omitted:
+
+| field | type | meaning |
+|---|---|---|
+| `display_name` | string | selector label; the file stem is shown when absent |
+| `language` | string | the file stem the pack is intended for |
+| `pack_version` | string | release the pack was built for (e.g. `1.3`) |
+| `quality` | string | `official_transcription`, `official_dub_transcription`, `community_retranslation` or `mt_ai_polished` |
+| `verified` | string | how far the text was checked: `none`, `spot`, `full` |
+| `upstream` | string | URL the text came from, when there is one |
+| `upstream_note` | string | free text: upstream contributor, provenance |
+| `bridge` | string | what the translation was made from: `r5_ja`, `unburger_en`, `asr_en_dub` |
+| `root_source` | string | the ultimate root text (the R5 Japanese pass) |
+| `updated` | string | ISO date of the last edit |
+| `proofread_scope` | string | `official_source`, `ai_only`, `ai_plus_terminology`, `ai_plus_upstream_bridge` |
+| `ai_polish_rounds` | number | how many AI polish passes the pack went through |
+| `human_review` | object | `{ "contributors": [...], "scope": ..., "lines": n }` |
+| `disclaimer` | string | the quality caveat, as shown on the mod page |
+| `source_alignment` | object | `{ "identical_ratio": 0.996, "r5_lines_pending": 63, "note": ... }` |
+| `note` | string | free text |
+
+`meta` is written first in the object in our packs, but position does not matter.
+
 ## 3. JSON Schema Specification
 
 Each `.json` file must be valid UTF-8 (BOM optional) with a top-level object containing `speakers` (optional — falls back to built-in speaker metadata) and `cues` (required):
@@ -190,6 +230,45 @@ Keys are Wwise event names (e.g. `voice_01050101_Play`) or decimal cue ID string
 > 单位（约 100 个汉字，或 210 个拉丁字母），底栏约 270 单位。只有仍然放不下的行才会用 `...` 截断。
 
 ---
+
+### 包元数据（可选）
+
+包可以带一个可选的顶层 `meta` 对象。运行时只读 `speakers` 与 `cues`，所以加 `meta` 是安全的，旧加载器会忽略它：
+
+```json
+"meta": {
+  "pack_version": "1.3",
+  "language": "en_unburger",
+  "display_name": "English (UNBURGER)"
+}
+```
+
+- `display_name`：启动器「设置 → 游戏内增强 → 语音字幕语言」里显示的名字；不写就显示文件名。这是给变体包起可读名字的正式方式，不要指望启动器认识你的语言码。
+- 文件名以某个内置语言码开头（`en_unburger`、`en-retranslated` 等）的包，会在下拉框里排在该语言的**正后方**。
+
+**只有 `display_name` 会被真正读取**：启动器用它做下拉框标签；游戏本体 `meta` 里一个字段都不读。
+其余字段纯属描述（给人、给包管理者、给 bug 报告用），都可以不写：
+
+| 字段 | 类型 | 含义 |
+|---|---|---|
+| `display_name` | string | 下拉框标签；不写则显示文件名 |
+| `language` | string | 该包对应的文件名 |
+| `pack_version` | string | 出包对应的版本（如 `1.3`） |
+| `quality` | string | `official_transcription` / `official_dub_transcription` / `community_retranslation` / `mt_ai_polished` |
+| `verified` | string | 校对程度：`none` / `spot` / `full` |
+| `upstream` | string | 文本来源 URL（有才写） |
+| `upstream_note` | string | 来源说明：贡献者、出处 |
+| `bridge` | string | 译文由什么转译而来：`r5_ja` / `unburger_en` / `asr_en_dub` |
+| `root_source` | string | 最终根文本（R5 日文） |
+| `updated` | string | 最后修改日期（ISO） |
+| `proofread_scope` | string | `official_source` / `ai_only` / `ai_plus_terminology` / `ai_plus_upstream_bridge` |
+| `ai_polish_rounds` | number | 过了几轮 AI 润色 |
+| `human_review` | object | `{ "contributors": [...], "scope": ..., "lines": n }` |
+| `disclaimer` | string | 质量声明（mod 页展示的那句） |
+| `source_alignment` | object | `{ "identical_ratio": 0.996, "r5_lines_pending": 63, "note": ... }` |
+| `note` | string | 自由文本 |
+
+我们的包把 `meta` 写在对象第一位，但位置不影响解析。
 
 ## 3. JSON 格式规范
 

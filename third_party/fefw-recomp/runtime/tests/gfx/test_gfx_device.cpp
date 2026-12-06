@@ -300,6 +300,79 @@ NXTEST(create_and_destroy_many_images_does_not_leak) {
     CHECK_EQ(dev->validation_stats().errors, 0ull);
 }
 
+NXTEST(streaming_texture_pool_isolates_sampled_images) {
+    auto dev = make_device();
+    REQUIRE(dev != nullptr);
+    if (!dev->stream_texture_pool_active()) {
+        nxtest::skip("the device has no streaming texture pool (no device-local memory type for a sampled-only image)");
+        return;
+    }
+    CHECK_EQ(dev->stream_texture_pool_stats().allocations, 0u);
+
+    // eight 16 MiB sampled-only images: more than one 64 MiB block of the dedicated pool
+    std::vector<Image> streamed;
+    for (int i = 0; i < 8; ++i) {
+        ImageDesc d;
+        d.format = VK_FORMAT_R8G8B8A8_UNORM;
+        d.width = d.height = 2048;
+        d.name = "streamed texture";
+        Image img;
+        std::string why;
+        REQUIRE(dev->create_image(d, &img, &why) == VK_SUCCESS);
+        streamed.push_back(img);
+    }
+    const Device::MemoryStats pool = dev->stream_texture_pool_stats();
+    CHECK_EQ(pool.allocations, 8u);
+    CHECK(pool.bytes >= 8ull * 16 * 1024 * 1024);
+    CHECK(pool.blocks >= 2u);
+
+    // a render target shares the sampled usage but is part of a frame, not scenery: it keeps the default pools
+    ImageDesc rt;
+    rt.format = VK_FORMAT_R8G8B8A8_UNORM;
+    rt.width = rt.height = 256;
+    rt.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+    rt.name = "render target";
+    Image rt_img;
+    std::string why;
+    REQUIRE(dev->create_image(rt, &rt_img, &why) == VK_SUCCESS);
+    CHECK_EQ(dev->stream_texture_pool_stats().allocations, 8u);
+
+    // an image larger than one pool block falls back to the default pools instead of failing
+    ImageDesc huge;
+    huge.format = VK_FORMAT_R16G16B16A16_SFLOAT;
+    huge.width = huge.height = 4096;   // 128 MiB, past the 64 MiB block
+    huge.name = "oversized texture";
+    Image huge_img;
+    REQUIRE(dev->create_image(huge, &huge_img, &why) == VK_SUCCESS);
+    CHECK_EQ(dev->stream_texture_pool_stats().allocations, 8u);
+
+    for (Image& img : streamed) dev->destroy_image(img);
+    dev->destroy_image(rt_img);
+    dev->destroy_image(huge_img);
+    CHECK_EQ(dev->stream_texture_pool_stats().allocations, 0u);
+    CHECK_EQ(dev->stream_texture_pool_stats().bytes, 0u);
+    CHECK_EQ(dev->memory_stats().allocations, 0u);
+    CHECK_EQ(dev->validation_stats().errors, 0u);
+}
+
+NXTEST(streaming_texture_pool_can_be_switched_off) {
+    EnvOverride off("NXRT_GFX_VMA_TEX_POOL", "0");
+    auto dev = make_device();
+    REQUIRE(dev != nullptr);
+    CHECK(!dev->stream_texture_pool_active());
+    ImageDesc d;
+    d.format = VK_FORMAT_R8G8B8A8_UNORM;
+    d.width = d.height = 64;
+    d.name = "texture without a pool";
+    Image img;
+    std::string why;
+    REQUIRE(dev->create_image(d, &img, &why) == VK_SUCCESS);
+    CHECK_EQ(dev->stream_texture_pool_stats().allocations, 0u);
+    dev->destroy_image(img);
+    CHECK_EQ(dev->memory_stats().allocations, 0u);
+    CHECK_EQ(dev->validation_stats().errors, 0u);
+}
+
 NXTEST(repeated_device_create_and_destroy) {
     for (int i = 0; i < 5; ++i) {
         auto dev = make_device();

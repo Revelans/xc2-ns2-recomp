@@ -2,6 +2,7 @@
 #include "nxrt/runtime.h"
 
 #include <cstdlib>
+#include <cstring>
 #include <mutex>
 
 #include "nxrt/audio_sink.h"
@@ -84,6 +85,28 @@ bool init(const InitOptions& opt) {
     if (opt.services) {
         services::register_all();
         kernel::install_busy_mutex_hle();   // the SDK's spin lock yields under the console core model
+        // Native host implementations for standard ISO C memory/string routines exported by sdk.
+        for (const auto& e : std::initializer_list<std::pair<const char*, HleFn>>{
+                 {"memset", [](::Ctx* c) {
+                     if (c->x[2]) std::memset(reinterpret_cast<void*>(c->x[0]), static_cast<int>(c->x[1] & 0xFF), static_cast<size_t>(c->x[2]));
+                 }},
+                 {"memcpy", [](::Ctx* c) {
+                     if (c->x[2]) std::memmove(reinterpret_cast<void*>(c->x[0]), reinterpret_cast<const void*>(c->x[1]), static_cast<size_t>(c->x[2]));
+                 }},
+                 {"memmove", [](::Ctx* c) {
+                     if (c->x[2]) std::memmove(reinterpret_cast<void*>(c->x[0]), reinterpret_cast<const void*>(c->x[1]), static_cast<size_t>(c->x[2]));
+                 }},
+                 {"memcmp", [](::Ctx* c) {
+                     const int r = c->x[2] ? std::memcmp(reinterpret_cast<const void*>(c->x[0]), reinterpret_cast<const void*>(c->x[1]), static_cast<size_t>(c->x[2])) : 0;
+                     c->x[0] = static_cast<uint64_t>(static_cast<int64_t>(r));
+                 }},
+                 {"strlen", [](::Ctx* c) {
+                     c->x[0] = static_cast<uint64_t>(std::strlen(reinterpret_cast<const char*>(c->x[0])));
+                 }},
+             }) {
+            hle_register(e.first, e.second);
+            module_override_symbol(e.first);
+        }
         media::install_movie_hle();   // movie:: on Media Foundation ([media] movie = off keeps the library in subsdk0); Switch 1 only
         media::install_video_codec_hle();   // Switch 2: nn::codec VP9/VP8 decoders + fences on libvpx (src/media/video_codec.cpp)
         media::install_movie_decoder_hle();   // Switch 2: movie::VideoDecoder on dav1d for AV1 movies (src/media/movie_vdec.cpp)

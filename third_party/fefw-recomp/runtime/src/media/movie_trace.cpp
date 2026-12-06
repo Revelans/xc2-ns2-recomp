@@ -137,7 +137,7 @@ void send_msg(::Ctx* c) {   // (nn::os::MessageQueueType*, u64 value) -> nn::Res
     // During a film every message is logged, unsampled: the sampled lines above kept 40 (queue, value) pairs and hid who
     // stopped talking. The cutscene's player threads wait on each other through these queues, and the last message before the
     // picture stops is the whole question (2026-11-22).
-    if (nxrt::media::media_film_active()) {
+    if (g_on && nxrt::media::media_film_active()) {
         static std::atomic<uint32_t> n{0};
         if (n.fetch_add(1, std::memory_order_relaxed) < 20000)
             NXLOG_I(kTag, "film msg send: t%lu queue 0x%llx <- %llu, lr 0x%llx", tid16(), q, v, lr);

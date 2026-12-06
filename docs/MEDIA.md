@@ -39,6 +39,7 @@ guest player (subsdk0, movie::)          <- state machine, owns the scene
   queued packets is only the watermark of the "submission ready" event, and that watermark is about the *input* queue.
 - **Properties**: `3604` until the buffer holds a picture, then width, height, timestamp and the end-of-stream flag.
 - **Release**: returns the buffer to the pool and bumps its generation; fences are generation-tagged.
+- **Flush**: the stream is over, so everything decoded from it goes: queued packets, pictures, and the hardware decoder's delayed frames (`avcodec_flush_buffers`), and `eos_pending`/`eos_queued` go with them. Rebuild `pend` and `fifo` from the registered buffers instead of appending to them; a buffer added twice is handed out twice.
 
 The end of a stream is **its own output**: every picture goes out unflagged, then one output with no picture (`w=h=0`)
 carries the flag. Players drop an output that carries the flag instead of showing it and then wait for the picture they
@@ -99,3 +100,4 @@ film shows the one-picture-a-second stall with nothing in the log to explain it.
    it was installed inside the player-trace setup, so every development run (trace on) played and every clean install
    (trace off, the default) read one picture a second and stopped. A default-on setting has to be exercised by a default-off
    machine: test the package, not only the dev profile.
+7. **Treating Flush as "drop the pictures".** The output queues have to be rebuilt from the registered buffers (appending them again hands one buffer out twice), the stream's end-of-stream latches have to be cleared (a latched `eos_queued` swallows the next stream's end and the player waits out its ~35 s timeout), and the hardware pipeline has to be flushed or its delayed pictures of the old stream come out first.

@@ -20,5 +20,7 @@ bool ffdec_prewarm();                               // create the shared hardwar
 const char* ffdec_hw_name();                        // "CUDA (FFmpeg NVDEC)", "Vulkan Video" or "D3D11VA", for the logs
 FfDec* ffdec_create(int codec, std::string* why);   // 8 VP8, 9 VP9, 10 AV1
 bool ffdec_decode(FfDec* d, const uint8_t* data, size_t size, int64_t pts, std::vector<FfDecPicture>* out);
+// Drops the decoder's internal pipeline (codec state and hardware surfaces) after a Flush: the next packet starts a new stream.
+void ffdec_flush(FfDec* d);
 void ffdec_destroy(FfDec* d);
 }

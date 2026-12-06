@@ -169,6 +169,47 @@ class PrefillDiagnosticsTest(unittest.TestCase):
         self.assertIn("incomplete", why)
         self.assertTrue(any("missing rtld" in line for line in logged), logged)
 
+    def test_link_writes_objects_rsp_as_utf8_for_non_ascii_paths(self):
+        """Regression for #154: CJK characters and a full-width dash in the install path must not raise UnicodeEncodeError."""
+        base = self.dir / "测试—路径"
+        repo = base / "app"
+        install = base
+        (repo / "xc2" / "src").mkdir(parents=True)
+        (repo / "xc2" / "src" / "xc2_stub.cpp").write_text("int main() { return 0; }\n", encoding="utf-8")
+        (repo / "runtime").mkdir(parents=True)
+        rtlib = repo / "runtime" / "xc2_rt.lib"
+        rtlib.write_bytes(b"lib")
+        (repo / "runtime" / "xc2_rt.dll").write_bytes(b"dll")
+
+        src = install / "build" / "lift" / "main" / "c_0001.cpp"
+        src.parent.mkdir(parents=True)
+        src.write_text("// stub\n", encoding="utf-8")
+        obj = install / "build" / "obj-zig" / "main" / "c_0001.o"
+        obj.parent.mkdir(parents=True)
+        obj.write_bytes(b"obj")
+
+        ran = []
+
+        class FakeRunner:
+            dry = False
+
+            def step(self, name): return 0.0
+            def log(self, msg): pass
+            def note_progress(self, msg, pct=None): pass
+            def run(self, argv):
+                ran.append(argv)
+                return 0
+            def end_step(self, name, started, ok, note=""):
+                return ok
+
+        ok = self.setup.step_link_package(FakeRunner(), repo, install, base / "zig.exe", rtlib, jobs=1)
+        self.assertTrue(ok)
+        rsp = install / "build" / "obj-zig" / "objects.rsp"
+        self.assertTrue(rsp.is_file())
+        content = rsp.read_text(encoding="utf-8")
+        self.assertIn(str(obj), content)
+        self.assertEqual(len(ran), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

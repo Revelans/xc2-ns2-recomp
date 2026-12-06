@@ -650,6 +650,128 @@ void test_after_battle_restores_who_started_it() {
     EXPECT_TRUE(!a.act);
 }
 
+void test_blade_cycle_rex_mythra_active() {
+    BladeCycleInput in{};
+    in.driver_id = kDriverRexId;
+    in.raw_blades[0] = kBladePyraId;
+    in.raw_blades[1] = 1011u;
+    in.raw_blades[2] = 1197u;
+    in.cur_leader_type = kLeaderTypeDriver;
+    in.cur_leader_id = 0u;
+    in.next = true;
+    in.mythra_active = true;
+
+    // Driver -> Mythra (1002 at slot 3) -> 1011 (slot 1) -> 1197 (slot 2) -> Driver.
+    BladeCyclePlan p = plan_blade_cycle(in);
+    EXPECT_TRUE(p.valid);
+    EXPECT_EQ(p.next_leader_type, kLeaderTypeBlade);
+    EXPECT_EQ(p.next_leader_id, kBladeMythraId);
+    EXPECT_EQ(p.next_active_blade_idx, kMythraBladeSlot);
+    EXPECT_TRUE(p.update_active_blade_slot);
+
+    in.cur_leader_type = kLeaderTypeBlade;
+    in.cur_leader_id = kBladeMythraId;
+    p = plan_blade_cycle(in);
+    EXPECT_TRUE(p.valid);
+    EXPECT_EQ(p.next_leader_type, kLeaderTypeBlade);
+    EXPECT_EQ(p.next_leader_id, 1011u);
+    EXPECT_EQ(p.next_active_blade_idx, 1u);
+
+    in.cur_leader_id = 1011u;
+    p = plan_blade_cycle(in);
+    EXPECT_TRUE(p.valid);
+    EXPECT_EQ(p.next_leader_type, kLeaderTypeBlade);
+    EXPECT_EQ(p.next_leader_id, 1197u);
+    EXPECT_EQ(p.next_active_blade_idx, 2u);
+
+    in.cur_leader_id = 1197u;
+    p = plan_blade_cycle(in);
+    EXPECT_TRUE(p.valid);
+    EXPECT_EQ(p.next_leader_type, kLeaderTypeDriver);
+    EXPECT_EQ(p.next_leader_id, 0u);
+
+    // Reverse from 1011 -> Mythra (1002 at slot 3), and reverse from Mythra -> Driver.
+    in.next = false;
+    in.cur_leader_id = 1011u;
+    p = plan_blade_cycle(in);
+    EXPECT_TRUE(p.valid);
+    EXPECT_EQ(p.next_leader_type, kLeaderTypeBlade);
+    EXPECT_EQ(p.next_leader_id, kBladeMythraId);
+    EXPECT_EQ(p.next_active_blade_idx, kMythraBladeSlot);
+
+    in.cur_leader_id = kBladeMythraId;
+    p = plan_blade_cycle(in);
+    EXPECT_TRUE(p.valid);
+    EXPECT_EQ(p.next_leader_type, kLeaderTypeDriver);
+    EXPECT_EQ(p.next_leader_id, 0u);
+
+    // LB diamond preview shows Mythra (1002) on North from Driver, and 1011 / Driver when Mythra is leading.
+    const uint16_t drv_ids[3] = {kDriverRexId, kDriverNiaId, 4u};
+    in.cur_leader_type = kLeaderTypeDriver;
+    in.cur_leader_id = 0u;
+    SwitchHudPreview hud = compute_field_switch_hud(true, false, true, 3, drv_ids, in);
+    EXPECT_TRUE(hud.active);
+    EXPECT_EQ(hud.north_id, kBladeMythraId);
+    EXPECT_EQ(hud.south_id, 1197u);
+
+    in.cur_leader_type = kLeaderTypeBlade;
+    in.cur_leader_id = kBladeMythraId;
+    hud = compute_field_switch_hud(true, false, true, 3, drv_ids, in);
+    EXPECT_TRUE(hud.active);
+    EXPECT_EQ(hud.north_id, 1011u);
+    EXPECT_EQ(hud.south_id, kDriverRexId);
+
+    // Orphan guard: Mythra leading with Rex in slot 0 needs no repair.
+    LeaderSafetyInput safe{};
+    safe.drivers[0] = kDriverRexId;
+    safe.drivers[1] = kDriverNiaId;
+    safe.drivers[2] = 4u;
+    safe.active_count = 3;
+    const uint16_t rex_blades[3] = {kBladeMythraId, 1011u, 1197u};
+    const uint16_t nia_blades[3] = {kBladeDromarchId, 1038u, 1015u};
+    const uint16_t tora_blades[3] = {1005u, 0u, 0u};
+    std::memcpy(safe.raw_blades, rex_blades, sizeof(rex_blades));
+    std::memcpy(safe.slot_blades[0], rex_blades, sizeof(rex_blades));
+    std::memcpy(safe.slot_blades[1], nia_blades, sizeof(nia_blades));
+    std::memcpy(safe.slot_blades[2], tora_blades, sizeof(tora_blades));
+    safe.cur_leader_type = kLeaderTypeBlade;
+    safe.cur_leader_id = kBladeMythraId;
+    safe.mythra_active = true;
+    EXPECT_TRUE(!plan_leader_safety_repair(safe).needs_repair);
+
+    // Mythra leading after battle switch put Nia in slot 0 -> Rex back to front, blade_index = 3.
+    LeaderSafetyInput switched{};
+    switched.drivers[0] = kDriverNiaId;
+    switched.drivers[1] = kDriverRexId;
+    switched.drivers[2] = 4u;
+    switched.active_count = 3;
+    std::memcpy(switched.raw_blades, nia_blades, sizeof(nia_blades));
+    std::memcpy(switched.slot_blades[0], nia_blades, sizeof(nia_blades));
+    std::memcpy(switched.slot_blades[1], rex_blades, sizeof(rex_blades));
+    std::memcpy(switched.slot_blades[2], tora_blades, sizeof(tora_blades));
+    switched.cur_leader_type = kLeaderTypeBlade;
+    switched.cur_leader_id = kBladeMythraId;
+    switched.mythra_active = true;
+
+    LeaderSafetyPlan repair = plan_leader_safety_repair(switched);
+    EXPECT_TRUE(repair.needs_repair);
+    EXPECT_EQ(repair.lead_slot, 1);
+    EXPECT_TRUE(repair.keep_blade);
+    EXPECT_EQ(repair.blade_index, kMythraBladeSlot);
+
+    // Post-battle restore with Mythra leading before battle -> Rex back to front, blade_index = 3.
+    const PreBattleLeader pre = snapshot_leader(safe);
+    switched.cur_leader_type = kLeaderTypeDriver;
+    switched.cur_leader_id = 0u;
+    AfterBattlePlan after = plan_after_battle(pre, switched);
+    EXPECT_TRUE(after.act);
+    EXPECT_EQ(after.front_slot, 1);
+    EXPECT_EQ(after.leader_type, kLeaderTypeBlade);
+    EXPECT_EQ(after.leader_id, kBladeMythraId);
+    EXPECT_TRUE(after.set_blade_index);
+    EXPECT_EQ(after.blade_index, kMythraBladeSlot);
+}
+
 int main() {
     test_special_hud_bijection();
     test_select_next_alive_driver();
@@ -665,6 +787,7 @@ int main() {
     test_battle_switch_hud_preview();
     test_field_switch_hud_and_portraits();
     test_after_battle_restores_who_started_it();
+    test_blade_cycle_rex_mythra_active();
 
     if (g_failures != 0) {
         std::fprintf(stderr, "party_logic tests: %d failure(s)\n", g_failures);

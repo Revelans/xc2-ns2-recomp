@@ -448,6 +448,28 @@ void adec_flush(::Ctx* c) {
     if (resume_in) d->in_ready.signal();
     RET(0);
 }
+// An empty AudioFrame carrying the end flag, for a decoder with no picture left to hand out (caller holds the lock). The player
+// reads the end of every track before it calls a film finished, so the flag must land on a frame it has not read yet: a flag put
+// on a frame it already holds is a flag nobody sees. Returns false when every frame is still with the player; the caller then
+// keeps eos_pending, and the frame the player returns next is used (issue #179: the 2 s chapter-2 flashback never handed the
+// scene back because the audio end was marked on an already-acquired frame and the flag was forgotten).
+bool deliver_eos_frame(AudioDecoder& d) {
+    if (d.free_.empty()) return false;
+    const uint64_t f = d.free_.back();
+    d.free_.pop_back();
+    const uint64_t buf = rd64(f + kAfBuffer);
+    if (buf) {
+        wr64(buf + kBufFilled, 0);
+        wr64(buf + kBufTime, static_cast<uint64_t>(media_film_video_pts()));
+    }
+    wr8(f + 0x10, 1);
+    d.ready.push_back(f);
+    d.last_delivered = f;
+    d.eos_pending = false;
+    d.eos_sent = true;
+    return true;
+}
+
 // Moves decoded sound into free frames (caller holds the lock): PCM into the nn::movie::Buffer the AudioFrame carries, then the
 // output-ready event. A chunk larger than the frame's buffer is cut, which the player hears as a click but never as a stall.
 void deliver_sound(AudioDecoder& d) {
@@ -507,6 +529,12 @@ void deliver_sound(AudioDecoder& d) {
         d.eos_sent = true;
         any = true;
         NXLOG_I(kTag, "AudioDecoder: end of stream marked on the last audio frame");
+    }
+    // The end could not be marked above: the film ended while every frame was with the player. Now that one has come back, hand
+    // it out empty and flagged instead of leaving the track open (issue #179).
+    if (d.eos_pending && !last_frame && d.sound.empty() && deliver_eos_frame(d)) {
+        any = true;
+        NXLOG_I(kTag, "AudioDecoder: end of stream handed out on a returned frame");
     }
     if (any) signal_output_ready(d);
     constexpr size_t kSoundLowWater = 32;
@@ -652,6 +680,8 @@ void adec_acquire(::Ctx* c) {
         g_adec_acquire.fetch_add(1, std::memory_order_relaxed);
         adec_state_tick(d);
         if (d->ready.empty()) deliver_sound(*d);   // a frame may have come back since; the backlog goes into it
+        // A track whose film ended while every frame was with the player: the acquire itself can hand out the end now (issue #179).
+        if (d->ready.empty() && d->eos_pending && d->sound.empty() && deliver_eos_frame(*d)) signal_output_ready(*d);
         if (d->ready.empty()) {
             const uint64_t m = g_adec_miss.fetch_add(1, std::memory_order_relaxed);
             d->out_ready.clear();
@@ -794,26 +824,16 @@ void movie_adec_film_end() {
                 d->eos_sent = true;
                 to_signal.push_back(d);
                 NXLOG_I(kTag, "AudioDecoder: end of stream signaled on queued frame at the film's end (%zu chunk(s) dropped)", dropped);
-            } else if (!d->free_.empty()) {
-                const uint64_t f = d->free_.back();
-                d->free_.pop_back();
-                const uint64_t buf = rd64(f + kAfBuffer);
-                if (buf) {
-                    wr64(buf + kBufFilled, 0);
-                    wr64(buf + kBufTime, static_cast<uint64_t>(media_film_video_pts()));
-                }
-                wr8(f + 0x10, 1);
-                d->ready.push_back(f);
-                d->last_delivered = f;
-                d->eos_pending = false;
-                d->eos_sent = true;
+            } else if (deliver_eos_frame(*d)) {
                 to_signal.push_back(d);
                 NXLOG_I(kTag, "AudioDecoder: end of stream pushed as empty audio frame at the film's end (%zu chunk(s) dropped)", dropped);
             } else if (const uint64_t target = d->last_acquired ? d->last_acquired : d->last_delivered) {
+                // Every frame is still with the player, so the one it holds can still be re-read as the end - but it has already
+                // been read once, so that alone does not finish the track. Keep the end pending: the next frame the player returns
+                // is handed back empty and flagged, and the film can finish (issue #179).
                 wr8(target + 0x10, 1);
-                d->eos_pending = false;
-                d->eos_sent = true;
-                NXLOG_I(kTag, "AudioDecoder: end of stream marked on the last audio frame at the film's end (%zu chunk(s) dropped)", dropped);
+                d->eos_pending = true;
+                NXLOG_I(kTag, "AudioDecoder: end of stream pending on the frame the player holds at the film's end (%zu chunk(s) dropped)", dropped);
             } else {
                 d->eos_pending = true;
             }

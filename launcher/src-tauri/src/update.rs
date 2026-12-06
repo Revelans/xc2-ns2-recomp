@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Updates of the release package from inside the launcher: asks GitHub for the latest release, downloads its package for this
-//! platform (XC2-package-dist-*.zip) with curl (Windows' own curl.exe), checks it against the SHA-256 digest GitHub lists for
-//! the asset, unpacks it with tar (Windows' own tar.exe) and moves the new files over the install folder. Everything the old
+//! Updates of the release package from inside the launcher: asks GitHub for the latest release via `ureq`, downloads its
+//! package for this platform (`XC2-package-dist-*.zip` or `.tar.gz`), checks it against the SHA-256 digest GitHub lists for
+//! the asset, unpacks it (native pure-Rust ZIP on Windows/Proton; `tar` for `.tar.gz` on Linux) and moves the new files over
+//! the install folder. Everything the old
 //! package had is moved to update/old first and moved back if any step fails.
 //! The player's files (xc2_boot.exe, nxrt.ini, controls.ini, save/, shader_cache/, logs) are not in the zip and stay as they are.
 //! Afterwards `rebuild_needed` checks whether xc2_boot.exe is missing or the hook tables / stub sources changed.
@@ -29,9 +30,6 @@ const PACKAGE: (&str, &str, [&str; 4]) = (".zip", "Windows", ["xc2-launcher.exe"
 #[cfg(not(windows))]
 const PACKAGE: (&str, &str, [&str; 4]) =
     ("-linux-x64.tar.gz", "Linux", ["xc2-launcher.AppImage", "runtime/xc2_rt.dll", "engine/xc2_setup.py", "tools/python/bin/python3"]);
-const AGENT: &str = "xc2-launcher";
-const CURL: &str = if cfg!(windows) { "curl.exe" } else { "curl" };
-const TAR: &str = if cfg!(windows) { "tar.exe" } else { "tar" };
 /// The launcher's working folder inside the install folder: downloads, the unpacked package, the previous version's files.
 const WORK: &str = "update";
 
@@ -83,22 +81,6 @@ pub fn parse_version(s: &str) -> Option<(u64, u64, u64)> {
     let s = s.trim().trim_start_matches(['v', 'V']);
     let mut it = s.split('.').map(|p| p.chars().take_while(|c| c.is_ascii_digit()).collect::<String>().parse::<u64>().ok());
     Some((it.next()??, it.next().flatten().unwrap_or(0), it.next().flatten().unwrap_or(0)))
-}
-
-fn system_tool(name: &str) -> PathBuf {
-    if !cfg!(windows) {
-        return PathBuf::from(name.trim_end_matches(".exe")); // curl and tar from PATH
-    }
-    let root = std::env::var_os("SystemRoot").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
-    let p = root.join("System32").join(name);
-    if p.is_file() { p } else { PathBuf::from(name) }
-}
-
-fn curl() -> Command {
-    let mut c = Command::new(system_tool(CURL));
-    c.args(["--fail", "--location", "--silent", "--show-error", "--user-agent", AGENT]);
-    crate::setup::quiet(&mut c);
-    c
 }
 
 fn parse_release(v: &serde_json::Value) -> Release {
@@ -161,15 +143,22 @@ fn select_latest_release(v: &serde_json::Value) -> Result<Release, String> {
 /// zip is published) comes back with an empty asset: it can be shown, not installed.
 pub fn latest() -> Result<Release, String> {
     let url = format!("https://api.github.com/repos/{REPO}/releases?per_page=20");
-    let out = curl()
-        .args(["--retry", "2", "--retry-all-errors", "--max-time", "30", "--header", "Accept: application/vnd.github+json", &url])
-        .stdin(Stdio::null())
-        .output()
-        .map_err(|e| format!("cannot run {CURL}: {e}"))?;
-    if !out.status.success() {
-        return Err(format!("Could not reach GitHub: {}", String::from_utf8_lossy(&out.stderr).trim()));
+    let agent = crate::streamline::http_agent(Some(Duration::from_secs(30)));
+    let mut body = String::new();
+    for attempt in 0..3 {
+        match agent.get(&url).header("Accept", "application/vnd.github+json").call() {
+            Ok(mut resp) => {
+                body = resp.body_mut().read_to_string().map_err(|e| format!("Could not reach GitHub: {e}"))?;
+                break;
+            }
+            Err(e) if attempt < 2 => {
+                let _ = e;
+                std::thread::sleep(Duration::from_millis(500));
+            }
+            Err(e) => return Err(format!("Could not reach GitHub: {e}")),
+        }
     }
-    let v: serde_json::Value = serde_json::from_slice(&out.stdout).map_err(|e| format!("GitHub sent an unexpected answer: {e}"))?;
+    let v: serde_json::Value = serde_json::from_str(&body).map_err(|e| format!("GitHub sent an unexpected answer: {e}"))?;
     select_latest_release(&v)
 }
 
@@ -180,21 +169,6 @@ pub fn check(current: &str, package: bool) -> Result<Check, String> {
         None => matches!((parse_version(&rel.version), parse_version(current)), (Some(a), Some(b)) if a > b),
     };
     Ok(Check { current: current.to_string(), latest: Some(rel), newer, package })
-}
-
-fn sha256_file(path: &Path) -> Result<String, String> {
-    use sha2::{Digest, Sha256};
-    let mut f = fs::File::open(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
-    let mut h = Sha256::new();
-    let mut buf = vec![0u8; 1 << 20];
-    loop {
-        let n = f.read(&mut buf).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
-        if n == 0 {
-            break;
-        }
-        h.update(&buf[..n]);
-    }
-    Ok(h.finalize().iter().map(|b| format!("{b:02x}")).collect())
 }
 
 /// Runs one update: download, verify, unpack, install, check. `emit` gets every status change.
@@ -258,69 +232,38 @@ impl Run<'_> {
     fn download(&self, rel: &Release, work: &Path) -> Result<PathBuf, String> {
         let zip = work.join(&rel.asset_name);
         // a finished download of the same file from an earlier attempt
-        if zip.is_file() && fs::metadata(&zip).map(|m| m.len()).unwrap_or(0) == rel.size && sha256_file(&zip)? == rel.sha256 {
+        if zip.is_file() && fs::metadata(&zip).map(|m| m.len()).unwrap_or(0) == rel.size && crate::streamline::sha256_file(&zip)? == rel.sha256 {
             return Ok(zip);
         }
         let part = work.join(format!("{}.part", rel.asset_name));
         let _ = fs::remove_file(&zip);
-        let _ = fs::remove_file(&part);
-        let mut child = curl()
-            .args(["--retry", "3", "--speed-limit", "1024", "--speed-time", "60", "--output"])  // a stalled connection fails after a minute instead of hanging
-            .arg(&part)
-            .arg(&rel.asset_url)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .spawn()
-            .map_err(|e| format!("cannot run {CURL}: {e}"))?;
         let mb = |b: u64| b as f64 / (1024.0 * 1024.0);
-        let status = loop {
-            if let Some(s) = child.try_wait().map_err(|e| e.to_string())? {
-                break s;
-            }
-            if self.shared.cancel.load(Ordering::SeqCst) {
-                let _ = child.kill();
-                let _ = child.wait();
-                let _ = fs::remove_file(&part);
-                return Err("Update cancelled.".into());
-            }
-            let got = fs::metadata(&part).map(|m| m.len()).unwrap_or(0);
+        crate::streamline::download_verified(&rel.asset_url, &part, &zip, rel.size, &rel.sha256, &self.shared.cancel, |got| {
             self.set("download", got, rel.size, &format!("Downloading {} ({:.0} of {:.0} MiB)", rel.asset_name, mb(got), mb(rel.size)));
-            std::thread::sleep(Duration::from_millis(250));
-        };
-        if !status.success() {
-            let mut err = String::new();
-            if let Some(mut e) = child.stderr.take() {
-                let _ = e.read_to_string(&mut err);
-            }
-            let _ = fs::remove_file(&part);
-            return Err(format!("The download failed: {}", err.trim()));
-        }
+        })
+        .map_err(|e| if e == "Download cancelled." { "Update cancelled.".into() } else { e })?;
         self.set("verify", 0, 0, "Checking the download");
-        let got = sha256_file(&part)?;
-        if got != rel.sha256 {
-            let _ = fs::remove_file(&part);
-            return Err(format!("The download is damaged (SHA-256 {got}, expected {}). Try again.", rel.sha256));
-        }
-        fs::rename(&part, &zip).map_err(|e| format!("cannot rename {}: {e}", part.display()))?;
         Ok(zip)
     }
 
-    /// Unpacks the zip into `stage` and returns its package root (supporting both a flat zip root and a single top folder).
+    /// Unpacks the package into `stage` and returns its root (supporting both a flat root and a single top folder).
     fn unpack(&self, zip: &Path, stage: &Path) -> Result<PathBuf, String> {
         self.set("unpack", 0, 0, "Unpacking");
         if stage.exists() {
             fs::remove_dir_all(stage).map_err(|e| format!("cannot clear {}: {e}", stage.display()))?;
         }
-        fs::create_dir_all(stage).map_err(|e| format!("cannot create {}: {e}", stage.display()))?;
-        let mut c = Command::new(system_tool(TAR));
-        // -m: do not restore the file times. The files only need to be there; a zip with a time the file system cannot hold
-        // ("Can't restore time: Invalid argument", seen on some Windows setups) must not fail the whole update.
-        c.arg("-xmf").arg(zip).arg("-C").arg(stage);
-        crate::setup::quiet(&mut c);
-        let out = c.stdin(Stdio::null()).output().map_err(|e| format!("cannot run {TAR}: {e}"))?;
-        if !out.status.success() && !only_time_errors(&String::from_utf8_lossy(&out.stderr)) {
-            return Err(format!("Unpacking failed: {}", String::from_utf8_lossy(&out.stderr).trim()));
+        if zip.extension().is_some_and(|e| e.eq_ignore_ascii_case("zip")) {
+            crate::mod_import::extract_zip(zip, stage)?;
+        } else {
+            fs::create_dir_all(stage).map_err(|e| format!("cannot create {}: {e}", stage.display()))?;
+            let mut c = Command::new("tar");
+            // -m: do not restore file times that the target file system cannot hold.
+            c.arg("-xmf").arg(zip).arg("-C").arg(stage);
+            crate::setup::quiet(&mut c);
+            let out = c.stdin(Stdio::null()).output().map_err(|e| format!("cannot run tar: {e}"))?;
+            if !out.status.success() && !only_time_errors(&String::from_utf8_lossy(&out.stderr)) {
+                return Err(format!("Unpacking failed: {}", String::from_utf8_lossy(&out.stderr).trim()));
+            }
         }
         let top = if stage.join(PACKAGE.2[0]).is_file() {
             stage.to_path_buf()

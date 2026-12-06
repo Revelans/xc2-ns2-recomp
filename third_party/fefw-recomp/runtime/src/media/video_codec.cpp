@@ -696,13 +696,16 @@ bool media_film_range_hit(uint64_t addr, uint64_t size) {
 // Delivers signals the decoder workers owe (see g_signals_owed). Called from the SVC dispatcher with the calling guest thread's
 // context, which is the only place a guest event may be signalled.
 void media_drain_signals(::Ctx* c) {
-    if (!c || g_signals_owed.load(std::memory_order_relaxed) <= 0) return;
+    if (!c) return;
+    // Take the debt instead of sampling it and zeroing it at the end: a worker that fills a buffer during the scan bumps
+    // the count again, and the old store(0) threw that wake-up away - the fence then reads REACHED while the client waits
+    // on it (the ~35 s stall).
+    if (g_signals_owed.exchange(0, std::memory_order_acq_rel) <= 0) return;
     std::vector<std::shared_ptr<Decoder>> decs;
     {
         std::lock_guard<std::mutex> lk(g_reg_mu);
         for (auto& e : g_decoders) decs.push_back(e.second);
     }
-    bool any = false;
     for (auto& d : decs) {
         for (uint64_t evt : take_reached(d->id, 0)) {
             gcall(c, os().signal_event, evt);
@@ -710,7 +713,6 @@ void media_drain_signals(::Ctx* c) {
                 static std::atomic<uint32_t> n{0};
                 if (n.fetch_add(1, std::memory_order_relaxed) < 20) NXLOG_I("vcodec", "signal event %llx (decoder %u)", (unsigned long long)evt, d->id);
             }
-            any = true;
         }
         // The submission-ready event too: the client stops feeding packets when the decoder holds too many pictures and
         // waits for this, and a client that stops feeding also stops calling, so it has to be raised from another thread's
@@ -727,10 +729,8 @@ void media_drain_signals(::Ctx* c) {
         }
         if (signal) {
             gcall(c, os().signal_sysevent, reinterpret_cast<uint64_t>(d->submit_event));
-            any = true;
         }
     }
-    if (any) g_signals_owed.store(0, std::memory_order_relaxed);
 }
 
 namespace {
@@ -1254,9 +1254,19 @@ void flush_decoder(::Ctx* c) {
     auto d = dec_of(A(0));
     if (!d) { RET(0); return; }
     {
+        // Same lock order as finalize_decoder and decode_one: dec_mu serializes the codec context, then mu the queues.
+        // Closing dav1d/vpx while the worker runs dav1d_send_data crashed the process (the #52 class of bug, fixed in
+        // Finalize but not here).
+        std::lock_guard<std::mutex> dlk(d->dec_mu);
         std::lock_guard<std::mutex> lk(d->mu);
-        // Flush: decoded pictures are dropped; every registered buffer goes back to waiting for a picture (the release path
-        // bumps the generation, so an old fence handle does not read a stale image).
+        // Flush: decoded pictures and undecoded packets are dropped; every registered buffer goes back to waiting for a
+        // picture (the generation bump keeps an old fence from reading a stale image). The end-of-stream bookkeeping has
+        // to go with the stream: a latched eos_queued would swallow every later EOS and leave the player waiting out its
+        // ~35 s timeout, and a latched eos_pending would deliver an end that is not there.
+        d->pending.clear();
+        d->ready.clear();
+        d->eos_queued = false;
+        d->eos_pending = false;
         for (uint32_t i = 0; i < d->slot.size(); ++i) {
             Decoder::Slot& s = d->slot[i];
             if (!s.reg) continue;
@@ -1265,16 +1275,24 @@ void flush_decoder(::Ctx* c) {
             s.w = s.h = 0;
             s.ts = 0;
             s.eos = false;
-            if (d->pend.size() < 32) d->pend.push_back(i);
-            if (d->fifo.size() < 8) d->fifo.push_back(i);
         }
-        d->ready.clear();
+        // Rebuild both queues instead of appending to them: a buffer that is already waiting (registered, or released
+        // since) would otherwise appear twice, so one picture could be written into the same buffer twice and the client
+        // could acquire it twice.
+        d->pend.clear();
+        d->fifo.clear();
+        for (uint32_t i = 0; i < d->slot.size() && d->pend.size() < 32; ++i)
+            if (d->slot[i].reg) d->pend.push_back(i);
+        for (uint32_t i = 0; i < d->slot.size() && d->fifo.size() < 8; ++i)
+            if (d->slot[i].reg) d->fifo.push_back(i);
         vpx_close(*d);
 #if NXRT_HAVE_DAV1D
         av1_close(*d);   // the next packet after a flush starts at a key frame and carries the sequence header again
 #endif
+        if (d->ff) ffdec_flush(d->ff);   // the hardware pipeline keeps delayed pictures of the old stream
         d->want_submit_signal = true;
     }
+    d->cv.notify_all();
     if (g_log) NXLOG_I("vcodec", "decoder %u flushed", d->id);
     after_change(c, *d, true);
     RET(0);
@@ -1441,7 +1459,7 @@ void submit_packet(::Ctx* c, uint64_t dec, const uint8_t* data, size_t size, int
     if (!d) { RET(0); return; }
     if (d->t_first_packet.time_since_epoch().count() == 0) d->t_first_packet = std::chrono::steady_clock::now();
     s_packets++;
-    bool fences = false;
+    bool delivered = false;
     {
         std::unique_lock<std::mutex> lk(d->mu);
         // Never block: this runs on the player's own thread (the library submits from it), and waiting here froze the player
@@ -1485,7 +1503,7 @@ void submit_packet(::Ctx* c, uint64_t dec, const uint8_t* data, size_t size, int
         // service the player (the acquire-to-read gap was 48-69 ms with the copies at 1.1-1.7 ms, 2026-11-18). The worker decodes
         // ahead instead; this only wakes it.
         d->cv.notify_all();
-        assign(*d);
+        delivered = assign(*d);
         d->want_submit_signal = true;
         g_signals_owed.fetch_add(1, std::memory_order_relaxed);
     }
@@ -1493,7 +1511,9 @@ void submit_packet(::Ctx* c, uint64_t dec, const uint8_t* data, size_t size, int
     if (g_log || first_submits.fetch_add(1) < 3)
         NXLOG_I("vcodec", "decoder %u: submit %zu bytes pts %lld%s (%llu pictures so far)", d->id, size, (long long)pts, eos ? " eos" : "",
                 (unsigned long long)d->pictures);
-    after_change(c, *d, fences);
+    // A Submit can complete a fence (assign runs on this guest thread right above), and a fence completed here has to be
+    // signalled here too: the old "false" left it to the next unrelated SVC, which may never come at the end of a film.
+    after_change(c, *d, delivered);
     RET(0);
 }
 void submit(::Ctx* c) {   // (u64* out, dec, data, size, pts, eos): VP8 / VP9
@@ -1936,7 +1956,11 @@ bool install_video_codec_hle() {
         // 4 was the default and is enough for the 1080p films; the retail build's 4K AV1 openings want more, and above 8 a
     // single 3840x2160 frame stops splitting usefully. Half the cores, at least 4, at most 8.
     const int64_t def_threads = std::min<int64_t>(8, std::max<int64_t>(4, static_cast<int64_t>(std::thread::hardware_concurrency()) / 2));
-    g_threads = static_cast<int>(std::clamp<int64_t>(config_get_int("media", "video_decoder_threads", def_threads), 1, 16));
+    // 0 is documented as "half the cores", but config_get_int returns the explicit 0 rather than the default, and clamp
+    // alone turned it into a single thread - a 4K AV1 film then falls behind its own submissions and the queue fills.
+    int64_t want_threads = config_get_int("media", "video_decoder_threads", def_threads);
+    if (want_threads <= 0) want_threads = def_threads;
+    g_threads = static_cast<int>(std::clamp<int64_t>(want_threads, 1, 16));
     g_hwdec = config_get_bool("media", "hwdec", true);
     g_nvdec = config_get_bool("media", "hwdec_nvdec", false);
     // ffdec_prewarm() is deferred to worker_loop when the first movie decoder is created: running av_hwdevice_ctx_create(VULKAN)

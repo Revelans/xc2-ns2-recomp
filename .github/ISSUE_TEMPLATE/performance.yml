@@ -9,6 +9,9 @@ body:
         **请先确认已升级到最新版**（启动器 **关于 → 检查更新**）；**严禁上传或分享游戏文件、密钥及任何外部语音/字幕包或其下载链接。**
 
         The report zip carries the frame times, what grew during a slow frame, and whether a cutscene had just ended. Without it a stutter report can only be guessed at.
+
+        **Ultrawide (21:9 / 32:9) is experimental / best-effort** — a frame-rate report from a non-16:9 window
+        is still welcome, but the layout itself is not something we are fixing right now. PRs are welcome.
   - type: dropdown
     id: os
     attributes:
@@ -59,9 +62,13 @@ body:
   - type: input
     id: build
     attributes:
-      label: Build (optional)
-      description: The report zip already says it; fill this in if you know it.
-      placeholder: latest (e.g. v0.2.6)
+      label: Build (required)
+      description: |
+        The exact build you ran: the release tag plus the version line the launcher or the log prints
+        (About -> version, or the first lines of `play-*.log`).
+      placeholder: v0.3.5 (or 0.3.5-3-g80620fe)
+    validations:
+      required: true
   - type: textarea
     id: notes
     attributes:

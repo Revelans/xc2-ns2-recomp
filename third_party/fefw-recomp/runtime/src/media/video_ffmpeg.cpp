@@ -423,6 +423,16 @@ bool ffdec_decode(FfDec* d, const uint8_t* data, size_t size, int64_t pts, std::
     return true;
 }
 
+void ffdec_flush(FfDec* d) {
+    if (!d) return;
+    // The movie client may Flush and start a new stream on the same decoder (loop, seek, a stop/start). The hardware
+    // pipeline keeps its own delayed pictures and its failure latch; both belong to the old stream.
+    if (d->ctx) avcodec_flush_buffers(d->ctx);
+    d->failed = false;
+    if (d->frame) av_frame_unref(d->frame);
+    if (d->sw) av_frame_unref(d->sw);
+}
+
 void ffdec_destroy(FfDec* d) {
     if (!d) return;
     if (d->pkt) av_packet_free(&d->pkt);
@@ -440,6 +450,7 @@ const char* ffdec_hw_name() { return "none"; }
 bool ffdec_available(std::string* why) { if (why) *why = "built without FFmpeg"; return false; }
 FfDec* ffdec_create(int, std::string* why) { if (why) *why = "built without FFmpeg"; return nullptr; }
 bool ffdec_decode(FfDec*, const uint8_t*, size_t, int64_t, std::vector<FfDecPicture>*) { return false; }
+void ffdec_flush(FfDec*) {}
 void ffdec_destroy(FfDec*) {}
 }
 #endif

@@ -119,6 +119,54 @@ VkImageAspectFlags aspect_of(VkFormat f) {
     }
 }
 
+// ---- [gfx] vma_tex_pool --------------------------------------------------------------------------------------------
+// Streamed scenery textures are created and destroyed all through play (every area switch). Sub-allocated from the same
+// default pools as the render targets, the gaps they leave fragment the memory the targets need, and on a 6-8 GB card the
+// driver starts paging (metrist38/fefw-recomp #304). A dedicated pool of fixed 64 MiB blocks keeps that churn away from
+// the default pools. Only sampled-only images qualify: an attachment, storage or transient use makes an image part of a
+// frame, not scenery.
+bool is_stream_texture(const VkImageCreateInfo& ci) {
+    if (ci.samples != VK_SAMPLE_COUNT_1_BIT || ci.tiling != VK_IMAGE_TILING_OPTIMAL) return false;
+    if (!(ci.usage & VK_IMAGE_USAGE_SAMPLED_BIT)) return false;
+    // sparse and disjoint images bind their own memory: they are not sub-allocated from any pool
+    if (ci.flags & (VK_IMAGE_CREATE_SPARSE_BINDING_BIT | VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT | VK_IMAGE_CREATE_SPARSE_ALIASED_BIT |
+                    VK_IMAGE_CREATE_DISJOINT_BIT))
+        return false;
+    constexpr VkImageUsageFlags kStreamed =
+        VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+    return (ci.usage & ~kStreamed) == 0;
+}
+
+constexpr VkDeviceSize kStreamTextureBlock = 64ull << 20;
+
+// The pool's memory type comes from a representative streamed image, with device-local required: a pool allocates every
+// block from one type for its whole life. Null when the device has no such type (the caller keeps the default pools).
+VmaPool create_stream_tex_pool(VmaAllocator vma, uint32_t* memory_type) {
+    VkImageCreateInfo rep = {VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+    rep.imageType = VK_IMAGE_TYPE_2D;
+    rep.format = VK_FORMAT_R8G8B8A8_UNORM;
+    rep.extent = {1024, 1024, 1};
+    rep.mipLevels = 1;
+    rep.arrayLayers = 1;
+    rep.samples = VK_SAMPLE_COUNT_1_BIT;
+    rep.tiling = VK_IMAGE_TILING_OPTIMAL;
+    rep.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+    VmaAllocationCreateInfo ai = {};
+    ai.usage = VMA_MEMORY_USAGE_AUTO;
+    ai.requiredFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+    uint32_t type = 0;
+    if (vmaFindMemoryTypeIndexForImageInfo(vma, &rep, &ai, &type) != VK_SUCCESS) return VK_NULL_HANDLE;
+    VmaPoolCreateInfo pci = {};
+    pci.memoryTypeIndex = type;
+    pci.blockSize = kStreamTextureBlock;
+    pci.minBlockCount = 0;   // nothing is reserved until the first texture arrives
+    pci.maxBlockCount = 0;   // unlimited: the heap budget is the limit
+    VmaPool pool = VK_NULL_HANDLE;
+    if (vmaCreatePool(vma, &pci, &pool) != VK_SUCCESS) return VK_NULL_HANDLE;
+    if (memory_type) *memory_type = type;
+    return pool;
+}
+
 VKAPI_ATTR VkBool32 VKAPI_CALL debug_callback(VkDebugUtilsMessageSeverityFlagBitsEXT severity, VkDebugUtilsMessageTypeFlagsEXT type,
                                               const VkDebugUtilsMessengerCallbackDataEXT* data, void* user);
 
@@ -931,6 +979,18 @@ bool Device::init(const DeviceDesc& desc, std::string* error) {
     r = vmaCreateAllocator(&aci, &vma_);
     if (r != VK_SUCCESS) return fail("vmaCreateAllocator failed (" + std::to_string(r) + ")");
     register_vma_gauges(vma_, props_.deviceType);
+    if (config_get_bool("gfx", "vma_tex_pool", true)) {
+        uint32_t tex_type = 0;
+        stream_tex_pool_ = create_stream_tex_pool(vma_, &tex_type);
+        if (stream_tex_pool_)
+            NXLOG_I(kTag, "streaming texture pool: %llu MiB blocks in memory type %u for sampled-only images",
+                    static_cast<unsigned long long>(kStreamTextureBlock >> 20), tex_type);
+        else
+            NXLOG_W(kTag, "streaming texture pool: this device has no device-local memory type for a sampled-only image; "
+                          "streamed textures keep using the default pools");
+    } else {
+        NXLOG_I(kTag, "streaming texture pool: off ([gfx] vma_tex_pool)");
+    }
 
     VkCommandPoolCreateInfo cpi = {VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
     cpi.flags = VK_COMMAND_POOL_CREATE_TRANSIENT_BIT | VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
@@ -955,6 +1015,10 @@ Device::~Device() {
     }
     unregister_vma_gauges();   // before the allocator goes: the gauges read it (the registry lock makes this wait for a running read)
     extras::framegen_shutdown(this);
+    if (vma_ && stream_tex_pool_) {
+        vmaDestroyPool(vma_, stream_tex_pool_);   // the blocks go with it; every image has been destroyed by now
+        stream_tex_pool_ = nullptr;
+    }
     if (vma_) vmaDestroyAllocator(vma_);
     extras::streamline_shutdown();
     if (device_) vkDestroyDevice(device_, nullptr);
@@ -1103,10 +1167,20 @@ VkResult Device::create_image(const ImageDesc& d, Image* out, std::string* why) 
     ci.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
     VmaAllocationCreateInfo ai = {};
     ai.usage = VMA_MEMORY_USAGE_AUTO;
+    if (stream_tex_pool_ && is_stream_texture(ci)) ai.pool = stream_tex_pool_;
     Image img;
     VkImage handle = VK_NULL_HANDLE;
     VmaAllocation alloc = nullptr;
     VkResult r = vmaCreateImage(vma_, &ci, &ai, &handle, &alloc, nullptr);
+    if (r != VK_SUCCESS && ai.pool) {
+        // The dedicated pool is an optimisation and must never be why a texture fails: its memory type need not cover
+        // every image's requirements, and an image larger than one 64 MiB block does not fit it at all. Both cases fall
+        // back to the default pools instead.
+        NXLOG_D(kTag, "image '%s' (%ux%u, format %d) does not fit the streaming texture pool: using the default pools",
+                d.name ? d.name : "?", d.width, d.height, static_cast<int>(d.format));
+        ai.pool = nullptr;
+        r = vmaCreateImage(vma_, &ci, &ai, &handle, &alloc, nullptr);
+    }
     if (r != VK_SUCCESS) {
         if (why) *why = "vmaCreateImage failed (" + std::to_string(r) + ")";
         return r;
@@ -1414,6 +1488,17 @@ Device::MemoryStats Device::memory_stats() {
     m.allocations = st.total.statistics.allocationCount;
     m.blocks = st.total.statistics.blockCount;
     m.bytes = st.total.statistics.allocationBytes;
+    return m;
+}
+
+Device::MemoryStats Device::stream_texture_pool_stats() {
+    MemoryStats m;
+    if (!vma_ || !stream_tex_pool_) return m;
+    VmaStatistics st = {};
+    vmaGetPoolStatistics(vma_, stream_tex_pool_, &st);
+    m.allocations = st.allocationCount;
+    m.blocks = st.blockCount;
+    m.bytes = st.allocationBytes;
     return m;
 }
 

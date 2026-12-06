@@ -3,12 +3,11 @@
 
 use serde::Serialize;
 use std::fs;
-use std::io::Read;
+use std::io::{BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// NVIDIA-RTX/Streamline release v2.14.16 (2026-10-16): the SDK zip, as GitHub lists it.
 pub const VERSION: &str = "2.14.16";
@@ -94,15 +93,6 @@ pub fn dest(game_dir: &Path) -> PathBuf {
     game_dir.join("upscalers").join("streamline")
 }
 
-pub(crate) fn system_tool(name: &str) -> PathBuf {
-    if !cfg!(windows) {
-        return PathBuf::from(name.trim_end_matches(".exe")); // from PATH
-    }
-    let root = std::env::var_os("SystemRoot").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
-    let p = root.join("System32").join(name);
-    if p.is_file() { p } else { PathBuf::from(name) }
-}
-
 pub(crate) fn sha256_file(path: &Path) -> Result<String, String> {
     use sha2::{Digest, Sha256};
     let mut f = fs::File::open(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
@@ -118,44 +108,92 @@ pub(crate) fn sha256_file(path: &Path) -> Result<String, String> {
     Ok(h.finalize().iter().map(|b| format!("{b:02x}")).collect())
 }
 
-/// Downloads `url` to `dest_part` via system curl.exe, reporting live byte counts through `on_progress` and aborting cleanly on `cancel`.
+pub(crate) fn http_agent(timeout_global: Option<Duration>) -> ureq::Agent {
+    let tls = ureq::tls::TlsConfig::builder().provider(ureq::tls::TlsProvider::NativeTls).build();
+    let config = ureq::Agent::config_builder()
+        .tls_config(tls)
+        .timeout_connect(Some(Duration::from_secs(30)))
+        .timeout_recv_response(Some(Duration::from_secs(60)))
+        .timeout_per_read(Some(Duration::from_secs(60)))
+        .timeout_global(timeout_global)
+        .user_agent(AGENT)
+        .build();
+    ureq::Agent::new_with_config(config)
+}
+
+/// Downloads `url` to `dest_part` directly in Rust via `ureq`, reporting live byte counts through `on_progress` and aborting cleanly on `cancel`.
 pub(crate) fn download_verified<F>(url: &str, dest_part: &Path, dest_final: &Path, expected_size: u64, expected_sha256: &str, cancel: &AtomicBool, mut on_progress: F) -> Result<(), String>
 where
     F: FnMut(u64),
 {
-    let _ = fs::remove_file(dest_part);
-    let mut c = Command::new(system_tool("curl.exe"));
-    c.args(["--fail", "--location", "--silent", "--show-error", "--user-agent", AGENT]);
-    c.args(["--retry", "3", "--speed-limit", "1024", "--speed-time", "60", "--output"]);
-    c.arg(dest_part).arg(url);
-    crate::setup::quiet(&mut c);
-    let mut child = c.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped()).spawn().map_err(|e| format!("cannot run curl.exe: {e}"))?;
-    let status = loop {
-        if let Some(s) = child.try_wait().map_err(|e| e.to_string())? {
-            break s;
-        }
+    let agent = http_agent(None);
+
+    for attempt in 0..4 {
+        let _ = fs::remove_file(dest_part);
         if cancel.load(Ordering::SeqCst) {
-            let _ = child.kill();
-            let _ = child.wait();
             return Err("Download cancelled.".into());
         }
-        let got = fs::metadata(dest_part).map(|m| m.len()).unwrap_or(0);
-        on_progress(got);
-        std::thread::sleep(Duration::from_millis(250));
-    };
-    if !status.success() {
-        let mut err = String::new();
-        if let Some(mut e) = child.stderr.take() {
-            let _ = e.read_to_string(&mut err);
+        let mut resp = match agent.get(url).call() {
+            Ok(r) => r,
+            Err(e) => {
+                let retry = matches!(e, ureq::Error::StatusCode(408 | 429 | 500..=599) | ureq::Error::Io(_) | ureq::Error::Timeout(_) | ureq::Error::Protocol(_));
+                if !retry || attempt == 3 {
+                    return Err(format!("The download failed: {e}"));
+                }
+                std::thread::sleep(Duration::from_millis(500));
+                continue;
+            }
+        };
+        let mut writer = BufWriter::new(fs::File::create(dest_part).map_err(|e| format!("cannot create {}: {e}", dest_part.display()))?);
+        let mut reader = resp.body_mut().as_reader();
+        let (mut buf, mut got, mut last_emit, mut read_err) = ([0u8; 64 * 1024], 0u64, Instant::now(), None);
+        loop {
+            if cancel.load(Ordering::SeqCst) {
+                drop(writer);
+                let _ = fs::remove_file(dest_part);
+                return Err("Download cancelled.".into());
+            }
+            match reader.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    writer.write_all(&buf[..n]).map_err(|e| {
+                        let _ = fs::remove_file(dest_part);
+                        format!("cannot write {}: {e}", dest_part.display())
+                    })?;
+                    got += n as u64;
+                    if last_emit.elapsed() >= Duration::from_millis(150) {
+                        on_progress(got);
+                        last_emit = Instant::now();
+                    }
+                }
+                Err(e) => {
+                    read_err = Some(format!("The download failed: {e}"));
+                    break;
+                }
+            }
         }
-        return Err(format!("The download failed: {}", err.trim()));
+        if let Some(err) = read_err {
+            drop(writer);
+            let _ = fs::remove_file(dest_part);
+            if attempt == 3 {
+                return Err(err);
+            }
+            std::thread::sleep(Duration::from_millis(500));
+            continue;
+        }
+        writer.flush().map_err(|e| format!("cannot flush {}: {e}", dest_part.display()))?;
+        on_progress(got);
+        break;
     }
+
     let size = fs::metadata(dest_part).map(|m| m.len()).unwrap_or(0);
-    if size != expected_size {
+    if expected_size > 0 && size != expected_size {
+        let _ = fs::remove_file(dest_part);
         return Err(format!("The download has {size} bytes, expected {expected_size}. Try again."));
     }
     let got = sha256_file(dest_part)?;
     if got != expected_sha256 {
+        let _ = fs::remove_file(dest_part);
         return Err(format!("The download is damaged (SHA-256 {got}, expected {expected_sha256}). Try again."));
     }
     fs::rename(dest_part, dest_final).map_err(|e| format!("cannot rename {}: {e}", dest_part.display()))?;
@@ -221,22 +259,10 @@ impl Run<'_> {
     /// Unpacks only FILES from the zip into `stage`.
     fn unpack(&self, zip: &Path, stage: &Path) -> Result<(), String> {
         self.set("unpack", 0, 0, "Unpacking");
-        fs::create_dir_all(stage).map_err(|e| format!("cannot create {}: {e}", stage.display()))?;
-        // Windows' tar (bsdtar) reads zips; GNU tar on Linux does not, unzip does. Only the files the game needs are taken.
-        let mut c = if cfg!(windows) {
-            let mut c = Command::new(system_tool("tar.exe"));
-            c.arg("-xmf").arg(zip).arg("-C").arg(stage).args(FILES);   // -m: no file times (one the file system cannot hold must not fail it)
-            c
-        } else {
-            let mut c = Command::new("unzip");
-            c.arg("-o").arg("-q").arg(zip).args(FILES).arg("-d").arg(stage);
-            c
-        };
-        crate::setup::quiet(&mut c);
-        let out = c.stdin(Stdio::null()).output().map_err(|e| format!("cannot unpack (tar.exe / unzip): {e}"))?;
+        crate::mod_import::extract_zip_entries(zip, stage, Some(&FILES))?;
         for f in FILES {
             if !stage.join(f).is_file() {
-                return Err(format!("Unpacking failed ({f} is missing): {}", String::from_utf8_lossy(&out.stderr).trim()));
+                return Err(format!("Unpacking failed ({f} is missing)."));
             }
         }
         Ok(())
@@ -246,6 +272,24 @@ impl Run<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use sha2::{Digest, Sha256};
+    use std::io::Write;
+    use std::net::TcpListener;
+
+    fn serve_once(status: &str, body: Vec<u8>) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let status = status.to_string();
+        std::thread::spawn(move || {
+            if let Ok((mut s, _)) = listener.accept() {
+                let _ = s.read(&mut [0u8; 512]);
+                let head = format!("HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+                let _ = s.write_all(head.as_bytes()).and_then(|_| s.write_all(&body));
+            }
+        });
+        format!("http://{addr}/asset")
+    }
+
     #[test]
     fn manifest_uses_official_url_and_sha256() {
         let m = manifest();
@@ -254,5 +298,28 @@ mod tests {
         assert_eq!(m.assets[0].size, m.total_bytes);
         assert_eq!(m.assets[0].sha256.len(), 64);
         assert!(m.assets[0].sha256.chars().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()));
+    }
+
+    #[test]
+    fn download_verified_checks_progress_errors_and_cancel() {
+        let dir = std::env::temp_dir().join(format!("xc2-dl-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let (part, out, cancel) = (dir.join("a.part"), dir.join("a.bin"), AtomicBool::new(false));
+        assert_eq!(http_agent(None).config().tls_config().provider(), ureq::tls::TlsProvider::NativeTls);
+        let payload = b"hello-streamline".to_vec();
+        let hex: String = Sha256::digest(&payload).iter().map(|b| format!("{b:02x}")).collect();
+
+        let mut seen = Vec::new();
+        download_verified(&serve_once("200 OK", payload.clone()), &part, &out, payload.len() as u64, &hex, &cancel, |n| seen.push(n)).unwrap();
+        assert_eq!(fs::read(&out).unwrap(), payload);
+        assert_eq!(seen.last().copied(), Some(payload.len() as u64));
+
+        assert!(download_verified(&serve_once("200 OK", payload.clone()), &part, &out, 999, &hex, &cancel, |_| {}).unwrap_err().contains("expected 999"));
+        assert!(download_verified(&serve_once("200 OK", payload.clone()), &part, &out, payload.len() as u64, &"0".repeat(64), &cancel, |_| {}).unwrap_err().contains("damaged"));
+        assert!(download_verified(&serve_once("404 Not Found", b"no".to_vec()), &part, &out, 2, &"0".repeat(64), &cancel, |_| {}).unwrap_err().contains("404"));
+        cancel.store(true, Ordering::SeqCst);
+        assert_eq!(download_verified("http://127.0.0.1:1/x", &part, &out, 1, &"0".repeat(64), &cancel, |_| {}).unwrap_err(), "Download cancelled.");
+        let _ = fs::remove_dir_all(&dir);
     }
 }
