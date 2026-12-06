@@ -1987,23 +1987,23 @@ static void arm_csm_shadow_hooks_301(uint64_t main_base) {
     nxrt::hook_add_inline(main_base + 0x8461f8ull, [](::Ctx* c, uint64_t, void*) { csm_scale_bias(c, 1.2e-4f); });
     nxrt::hook_add_inline(main_base + 0x8462ccull, [](::Ctx* c, uint64_t, void*) { csm_scale_bias(c, 5.0e-4f); });
 
-    // SunShadowMask pass (0x7100841b30): keep gDistAlpha[0] (character/dynamic shadow fade) in lockstep with DIRSHW_FARMAX
+    // SunShadowMask pass (0x7100841b30): keep gDistAlpha[0] (character/dynamic shadow fade) in lockstep with csm_char_dist
     nxrt::hook_add_inline(main_base + 0x8422b8ull, [](::Ctx* c, uint64_t, void*) {
         if (!c || !c->x[2]) return;
         const auto cfg = nxrt::extras::pbr_lighting_live();
         if (!cfg.csm_enable) return;
-        const float ds = std::clamp(cfg.csm_dist_scale, 1.0f, 2.5f);
-        if (std::fabs(ds - 1.0f) <= 1e-4f) return;
+        const float char_scale = std::clamp(cfg.csm_char_dist, 10.0f, 100.0f) / 100.0f;
+        if (std::fabs(char_scale - 1.0f) <= 1e-4f) return;
         const uint64_t buf = c->x[2];
         if (!nxrt::mem::is_mapped(buf, 16)) return;
         float vals[4];
         std::memcpy(vals, reinterpret_cast<const void*>(buf), sizeof vals);
-        vals[0] *= ds;
-        vals[1] *= ds;
+        vals[0] *= char_scale;
+        vals[1] *= char_scale;
         std::memcpy(reinterpret_cast<void*>(buf), vals, sizeof vals);
     });
 
-    // DrPixlShadowObjDir::update (0x7100861230): live-resize character/dynamic shadow RT + scale DIRSHW_FARMAX (100m) + bias
+    // DrPixlShadowObjDir::update (0x7100861230): live-resize character/dynamic shadow RT + focus DIRSHW_FARMAX (100m -> csm_char_dist) + bias
     nxrt::hook_add_inline(main_base + 0x861448ull, [](::Ctx* c, uint64_t, void*) {
         if (!c) return;
         const auto cfg = nxrt::extras::pbr_lighting_live();
@@ -2016,12 +2016,13 @@ static void arm_csm_shadow_hooks_301(uint64_t main_base) {
             }
             return;
         }
-        const float ds = std::clamp(cfg.csm_dist_scale, 1.0f, 2.5f);
+        const float char_dist = std::clamp(cfg.csm_char_dist, 10.0f, 100.0f);
+        const float char_scale = char_dist / 100.0f;
         const float rs = std::clamp(cfg.csm_res_scale, 1.0f, 4.0f);
         const float bs = std::clamp(cfg.csm_depth_bias, 0.25f, 3.0f);
-        c->v[3].f[0] *= ds;
+        c->v[3].f[0] = char_dist;
         if (obj && nxrt::mem::is_mapped(obj + 372ull, 4)) {
-            const float new_bias = (std::max)(2.5e-5f, 1.0e-4f * (ds / rs) * bs);
+            const float new_bias = (std::max)(1.5e-5f, 1.0e-4f * (char_scale / rs) * bs);
             std::memcpy(reinterpret_cast<void*>(obj + 372ull), &new_bias, 4);
         }
     });

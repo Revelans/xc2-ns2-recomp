@@ -217,6 +217,7 @@ struct PbrLightingLive {
     float csm_dist_scale = 1.5f;
     float csm_depth_bias = 1.0f;
     float csm_normal_bias = 1.25f;
+    float csm_char_dist = 25.0f;
     bool relink_mode = false;
     float relink_ao_tint = 0.65f;
     float relink_shadow_tint = 0.45f;

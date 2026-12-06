@@ -435,12 +435,20 @@ void main() {
     vec3 ldir = normalize(pc.light_dir_vs.xyz);
     if (pc.params.w > 0.5) {
         vec4 sp = texelFetch(u_sky_probe, ivec2(3, 0), 0);
+        vec3 virtual_vs = normalize(vec3(0.28, 0.86, 0.42));
         if (sp.w > 0.15 && length(sp.xyz) > 0.5) {
             vec3 sun_ws = normalize(sp.xyz);
             vec3 auto_vs = (pc.v_row0.w > 0.5)
                 ? vec3(dot(pc.v_row0.xyz, sun_ws), dot(pc.v_row1.xyz, sun_ws), dot(pc.v_row2.xyz, sun_ws))
                 : sun_ws;
-            if (length(auto_vs) > 0.5) ldir = normalize(auto_vs);
+            if (length(auto_vs) > 0.5) {
+                float sun_w = smoothstep(0.15, 0.28, sp.w);
+                ldir = normalize(mix(virtual_vs, normalize(auto_vs), sun_w));
+            } else {
+                ldir = virtual_vs;
+            }
+        } else {
+            ldir = virtual_vs;
         }
     }
 
@@ -450,7 +458,7 @@ void main() {
         return;
     }
 
-    vec3 ray_start = uv_to_view(uv, center_z) + normal_vs * (0.015 * clamp(center_z * 0.1, 0.2, 4.0));
+    vec3 ray_start = uv_to_view(uv, center_z) + normal_vs * (0.012 * clamp(center_z * 0.1, 0.2, 3.5));
     vec2 end_uv = view_to_uv(ray_start + ldir * max(center_z * 0.25, 0.5));
     vec2 screen_delta = end_uv - uv;
     float screen_len = length(screen_delta);
@@ -459,8 +467,8 @@ void main() {
         return;
     }
 
-    float world_ray_len = clamp(pc.light_dir_vs.w * center_z * 1.5, 0.15, 12.0);
-    const int kSteps = 16;
+    float world_ray_len = clamp(pc.light_dir_vs.w * center_z * 1.35, 0.12, 8.0);
+    const int kSteps = 24;
     float jitter = ign(vec2(hp), 0.0);
     float max_occ = 0.0;
     float base_thick = max(pc.params.x, 0.02);
@@ -476,10 +484,10 @@ void main() {
 
         float scene_dist = textureLod(u_lin_depth, suv, 0.0).r;
         float depth_diff = ray_dist - scene_dist;
-        float thickness = base_thick * (0.35 + 0.07 * ray_dist);
-        if (depth_diff > 0.008 && depth_diff < thickness) {
+        float thickness = base_thick * (0.25 + 0.055 * ray_dist);
+        if (depth_diff > 0.006 && depth_diff < thickness) {
             float edge = 1.0 - smoothstep(0.85, 1.0, t);
-            float soft = smoothstep(0.008, 0.04, depth_diff) * (1.0 - smoothstep(thickness * 0.6, thickness, depth_diff));
+            float soft = smoothstep(0.006, 0.032, depth_diff) * (1.0 - smoothstep(thickness * 0.6, thickness, depth_diff));
             max_occ = max(max_occ, soft * edge);
         }
     }
