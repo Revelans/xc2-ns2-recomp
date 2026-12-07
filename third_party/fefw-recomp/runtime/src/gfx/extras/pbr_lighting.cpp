@@ -208,8 +208,9 @@ struct CompUbo {
     float cfg8[4];
     float cfg9[4];
     float cfg10[4];
+    float cfg11[4];
 };
-static_assert(sizeof(CompUbo) == 608);
+static_assert(sizeof(CompUbo) == 624);
 
 // ---- Vulkan resource management ----------------------------------------------------------------------------------------------------
 struct TrackedTex {
@@ -227,7 +228,8 @@ struct TargetEntry {
     VkFormat col_fmt = VK_FORMAT_UNDEFINED;
     VkFormat etc_fmt = VK_FORMAT_UNDEFINED;
     VkFormat nom_fmt = VK_FORMAT_UNDEFINED;
-    TrackedTex gbuf_col, gbuf_etc, gbuf_nom;
+    TrackedTex gbuf_col, gbuf_etc, gbuf_nom, gbuf_vel;
+    bool gbuf_vel_valid = false;
     TrackedTex lin_depth, shadow_raw, shadow_raw_full, shadow_mask, shadow_mask_raw;
     bool shadow_mask_valid = false;
     TrackedTex radiance_half, lin_depth_half[2];
@@ -243,6 +245,8 @@ struct TargetEntry {
         gbuf_col.destroy(dev);
         gbuf_etc.destroy(dev);
         gbuf_nom.destroy(dev);
+        gbuf_vel.destroy(dev);
+        gbuf_vel_valid = false;
         lin_depth.destroy(dev);
         shadow_raw.destroy(dev);
         shadow_raw_full.destroy(dev);
@@ -577,7 +581,7 @@ bool ensure_init(gfx::Device* dev) {
         !make_pipe_obj(*dev, s.pool, 4, 1, 0, sizeof(SsgiPush), kPbrSsgiCs, sizeof(kPbrSsgiCs), s.p_ssgi) ||
         !make_pipe_obj(*dev, s.pool, 4, 1, 1, sizeof(ContactShadowsPush), kPbrContactShadowsCs, sizeof(kPbrContactShadowsCs), s.p_cs) ||
         !make_pipe_obj(*dev, s.pool, 4, 1, 0, sizeof(SsrPush), kPbrSsrCs, sizeof(kPbrSsrCs), s.p_ssr) ||
-        !make_pipe_obj(*dev, s.pool, 6, 2, 0, sizeof(TemporalPush), kPbrTemporalDenoiseCs, sizeof(kPbrTemporalDenoiseCs), s.p_temp) ||
+        !make_pipe_obj(*dev, s.pool, 7, 2, 0, sizeof(TemporalPush), kPbrTemporalDenoiseCs, sizeof(kPbrTemporalDenoiseCs), s.p_temp) ||
         !make_pipe_obj(*dev, s.pool, 3, 1, 0, sizeof(ShadowFilterPush), kPbrShadowFilterCs, sizeof(kPbrShadowFilterCs), s.p_shadow_filter) ||
         !make_pipe_obj(*dev, s.pool, 10, 1, 1, 0, kPbrCompositeCs, sizeof(kPbrCompositeCs), s.p_comp)) {
         NXLOG_E(kTag, "pipeline creation failed");
@@ -641,6 +645,7 @@ TargetEntry* get_or_create_entry(gfx::Device& dev, uint32_t w, uint32_t h,
     if (!mk(e.gbuf_col, w, h, col_fmt, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, "pbr_gbuf_col") ||
         !mk(e.gbuf_etc, w, h, etc_fmt, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, "pbr_gbuf_etc") ||
         !mk(e.gbuf_nom, w, h, nom_fmt, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, "pbr_gbuf_nom") ||
+        !mk(e.gbuf_vel, w, h, VK_FORMAT_R16G16_SFLOAT, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, "pbr_gbuf_vel") ||
         !mk(e.lin_depth, w, h, VK_FORMAT_R32_SFLOAT, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT, "pbr_lin_depth") ||
         !mk(e.shadow_raw, hw, hh, VK_FORMAT_R16_SFLOAT, half_rw, "pbr_shadow_raw") ||
         !mk(e.shadow_raw_full, w, h, VK_FORMAT_R16_SFLOAT, half_rw, "pbr_shadow_raw_full") ||
@@ -875,7 +880,8 @@ void pbr_capture_gbuffer(void* gfx_device, VkCommandBuffer cb,
                          VkImage etc, VkFormat etc_fmt,
                          VkImage nom, VkFormat nom_fmt,
                          VkImageView depth_view, VkImageLayout depth_layout,
-                         VkExtent2D extent, int depth_mode) {
+                         VkExtent2D extent, int depth_mode,
+                         VkImage vel, VkFormat vel_fmt) {
     auto* dev = static_cast<gfx::Device*>(gfx_device);
     if (!ensure_init(dev) || !cb || !col || !etc || !nom || !depth_view || extent.width < 16 || extent.height < 16) {
         pbr_note_diag_skip("capture_bad_args");
@@ -920,6 +926,22 @@ void pbr_capture_gbuffer(void* gfx_device, VkCommandBuffer cb,
     transition_tex(cb, e->gbuf_nom, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
                    VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
                    VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+
+    if (vel && vel_fmt == VK_FORMAT_R16G16_SFLOAT) {
+        transition_tex(cb, e->gbuf_vel, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                       VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT,
+                       VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
+        vkCmdCopyImage(cb, vel, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, e->gbuf_vel.img.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
+        transition_tex(cb, e->gbuf_vel, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                       VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                       VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+        e->gbuf_vel_valid = true;
+    } else {
+        e->gbuf_vel_valid = false;
+        if (e->gbuf_vel.layout == VK_IMAGE_LAYOUT_UNDEFINED) {
+            clear_tex_ro(cb, e->gbuf_vel, 0.0f, 0.0f, 0.0f, 0.0f);
+        }
+    }
 
     transition_tex(cb, e->lin_depth, VK_IMAGE_LAYOUT_GENERAL,
                    VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, 0,
@@ -1247,9 +1269,14 @@ VkImageView pbr_evaluate(void* gfx_device, VkCommandBuffer cb,
     const float moon_eff = (cfg.moon_enable && outdoor_night) ? std::clamp(cfg.moon_strength, 0.0f, 2.0f) : 0.0f;
     ubo.cfg9[3] = moon_eff;
     ubo.cfg10[0] = std::clamp(cfg.relink_char_light_couple, 0.0f, 1.5f);
-    ubo.cfg10[1] = 0.0f;
-    ubo.cfg10[2] = 0.0f;
-    ubo.cfg10[3] = 0.0f;
+    const bool wd_on = cfg.world_detail_enable;
+    ubo.cfg10[1] = wd_on ? std::clamp(cfg.macro_variation, 0.0f, 1.5f) : 0.0f;
+    ubo.cfg10[2] = wd_on ? std::clamp(cfg.micro_normal_strength, 0.0f, 1.5f) : 0.0f;
+    ubo.cfg10[3] = wd_on ? std::clamp(cfg.delight_strength, 0.0f, 1.0f) : 0.0f;
+    ubo.cfg11[0] = (wd_on && cfg.atmo_enable) ? std::clamp(cfg.atmo_height_fog, 0.0f, 2.0f) : 0.0f;
+    ubo.cfg11[1] = wd_on ? std::clamp(cfg.crystal_refract_strength, 0.0f, 1.5f) : 0.0f;
+    ubo.cfg11[2] = 0.0f;
+    ubo.cfg11[3] = 0.0f;
 
     const uint32_t cslot = s.p_comp.next;
     s.p_comp.next = (s.p_comp.next + 1) % PipeObj::kRing;
@@ -1367,6 +1394,7 @@ VkImageView pbr_evaluate(void* gfx_device, VkCommandBuffer cb,
         pc.params1[0] = do_ssgi_bounce ? 1.0f : 0.0f;
         pc.params1[1] = 2.4f;
         pc.params1[2] = 0.0f;
+        pc.params1[3] = (do_ssgi_bounce && wd_on) ? std::clamp(cfg.ssgi_emissive_boost, 0.0f, 2.5f) : 0.0f;
 
         VkDescriptorSet set = s.p_ssgi.sets[s.p_ssgi.next];
         s.p_ssgi.next = (s.p_ssgi.next + 1) % PipeObj::kRing;
@@ -1588,10 +1616,13 @@ VkImageView pbr_evaluate(void* gfx_device, VkCommandBuffer cb,
             pc.c2p_row1[c] = static_cast<float>(c2p.at(1, c));
             pc.c2p_row2[c] = static_cast<float>(c2p.at(2, c));
         }
+        if (e->gbuf_vel.layout == VK_IMAGE_LAYOUT_UNDEFINED) {
+            clear_tex_ro(cb, e->gbuf_vel, 0.0f, 0.0f, 0.0f, 0.0f);
+        }
         pc.params[0] = 0.12f;
         pc.params[1] = reset_history ? 1.0f : 0.0f;
         pc.params[2] = 0.08f;
-        pc.params[3] = cfg.temporal_denoise ? 1.0f : 0.0f;
+        pc.params[3] = !cfg.temporal_denoise ? 0.0f : ((cfg.temporal_motion_vectors && e->gbuf_vel_valid) ? 2.0f : 1.0f);
 
         VkDescriptorSet set = s.p_temp.sets[s.p_temp.next];
         s.p_temp.next = (s.p_temp.next + 1) % PipeObj::kRing;
@@ -1602,6 +1633,7 @@ VkImageView pbr_evaluate(void* gfx_device, VkCommandBuffer cb,
             {s.linear, {e->gi_hist[prev_idx].img.view, e->gi_hist[prev_idx].layout}},
             {s.nearest, {e->ssr_raw.img.view, e->ssr_raw.layout}},
             {s.linear, {e->ssr_hist[prev_idx].img.view, e->ssr_hist[prev_idx].layout}},
+            {s.nearest, {e->gbuf_vel.img.view, e->gbuf_vel.layout}},
         }, {e->gi_hist[curr_idx].img.view, e->ssr_hist[curr_idx].img.view});
 
         vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, s.p_temp.pipe);

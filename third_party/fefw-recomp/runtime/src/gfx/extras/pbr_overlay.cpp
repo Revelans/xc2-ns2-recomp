@@ -160,6 +160,12 @@ PbrLightingLive clamped_pbr(PbrLightingLive s) {
     s.relink_foliage_sss = std::clamp(s.relink_foliage_sss, 0.0f, 1.5f);
     s.relink_black_lift = std::clamp(s.relink_black_lift, 0.0f, 0.01f);
     s.relink_char_light_couple = std::clamp(s.relink_char_light_couple, 0.0f, 1.5f);
+    s.macro_variation = std::clamp(s.macro_variation, 0.0f, 1.5f);
+    s.micro_normal_strength = std::clamp(s.micro_normal_strength, 0.0f, 1.5f);
+    s.delight_strength = std::clamp(s.delight_strength, 0.0f, 1.0f);
+    s.ssgi_emissive_boost = std::clamp(s.ssgi_emissive_boost, 0.0f, 2.5f);
+    s.atmo_height_fog = std::clamp(s.atmo_height_fog, 0.0f, 2.0f);
+    s.crystal_refract_strength = std::clamp(s.crystal_refract_strength, 0.0f, 1.5f);
     return s;
 }
 
@@ -192,6 +198,7 @@ bool read_preset_file(const std::filesystem::path& path, PbrLightingLive& out) {
     any |= parse_json_float(text, "ssgi_strength", tmp.ssgi_strength);
     any |= parse_json_float(text, "ssgi_saturation", tmp.ssgi_saturation);
     any |= parse_json_bool(text, "temporal_denoise", tmp.temporal_denoise);
+    any |= parse_json_bool(text, "temporal_motion_vectors", tmp.temporal_motion_vectors);
     any |= parse_json_bool(text, "ssr_enable", tmp.ssr_enable);
     any |= parse_json_float(text, "ssr_strength", tmp.ssr_strength);
     any |= parse_json_float(text, "ssr_max_roughness", tmp.ssr_max_roughness);
@@ -246,6 +253,13 @@ bool read_preset_file(const std::filesystem::path& path, PbrLightingLive& out) {
     any |= parse_json_float(text, "relink_foliage_sss", tmp.relink_foliage_sss);
     any |= parse_json_float(text, "relink_black_lift", tmp.relink_black_lift);
     any |= parse_json_float(text, "relink_char_light_couple", tmp.relink_char_light_couple);
+    any |= parse_json_bool(text, "world_detail_enable", tmp.world_detail_enable);
+    any |= parse_json_float(text, "macro_variation", tmp.macro_variation);
+    any |= parse_json_float(text, "micro_normal_strength", tmp.micro_normal_strength);
+    any |= parse_json_float(text, "delight_strength", tmp.delight_strength);
+    any |= parse_json_float(text, "ssgi_emissive_boost", tmp.ssgi_emissive_boost);
+    any |= parse_json_float(text, "atmo_height_fog", tmp.atmo_height_fog);
+    any |= parse_json_float(text, "crystal_refract_strength", tmp.crystal_refract_strength);
     if (!any) return false;
     out = clamped_pbr(tmp);
     return true;
@@ -278,6 +292,7 @@ bool write_preset_file(const std::filesystem::path& path, const PbrLightingLive&
         "  \"ssgi_strength\": %.3f,\n"
         "  \"ssgi_saturation\": %.3f,\n"
         "  \"temporal_denoise\": %s,\n"
+        "  \"temporal_motion_vectors\": %s,\n"
         "  \"ssr_enable\": %s,\n"
         "  \"ssr_strength\": %.3f,\n"
         "  \"ssr_max_roughness\": %.3f,\n"
@@ -331,7 +346,14 @@ bool write_preset_file(const std::filesystem::path& path, const PbrLightingLive&
         "  \"relink_metal_boost\": %.3f,\n"
         "  \"relink_foliage_sss\": %.3f,\n"
         "  \"relink_black_lift\": %.4f,\n"
-        "  \"relink_char_light_couple\": %.3f\n"
+        "  \"relink_char_light_couple\": %.3f,\n"
+        "  \"world_detail_enable\": %s,\n"
+        "  \"macro_variation\": %.3f,\n"
+        "  \"micro_normal_strength\": %.3f,\n"
+        "  \"delight_strength\": %.3f,\n"
+        "  \"ssgi_emissive_boost\": %.3f,\n"
+        "  \"atmo_height_fog\": %.3f,\n"
+        "  \"crystal_refract_strength\": %.3f\n"
         "}\n",
         s.enabled ? "true" : "false", s.debug_view,
         s.gtao_enable ? "true" : "false", s.gtao_strength, s.gtao_radius,
@@ -341,6 +363,7 @@ bool write_preset_file(const std::filesystem::path& path, const PbrLightingLive&
         s.split_x, s.sun_azimuth, s.sun_elevation,
         s.ssgi_enable ? "true" : "false", s.ssgi_strength, s.ssgi_saturation,
         s.temporal_denoise ? "true" : "false",
+        s.temporal_motion_vectors ? "true" : "false",
         s.ssr_enable ? "true" : "false", s.ssr_strength, s.ssr_max_roughness,
         s.auto_sun ? "true" : "false",
         s.ibl_enable ? "true" : "false", s.ibl_strength, s.wetness,
@@ -365,7 +388,10 @@ bool write_preset_file(const std::filesystem::path& path, const PbrLightingLive&
         s.relink_ao_tint, s.relink_shadow_tint, s.relink_shadow_sat,
         s.relink_terminator_sss, s.relink_rim_strength, s.relink_rim_width,
         s.relink_rough_floor, s.relink_metal_boost, s.relink_foliage_sss,
-        s.relink_black_lift, s.relink_char_light_couple);
+        s.relink_black_lift, s.relink_char_light_couple,
+        s.world_detail_enable ? "true" : "false",
+        s.macro_variation, s.micro_normal_strength, s.delight_strength,
+        s.ssgi_emissive_boost, s.atmo_height_fog, s.crystal_refract_strength);
     std::fclose(f);
     std::filesystem::rename(tmp, path, ec);
     if (ec) {
@@ -850,6 +876,19 @@ void pbr_overlay_draw(bool* open, uint32_t viewport_w, uint32_t viewport_h, floa
                 }
             }
 
+            if (ImGui::CollapsingHeader("大世界质感包 (World Detail)", ImGuiTreeNodeFlags_DefaultOpen)) {
+                if (ue_toggle("wd_on", "启用大世界质感包总开关", &pbr.world_detail_enable)) changed = true;
+                ImGui::TextDisabled("0 资产侵入增强：地形破平铺、15m 微法线、温和去死光、发光体 SSGI 与水晶折射");
+                if (pbr.world_detail_enable) {
+                    if (ue_slider("wd_macro", "地形宏观噪声 (破草地/岩石平铺)", &pbr.macro_variation, 0.0f, 1.50f, 0.55f, "%.2f")) changed = true;
+                    if (ue_slider("wd_micro", "15m 近景程序化微法线 (石头/墙面)", &pbr.micro_normal_strength, 0.0f, 1.50f, 0.50f, "%.2f")) changed = true;
+                    if (ue_slider("wd_delight", "温和去烘焙死光 (防叠 GTAO 压黑)", &pbr.delight_strength, 0.0f, 1.00f, 0.40f, "%.2f")) changed = true;
+                    if (ue_slider("wd_em_gi", "自发光 SSGI 反弹提权 (荧光树/灯/水晶)", &pbr.ssgi_emissive_boost, 0.0f, 2.50f, 0.85f, "%.2f")) changed = true;
+                    if (ue_slider("wd_hfog", "世界高度雾 & 太阳米氏光晕增强", &pbr.atmo_height_fog, 0.0f, 2.00f, 0.55f, "%.2f")) changed = true;
+                    if (ue_slider("wd_crystal", "核心水晶/以太结晶 菲涅尔微折射", &pbr.crystal_refract_strength, 0.0f, 1.50f, 0.75f, "%.2f")) changed = true;
+                }
+            }
+
             if (ImGui::CollapsingHeader("Sky IBL 天光反射 & 湿润", ImGuiTreeNodeFlags_DefaultOpen)) {
                 if (ue_toggle("auto_sun", "自动追踪天空与太阳方向", &pbr.auto_sun)) changed = true;
                 if (ue_toggle("sim_sun_arc", "模拟真实昼夜太阳轨迹 (按时钟东升西落)", &pbr.sim_sun_arc)) changed = true;
@@ -1005,6 +1044,9 @@ void pbr_overlay_draw(bool* open, uint32_t viewport_w, uint32_t viewport_h, floa
 
             if (ImGui::CollapsingHeader("降噪与二次元保护", ImGuiTreeNodeFlags_DefaultOpen)) {
                 if (ue_toggle("temp_on", "时域降噪 (Temporal)", &pbr.temporal_denoise)) changed = true;
+                if (pbr.temporal_denoise) {
+                    if (ue_toggle("temp_mv", "动态运动矢量重投影 (gtVelocity)", &pbr.temporal_motion_vectors)) changed = true;
+                }
                 if (ue_slider("toon_prot", "面部/肤色卡通保护 (MatID=2)", &pbr.toon_protection, 0.0f, 1.0f, 0.75f, "%.2f")) changed = true;
                 if (ue_slider("char_shw_w", "角色服饰/脚底接触影权重", &pbr.char_shadow_weight, 0.0f, 1.0f, 0.70f, "%.2f")) changed = true;
                 if (ue_slider("char_arm_sp", "角色金属护甲/武器高光增益", &pbr.char_armor_spec, 0.5f, 2.0f, 1.25f, "%.2fx")) changed = true;
@@ -1283,7 +1325,15 @@ void write_diag_pack_meta(const std::filesystem::path& dir, const char* ts_str,
         "    \"shadow_contrast\": %.3f,\n"
         "    \"point_light_pbr_strength\": %.3f,\n"
         "    \"moon_enable\": %s,\n"
-        "    \"moon_strength\": %.3f\n"
+        "    \"moon_strength\": %.3f,\n"
+        "    \"world_detail_enable\": %s,\n"
+        "    \"temporal_motion_vectors\": %s,\n"
+        "    \"macro_variation\": %.3f,\n"
+        "    \"micro_normal_strength\": %.3f,\n"
+        "    \"delight_strength\": %.3f,\n"
+        "    \"ssgi_emissive_boost\": %.3f,\n"
+        "    \"atmo_height_fog\": %.3f,\n"
+        "    \"crystal_refract_strength\": %.3f\n"
         "  },\n"
         "  \"light_snapshot\": {\n"
         "    \"valid\": %s,\n"
@@ -1319,6 +1369,10 @@ void write_diag_pack_meta(const std::filesystem::path& dir, const char* ts_str,
         cfg.ssr_strength, cfg.ibl_strength, cfg.skylight_strength,
         cfg.shadow_contrast, cfg.point_light_pbr_strength,
         cfg.moon_enable ? "true" : "false", cfg.moon_strength,
+        cfg.world_detail_enable ? "true" : "false",
+        cfg.temporal_motion_vectors ? "true" : "false",
+        cfg.macro_variation, cfg.micro_normal_strength, cfg.delight_strength,
+        cfg.ssgi_emissive_boost, cfg.atmo_height_fog, cfg.crystal_refract_strength,
         ls.valid ? "true" : "false", ls.sun_active ? "true" : "false", ls.sun_weight,
         ls.has_time_of_day ? "true" : "false", ls.time_of_day,
         ls.sun_simulated ? "true" : "false",

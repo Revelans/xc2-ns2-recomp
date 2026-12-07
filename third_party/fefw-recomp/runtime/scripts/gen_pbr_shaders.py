@@ -219,7 +219,7 @@ layout(push_constant) uniform Push {
     vec4 dims;     // x: half_w, y: half_h, z: 1/half_w, w: 1/half_h
     vec4 proj_xy;  // x: |p32|/p00, y: |p32|/|p11|, z: jit_x, w: jit_y
     vec4 params0;  // x: radius, y: falloff_mul, z: frame_idx, w: temporal_on
-    vec4 params1;  // x: ssgi_enable, y: gi_radius_mul, z: flip_nom_y, w: unused
+    vec4 params1;  // x: ssgi_enable, y: gi_radius_mul, z: flip_nom_y, w: emissive_boost
 } pc;
 
 const float PI = 3.14159265359;
@@ -338,6 +338,13 @@ void main() {
                         float cos_out = clamp(dot(s_nom, -dir) * 0.65 + 0.35, 0.0, 1.0);
                         float d_h = max(sh_raw - max(gi_horizon, -0.25), 0.0);
                         vec3 s_rad = textureLod(u_radiance_half, sample_uv, 0.0).rgb;
+                        if (pc.params1.w > 0.001) {
+                            float r_peak = max(s_rad.r, max(s_rad.g, s_rad.b));
+                            float r_min = min(s_rad.r, min(s_rad.g, s_rad.b));
+                            float r_sat = (r_peak - r_min) / max(r_peak, 1e-4);
+                            float em_w = smoothstep(0.22, 0.95, r_peak) * mix(0.65, 1.65, smoothstep(0.12, 0.50, r_sat));
+                            s_rad = min(s_rad * (1.0 + em_w * pc.params1.w * 3.0), vec3(12.0));
+                        }
                         float dist_att = 1.0 / (1.0 + d_len * d_len * 0.12);
                         float gi_w = clamp((gi_max_d - d_len) / max(gi_max_d * 0.4, 0.1), 0.0, 1.0);
                         gi_sum += s_rad * (cos_in * cos_out * d_h * gi_w * dist_att);
@@ -401,7 +408,8 @@ layout(set = 0, binding = 5, std140) uniform CsLightsUbo {
     vec4 cfg7;
     vec4 cfg8;
     vec4 cfg9;             // x: char_shadow_weight, y: char_armor_spec, z: cs_full_res, w: moon_strength
-    vec4 cfg10;            // x: relink_char_light_couple, yzw: reserved
+    vec4 cfg10;            // x: relink_char_light_couple, y: macro_variation, z: micro_normal_strength, w: delight_strength
+    vec4 cfg11;            // x: atmo_height_fog, y: crystal_refract_strength, zw: reserved
 } cs_ubo;
 
 layout(push_constant) uniform Push {
@@ -789,8 +797,9 @@ layout(set = 0, binding = 2) uniform sampler2D u_gi_raw;
 layout(set = 0, binding = 3) uniform sampler2D u_gi_hist_prev;
 layout(set = 0, binding = 4) uniform sampler2D u_ssr_raw;
 layout(set = 0, binding = 5) uniform sampler2D u_ssr_hist_prev;
-layout(set = 0, binding = 6, rgba16f) writeonly uniform image2D u_gi_hist_curr;
-layout(set = 0, binding = 7, rgba16f) writeonly uniform image2D u_ssr_hist_curr;
+layout(set = 0, binding = 6) uniform sampler2D u_gbuf_vel;
+layout(set = 0, binding = 7, rgba16f) writeonly uniform image2D u_gi_hist_curr;
+layout(set = 0, binding = 8, rgba16f) writeonly uniform image2D u_ssr_hist_curr;
 
 layout(push_constant) uniform Push {
     vec4 dims;          // x: half_w, y: half_h, z: 1/half_w, w: 1/half_h
@@ -799,7 +808,7 @@ layout(push_constant) uniform Push {
     vec4 c2p_row0;
     vec4 c2p_row1;
     vec4 c2p_row2;
-    vec4 params;        // x: blend_alpha, y: reset_history, z: disocc_thresh, w: temporal_enable
+    vec4 params;        // x: blend_alpha, y: reset_history, z: disocc_thresh, w: 0=off, 1=camera-only, 2=gtVelocity dynamic MV
 } pc;
 
 vec3 uv_to_view_proj(vec2 uv, float dist, vec4 pxy) {
@@ -842,7 +851,18 @@ void main() {
                        dot(pc.c2p_row1, vec4(p_curr, 1.0)),
                        dot(pc.c2p_row2, vec4(p_curr, 1.0)));
     float exp_prev_z = -p_prev.z;
-    vec2 prev_uv = view_to_uv_proj(p_prev, pc.prev_proj_xy);
+    vec2 cam_prev_uv = view_to_uv_proj(p_prev, pc.prev_proj_xy);
+    vec2 prev_uv = cam_prev_uv;
+    float dyn_t = 0.0;
+    if (pc.params.w > 1.5) {
+        vec2 raw_mv = textureLod(u_gbuf_vel, uv, 0.0).rg;
+        if (!(any(isnan(raw_mv)) || any(isinf(raw_mv))) && dot(raw_mv, raw_mv) < 4.0) {
+            vec2 vel_prev_uv = uv + raw_mv * 0.5;
+            float dyn_px = length((vel_prev_uv - cam_prev_uv) * pc.dims.xy);
+            dyn_t = clamp((dyn_px - 0.35) * 0.30, 0.0, 1.0);
+            prev_uv = vel_prev_uv;
+        }
+    }
 
     bool valid = exp_prev_z > 0.01 &&
                  all(greaterThanEqual(prev_uv, vec2(0.002))) &&
@@ -850,7 +870,8 @@ void main() {
     if (valid) {
         float prev_z = textureLod(u_lin_depth_prev, prev_uv, 0.0).r;
         float rel_diff = abs(prev_z - exp_prev_z) / max(exp_prev_z, 0.1);
-        if (rel_diff > pc.params.z) valid = false;
+        float disocc_th = mix(pc.params.z, 0.16, dyn_t);
+        if (rel_diff > disocc_th) valid = false;
     }
 
     if (!valid) {
@@ -877,10 +898,11 @@ void main() {
     vec4 ssr_mu = ssr_m1 / 9.0;
     vec4 ssr_sig = sqrt(max(ssr_m2 / 9.0 - ssr_mu * ssr_mu, vec4(0.0)));
 
-    vec4 gi_prev = clamp(textureLod(u_gi_hist_prev, prev_uv, 0.0), gi_mu - 1.25 * gi_sig, gi_mu + 1.25 * gi_sig);
-    vec4 ssr_prev = clamp(textureLod(u_ssr_hist_prev, prev_uv, 0.0), ssr_mu - 1.25 * ssr_sig, ssr_mu + 1.25 * ssr_sig);
+    float clamp_k = mix(1.25, 0.80, dyn_t);
+    vec4 gi_prev = clamp(textureLod(u_gi_hist_prev, prev_uv, 0.0), gi_mu - clamp_k * gi_sig, gi_mu + clamp_k * gi_sig);
+    vec4 ssr_prev = clamp(textureLod(u_ssr_hist_prev, prev_uv, 0.0), ssr_mu - clamp_k * ssr_sig, ssr_mu + clamp_k * ssr_sig);
 
-    float alpha = clamp(pc.params.x, 0.02, 1.0);
+    float alpha = clamp(mix(pc.params.x, 0.30, dyn_t), 0.02, 1.0);
     imageStore(u_gi_hist_curr, hp, mix(gi_prev, gi_cur, alpha));
     imageStore(u_ssr_hist_curr, hp, mix(ssr_prev, ssr_cur, alpha));
 }
@@ -925,8 +947,26 @@ layout(set = 0, binding = 11, std140) uniform CompUbo {
     vec4 cfg7;             // x: relink_rim_strength, y: relink_rim_width, z: relink_rough_floor, w: relink_metal_boost
     vec4 cfg8;             // x: relink_foliage_sss, y: relink_black_lift, z: shadow_mask_valid, w: point_light_pbr_strength
     vec4 cfg9;             // x: char_shadow_weight, y: char_armor_spec, z: cs_full_res, w: moon_strength
-    vec4 cfg10;            // x: relink_char_light_couple, yzw: reserved
+    vec4 cfg10;            // x: relink_char_light_couple, y: macro_variation, z: micro_normal_strength, w: delight_strength
+    vec4 cfg11;            // x: atmo_height_fog, y: crystal_refract_strength, zw: reserved
 } ubo;
+
+float hash21(vec2 p) {
+    vec3 p3 = fract(vec3(p.xyx) * 0.1031);
+    p3 += dot(p3, p3.yzx + 33.33);
+    return fract((p3.x + p3.y) * p3.z);
+}
+
+float vnoise2(vec2 p) {
+    vec2 i = floor(p);
+    vec2 f = fract(p);
+    vec2 u = f * f * (3.0 - 2.0 * f);
+    float a = hash21(i);
+    float b = hash21(i + vec2(1.0, 0.0));
+    float c = hash21(i + vec2(0.0, 1.0));
+    float d = hash21(i + vec2(1.0, 1.0));
+    return mix(mix(a, b, u.x), mix(c, d, u.x), u.y);
+}
 
 // Activision GTAO multi-bounce approximation (Jimenez et al.) ported from CS
 vec3 multi_bounce_ao(vec3 albedo, float ao) {
@@ -1201,6 +1241,8 @@ void main() {
     vec3 N_ws = vs_to_ws(N_vs);
     vec3 R_ws = vs_to_ws(R_vs);
     vec3 V_ray_ws = vs_to_ws(normalize(view_pos));
+    bool have_world_pos = (ubo.inv_v_trans.w > 0.5 && ubo.inv_v_row0.w > 0.5);
+    vec3 world_pos = have_world_pos ? (ubo.inv_v_trans.xyz + vs_to_ws_vec(view_pos)) : vec3(0.0);
 
     const vec3 luma_w = vec3(0.2126, 0.7152, 0.0722);
     vec3 sun_tint = vec3(1.0);
@@ -1222,6 +1264,73 @@ void main() {
         eff_rough = max(eff_rough, clamp(ubo.cfg7.z, 0.04, 0.75));
     }
     vec3 albedo_wet = albedo_lin * mix(1.0, 0.72, wet_mask * (1.0 - metalness));
+
+    // World Detail Item 1: Terrain Macro Variation (break grass/rock tiling via world_pos.xz)
+    vec3 macro_col_mul = vec3(1.0);
+    if (!is_clay && have_world_pos && mat_id != 2u && metalness < 0.25 && center_z < 380.0 && ubo.cfg10.y > 0.001) {
+        float mac_fade = smoothstep(0.8, 3.5, center_z) * (1.0 - smoothstep(220.0, 380.0, center_z))
+                       * smoothstep(0.18, 0.45, roughness)
+                       * mix(0.45, 1.0, smoothstep(0.10, 0.75, abs(N_ws.y)));
+        if (mac_fade > 0.005) {
+            float n0 = vnoise2(world_pos.xz * 0.06);
+            float n1 = vnoise2(world_pos.xz * 0.19 + vec2(17.3, 9.1));
+            float m_val = clamp(((n0 * 0.62 + n1 * 0.38) - 0.5) * 3.0, -1.0, 1.0);
+            float mac_str = clamp(ubo.cfg10.y, 0.0, 1.5) * mac_fade;
+            float luma_mod = 1.0 + m_val * 0.26 * mac_str;
+            vec3 tint_mod = mix(vec3(0.91, 0.98, 1.08), vec3(1.09, 1.02, 0.91), m_val * 0.5 + 0.5);
+            macro_col_mul = clamp(tint_mod * luma_mod, vec3(0.68), vec3(1.36));
+            albedo_wet *= macro_col_mul;
+            eff_rough = clamp(eff_rough - m_val * 0.14 * mac_str, 0.04, 0.995);
+        }
+    }
+
+    // World Detail Item 2: <22 m Procedural Triplanar Micro-Normals (crisp close-up rock/wall relief)
+    float micro_shade_mul = 1.0;
+    if (!is_clay && have_world_pos && mat_id != 2u && mat_id != 3u && metalness < 0.45 && center_z < 22.0 && ubo.cfg10.z > 0.001) {
+        float micro_fade = (1.0 - smoothstep(10.0, 22.0, center_z)) * smoothstep(0.25, 0.90, center_z)
+                         * smoothstep(0.15, 0.42, roughness);
+        if (micro_fade > 0.005) {
+            vec3 tw = pow(abs(N_ws), vec3(4.0));
+            tw /= max(tw.x + tw.y + tw.z, 1e-4);
+            const float m_scale = 3.5;
+            const float m_eps = 0.05;
+            const float inv_eps = 1.0 / m_eps;
+            vec3 grad_ws = vec3(0.0);
+            float h_avg = 0.0;
+            if (tw.x > 0.08) {
+                vec2 p_x = world_pos.yz * m_scale;
+                float hc = vnoise2(p_x) * 0.74 + vnoise2(p_x * 3.0) * 0.26;
+                float hy = vnoise2(p_x + vec2(m_eps, 0.0)) * 0.74 + vnoise2((p_x + vec2(m_eps, 0.0)) * 3.0) * 0.26;
+                float hz = vnoise2(p_x + vec2(0.0, m_eps)) * 0.74 + vnoise2((p_x + vec2(0.0, m_eps)) * 3.0) * 0.26;
+                grad_ws += vec3(0.0, (hc - hy) * inv_eps, (hc - hz) * inv_eps) * tw.x;
+                h_avg += hc * tw.x;
+            }
+            if (tw.y > 0.08) {
+                vec2 p_y = world_pos.xz * m_scale + vec2(11.3, 5.7);
+                float hc = vnoise2(p_y) * 0.74 + vnoise2(p_y * 3.0) * 0.26;
+                float hx = vnoise2(p_y + vec2(m_eps, 0.0)) * 0.74 + vnoise2((p_y + vec2(m_eps, 0.0)) * 3.0) * 0.26;
+                float hz = vnoise2(p_y + vec2(0.0, m_eps)) * 0.74 + vnoise2((p_y + vec2(0.0, m_eps)) * 3.0) * 0.26;
+                grad_ws += vec3((hc - hx) * inv_eps, 0.0, (hc - hz) * inv_eps) * tw.y;
+                h_avg += hc * tw.y;
+            }
+            if (tw.z > 0.08) {
+                vec2 p_z = world_pos.xy * m_scale + vec2(23.1, 19.4);
+                float hc = vnoise2(p_z) * 0.74 + vnoise2(p_z * 3.0) * 0.26;
+                float hx = vnoise2(p_z + vec2(m_eps, 0.0)) * 0.74 + vnoise2((p_z + vec2(m_eps, 0.0)) * 3.0) * 0.26;
+                float hy = vnoise2(p_z + vec2(0.0, m_eps)) * 0.74 + vnoise2((p_z + vec2(0.0, m_eps)) * 3.0) * 0.26;
+                grad_ws += vec3((hc - hx) * inv_eps, (hc - hy) * inv_eps, 0.0) * tw.z;
+                h_avg += hc * tw.z;
+            }
+            vec3 tang_grad = clamp(grad_ws - N_ws * dot(grad_ws, N_ws), vec3(-1.5), vec3(1.5));
+            float micro_str = clamp(ubo.cfg10.z, 0.0, 1.5) * micro_fade;
+            N_ws = normalize(N_ws + tang_grad * (0.42 * micro_str));
+            R_ws = reflect(V_ray_ws, N_ws);
+            vec3 key_micro_dir = normalize(mix(vec3(0.25, 0.85, 0.35), sun_dir_ws, sun_w));
+            float key_rel = dot(tang_grad, key_micro_dir) * mix(0.65, 1.0, sun_w) * (have_sm ? mix(0.45, 1.0, sun_vis) : 1.0);
+            float cav_rel = (h_avg - 0.5) * 0.22;
+            micro_shade_mul = clamp(1.0 + (key_rel * 0.26 + cav_rel) * micro_str, 0.72, 1.32);
+        }
+    }
 
     float char_metal = (mat_id == 2u) ? smoothstep(0.20, 0.55, metalness) : 0.0;
     float char_skin = 0.0;
@@ -1248,7 +1357,15 @@ void main() {
     float raw_scene_luma = dot(max(scene.rgb, vec3(0.0)), luma_w);
     float raw_albedo_luma = max(dot(pow(max(gcol.rgb, vec3(0.0)), vec3(2.2)), luma_w), 0.04);
     float est_lit = clamp(raw_scene_luma / raw_albedo_luma, 0.0, 2.0);
-    vec3 out_rgb = is_clay ? vec3(0.42 * clamp(est_lit, 0.15, 1.35)) : scene.rgb;
+    vec3 out_rgb = is_clay ? vec3(0.42 * clamp(est_lit, 0.15, 1.35)) : (scene.rgb * macro_col_mul * micro_shade_mul);
+
+    // World Detail Item 3: Gentle De-lighting Shadow Recovery (prevents double-darkening with GTAO)
+    if (!is_clay && ubo.cfg10.w > 0.001) {
+        float dark_band = smoothstep(0.01, 0.08, est_lit) * (1.0 - smoothstep(0.28, 0.72, est_lit));
+        float dl_char = (mat_id == 2u) ? (0.35 * (1.0 - 0.50 * char_skin)) : 1.0;
+        float dl_day = have_engine_lights ? mix(0.75, 1.0, sun_w) : 1.0;
+        out_rgb *= 1.0 + dark_band * clamp(ubo.cfg10.w, 0.0, 1.0) * 0.75 * dl_char * dl_day;
+    }
 
     vec3 sky_tint_src = mix(zen, hor, 0.35) + vec3(0.04, 0.08, 0.20);
     vec3 cool_hue = sky_tint_src / max(dot(sky_tint_src, luma_w), 1e-4);
@@ -1366,7 +1483,6 @@ void main() {
     if (((!is_clay && ubo.cfg8.w > 0.001) || dbg == 16) && ubo.inv_v_trans.w > 0.5) {
         int n_pts = clamp(int(ubo.engine_char_dir.w + 0.5), 0, 8);
         if (n_pts > 0) {
-            vec3 world_pos = ubo.inv_v_trans.xyz + vs_to_ws_vec(view_pos);
             vec3 V_ws = -V_ray_ws;
             float pt_rough = clamp(max(eff_rough, 0.16), 0.16, 0.995);
             float a = pt_rough * pt_rough;
@@ -1595,6 +1711,39 @@ void main() {
         }
     }
 
+    // 4.6) World Detail Item 5b: Core Crystal / Ether Crystal Fresnel Micro-Refraction
+    if (!is_clay && ubo.cfg11.y > 0.001 && center_z < 35.0 && (mat_id == 1u || mat_id == 2u)) {
+        uint toon_row_c = uint(getc.b * 256.0);
+        float c_max = max(gcol.r, max(gcol.g, gcol.b));
+        float c_min = min(gcol.r, min(gcol.g, gcol.b));
+        float c_sat = (c_max - c_min) / max(c_max, 1e-4);
+        bool is_char_crystal = (mat_id == 2u) && char_skin < 0.15
+                            && toon_row_c != 1u && toon_row_c != 123u && toon_row_c != 4u
+                            && roughness < 0.45 && metalness < 0.35
+                            && c_sat > 0.28 && raw_scene_luma > 0.18 && est_lit > 1.15;
+        bool is_world_crystal = (mat_id == 1u) && roughness < 0.38 && metalness < 0.35
+                             && c_sat > 0.35 && raw_scene_luma > 0.45 && est_lit > 1.65;
+        if (is_char_crystal || is_world_crystal) {
+            float cry_str = clamp(ubo.cfg11.y, 0.0, 1.5) * (1.0 - smoothstep(20.0, 35.0, center_z));
+            float cry_fres = pow(1.0 - NdotV, 3.0);
+            float refr_px = clamp((1.5 + 2.5 * cry_fres) * (8.0 / max(center_z, 2.5)), 0.5, 4.0);
+            vec2 refr_off = N_vs.xy * ubo.dims.zw * refr_px;
+            vec2 uv_r = clamp(uv - refr_off * 1.15, vec2(0.0), vec2(1.0));
+            vec2 uv_b = clamp(uv - refr_off * 0.85, vec2(0.0), vec2(1.0));
+            float z_ref = textureLod(u_lin_depth, uv_r, 0.0).r;
+            if (abs(z_ref - center_z) < max(center_z * 0.18, 0.25)) {
+                vec3 refr_col = vec3(textureLod(u_scene, uv_r, 0.0).r,
+                                     scene.g,
+                                     textureLod(u_scene, uv_b, 0.0).b);
+                out_rgb = mix(out_rgb, refr_col, clamp((0.20 + 0.35 * cry_fres) * cry_str, 0.0, 0.55));
+            }
+            vec3 cry_caustic = min(max(scene.rgb, vec3(0.0)), vec3(1.5)) * (0.18 + 0.32 * cry_fres) * cry_str;
+            vec3 H_cry = normalize(sun_dir_ws + (-V_ray_ws));
+            float cry_glint = pow(max(dot(N_ws, H_cry), 0.0), 96.0) * 0.65 * mix(0.35, 1.0, sun_w);
+            out_rgb += cry_caustic + mix(hor, vec3(1.0), 0.5) * sun_tint * (cry_glint * cry_str);
+        }
+    }
+
     // 5) Atmospheric Scattering & Aerial Perspective
     vec3 atmo_vis = vec3(0.0);
     if ((ubo.cfg4.z > 0.5 && (ubo.cfg4.w > 0.001 || ubo.cfg5.y > 0.001) && center_z < 1800.0) || dbg == 12) {
@@ -1602,7 +1751,18 @@ void main() {
         float near_mask = smoothstep(start_z, start_z + 45.0, center_z);
         float dist_after = max(center_z - start_z, 0.0);
         float h_rel = max(V_ray_ws.y * center_z, 0.0);
-        float fog_t = (1.0 - exp(-dist_after * max(ubo.cfg5.x, 0.05) * 0.00045))
+        float hf_str = clamp(ubo.cfg11.x, 0.0, 2.0);
+        float valley_boost = 1.0;
+        float hf_extra = 0.0;
+        if (hf_str > 0.001 && have_world_pos) {
+            float dy = world_pos.y - ubo.inv_v_trans.y;
+            valley_boost = mix(1.0, clamp(exp(-dy * 0.016), 0.35, 2.35), clamp(hf_str * 0.65, 0.0, 1.0));
+            float hf_dist = 1.0 - exp(-max(center_z - 18.0, 0.0) * max(ubo.cfg5.x, 0.05) * 0.00085);
+            float hf_near = smoothstep(18.0, 65.0, center_z);
+            float hf_low = clamp(exp(-max(dy + 8.0, 0.0) * 0.022), 0.0, 1.0);
+            hf_extra = hf_dist * hf_low * hf_near * hf_str * 0.28;
+        }
+        float fog_t = (1.0 - exp(-dist_after * max(ubo.cfg5.x, 0.05) * 0.00045 * valley_boost))
                     * exp(-h_rel * 0.0030) * near_mask;
         float cos_t = dot(V_ray_ws, sun_dir_ws);
         float g = 0.86;
@@ -1613,12 +1773,19 @@ void main() {
         vec3 rich_sky = max(mix(vec3(sky_luma), base_sky, 1.35), vec3(0.0));
         rich_sky = rich_sky / (1.0 + max(sky_luma, 0.0) * 0.45);
         vec3 atmo_col = min(rich_sky * 0.16, vec3(0.18));
+        atmo_col = mix(atmo_col, min(hor * 0.28, vec3(0.26)), clamp(hf_str * 0.45, 0.0, 0.75));
 
-        float blend_a = clamp(fog_t * ubo.cfg4.w, 0.0, 0.22);
+        float max_blend_a = mix(0.22, 0.42, clamp(hf_str * 0.5, 0.0, 1.0));
+        float blend_a = clamp(fog_t * ubo.cfg4.w + hf_extra, 0.0, max_blend_a);
         float halo_mask = smoothstep(start_z * 0.55, start_z + 75.0, center_z) * exp(-h_rel * 0.0025);
         float fwd_gate = pow(max(cos_t, 0.0), 4.0);
         vec3 sun_col = clamp(max(hor, vec3(0.55)) * sun_tint, vec3(0.0), vec3(1.6));
-        vec3 halo_add = sun_col * min(mie * 1.4, 2.0) * halo_mask * fwd_gate * ubo.cfg5.y * 0.04;
+        float g2 = 0.70;
+        float mie_wide = (1.0 - g2 * g2) / (12.56637 * pow(max(1.0 + g2 * g2 - 2.0 * g2 * cos_t, 0.04), 1.5));
+        float wide_gate = pow(max(cos_t, 0.0), 2.0);
+        vec3 halo_add = sun_col * (min(mie * 1.4, 2.0) * fwd_gate * 0.04 + min(mie_wide * 0.85, 1.2) * wide_gate * hf_str * 0.065)
+                      * halo_mask * ubo.cfg5.y;
+        halo_add = min(halo_add, vec3(0.45));
         if (have_engine_lights) {
             halo_add *= mix(0.15, 1.0, sun_w);
         }

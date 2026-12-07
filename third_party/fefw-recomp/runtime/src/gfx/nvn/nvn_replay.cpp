@@ -3005,7 +3005,7 @@ VkImageView g_su_view = VK_NULL_HANDLE;
 Ref<Texture> g_tsr_depth;                   // temporal upscaling: the depth target of the G-buffer draw that gave this frame's camera
 Ref<Texture> g_scene_depth;                 // latest 3D G-buffer depth target for read-only overlay occlusion (nav ribbon)
 int g_scene_depth_mode = 0;                 // 0=fwd [0,1], 1=rev [0,1], 2=fwd [-1,1], 3=rev [-1,1]
-Ref<Texture> g_pbr_col, g_pbr_etc, g_pbr_nom, g_pbr_depth;
+Ref<Texture> g_pbr_col, g_pbr_etc, g_pbr_nom, g_pbr_vel, g_pbr_depth;
 Ref<Texture> g_pbr_shadow_mask;
 int g_pbr_depth_mode = 0;
 bool g_pbr_gbuf_seen = false;
@@ -4851,6 +4851,7 @@ void pbr_capture_now(const char* trigger) {
     Texture* col = g_pbr_col.get();
     Texture* etc = g_pbr_etc.get();
     Texture* nom = g_pbr_nom.get();
+    Texture* vel = g_pbr_vel.get();
     Texture* dep = g_pbr_depth.get();
     if (!col || !etc || !nom || !dep || !tex_gpu(col) || !tex_gpu(etc) || !tex_gpu(nom) || !tex_gpu(dep)) {
         extras::pbr_note_diag_skip("cap_not_gpu_tex");
@@ -4879,12 +4880,36 @@ void pbr_capture_now(const char* trigger) {
             if (!dv) {
                 extras::pbr_note_diag_skip("cap_null_depth_view");
             } else {
+                VkImage vel_img = VK_NULL_HANDLE;
+                VkFormat vel_fmt = VK_FORMAT_UNDEFINED;
+                uint32_t vel_id = 0;
+                if (vel && tex_gpu(vel) && tex_copy_source_ok(vel) &&
+                    tex_vk_format(vel) == VK_FORMAT_R16G16_SFLOAT) {
+                    const VkExtent3D ve = tex_image_extent(vel, 0);
+                    if (ve.width == ce.width && ve.height == ce.height) {
+                        tex_ensure_current(vel, *F);
+                        tex_transition(vel, *F, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+                        vel_img = tex_image(vel);
+                        vel_fmt = tex_vk_format(vel);
+                        vel_id = vel->id;
+                    }
+                }
+                static bool s_logged_mrt = false;
+                if (!s_logged_mrt) {
+                    s_logged_mrt = true;
+                    NXLOG_I(kTag, "pbr: G-Buffer MRTs (ncolor/vel): col=t%u(fmt=%d) etc=t%u(fmt=%d) nom=t%u(fmt=%d) vel=t%u(fmt=%d)",
+                            col->id, static_cast<int>(tex_vk_format(col)),
+                            etc->id, static_cast<int>(tex_vk_format(etc)),
+                            nom->id, static_cast<int>(tex_vk_format(nom)),
+                            vel_id, static_cast<int>(vel_fmt));
+                }
                 extras::pbr_capture_gbuffer(&device(), F->cb,
                                             tex_image(col), tex_vk_format(col),
                                             tex_image(etc), tex_vk_format(etc),
                                             tex_image(nom), tex_vk_format(nom),
                                             dv, tex_sampled_layout(dep),
-                                            VkExtent2D{ce.width, ce.height}, g_pbr_depth_mode);
+                                            VkExtent2D{ce.width, ce.height}, g_pbr_depth_mode,
+                                            vel_img, vel_fmt);
                 extras::pbr_note_diag_gbuf_meta(g_pbr_gbuf_draws, g_pbr_gbuf_draws_after,
                                                 col->id, etc->id, nom->id, dep->id, trigger);
                 g_dirty = kAllDirty;
@@ -5076,6 +5101,7 @@ void scene_upscale_for_draw(const ProgLayout& pl) {
         }
     }
     g_pbr_shadow_mask = Ref<Texture>{};
+    g_pbr_vel = Ref<Texture>{};
     g_pbr_gbuf_seen = false;
     g_pbr_gbuf_captured = false;
     g_pbr_shadow_mask_seen = false;
@@ -5300,6 +5326,17 @@ bool begin_draw(int mode, bool indexed, int index_type, VkPrimitiveTopology* top
                 g_pbr_col = S.color_tex[0];
                 g_pbr_etc = S.color_tex[1];
                 g_pbr_nom = S.color_tex[2];
+                g_pbr_vel = Ref<Texture>{};
+                for (uint32_t i = 3; i < S.ncolor && i < 8; ++i) {
+                    Texture* ct = S.color_tex[i].get();
+                    if (ct && tex_gpu(ct) &&
+                        ct->b.width == S.depth_tex->b.width &&
+                        ct->b.height == S.depth_tex->b.height &&
+                        tex_vk_format(ct) == VK_FORMAT_R16G16_SFLOAT) {
+                        g_pbr_vel = S.color_tex[i];
+                        break;
+                    }
+                }
                 g_pbr_depth = S.depth_tex;
                 const bool neg1 = (S.depth_mode == NVN_DEPTH_MODE_NEAR_IS_MINUS_W);
                 const int dfn = effective_depth_func();
@@ -5321,6 +5358,7 @@ bool begin_draw(int mode, bool indexed, int index_type, VkPrimitiveTopology* top
                 if (ct == g_pbr_col.get()) { trig = "overwrite_col"; break; }
                 if (ct == g_pbr_etc.get()) { trig = "overwrite_etc"; break; }
                 if (ct == g_pbr_nom.get()) { trig = "overwrite_nom"; break; }
+                if (ct == g_pbr_vel.get()) { trig = "overwrite_vel"; break; }
             }
             if (trig) pbr_capture_now(trig);
         }
@@ -7370,7 +7408,7 @@ void do_clear_color(const P_ClearColor& p) {
     if (p.mask == 0) return;
     if (g_pbr_gbuf_seen && !g_pbr_gbuf_captured && extras::pbr_lighting_wanted()) {
         Texture* ct = S.color_tex[p.target].get();
-        if (ct == g_pbr_col.get() || ct == g_pbr_etc.get() || ct == g_pbr_nom.get()) {
+        if (ct == g_pbr_col.get() || ct == g_pbr_etc.get() || ct == g_pbr_nom.get() || ct == g_pbr_vel.get()) {
             pbr_capture_now("clear_color");
         }
     }
@@ -7469,7 +7507,7 @@ void do_clear_texture(const P_ClearTexture& p) {
         TRACE("clear texture %s kind %u value %s", tex_desc(p.tex, a, sizeof a), p.kind, v);
     }
     if (g_pbr_gbuf_seen && !g_pbr_gbuf_captured && extras::pbr_lighting_wanted()) {
-        if (t == g_pbr_col.get() || t == g_pbr_etc.get() || t == g_pbr_nom.get()) {
+        if (t == g_pbr_col.get() || t == g_pbr_etc.get() || t == g_pbr_nom.get() || t == g_pbr_vel.get()) {
             pbr_capture_now("clear_tex");
         }
     }
@@ -9125,6 +9163,7 @@ void replay_shutdown() {
     g_pbr_col = Ref<Texture>{};
     g_pbr_etc = Ref<Texture>{};
     g_pbr_nom = Ref<Texture>{};
+    g_pbr_vel = Ref<Texture>{};
     g_pbr_depth = Ref<Texture>{};
     g_pbr_shadow_mask = Ref<Texture>{};
     g_pbr_gbuf_seen = false;
@@ -9150,6 +9189,7 @@ ReplayGauges g_replay_gauges;
 
 Ref<Texture> take_scene_depth(int* out_depth_mode) {
     g_pbr_shadow_mask = Ref<Texture>{};
+    g_pbr_vel = Ref<Texture>{};
     g_pbr_gbuf_seen = false;
     g_pbr_gbuf_captured = false;
     g_pbr_shadow_mask_seen = false;

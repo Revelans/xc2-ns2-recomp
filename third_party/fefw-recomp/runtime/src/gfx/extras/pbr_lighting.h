@@ -29,7 +29,8 @@ void pbr_capture_gbuffer(void* gfx_device, VkCommandBuffer cb,
                          VkImage etc, VkFormat etc_fmt,
                          VkImage nom, VkFormat nom_fmt,
                          VkImageView depth_view, VkImageLayout depth_layout,
-                         VkExtent2D extent, int depth_mode);
+                         VkExtent2D extent, int depth_mode,
+                         VkImage vel = VK_NULL_HANDLE, VkFormat vel_fmt = VK_FORMAT_UNDEFINED);
 
 bool pbr_capture_shadow_mask(void* gfx_device, VkCommandBuffer cb,
                              VkImage src_image, VkFormat src_format,

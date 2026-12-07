@@ -195,6 +195,7 @@ struct PbrLightingLive {
     float ssgi_strength = 1.0f;
     float ssgi_saturation = 1.15f;
     bool temporal_denoise = true;
+    bool temporal_motion_vectors = true;
     bool ssr_enable = true;
     float ssr_strength = 0.85f;
     float ssr_max_roughness = 0.55f;
@@ -249,6 +250,13 @@ struct PbrLightingLive {
     float relink_foliage_sss = 0.55f;
     float relink_black_lift = 0.0f;
     float relink_char_light_couple = 0.75f;
+    bool world_detail_enable = true;
+    float macro_variation = 0.55f;
+    float micro_normal_strength = 0.50f;
+    float delight_strength = 0.40f;
+    float ssgi_emissive_boost = 0.85f;
+    float atmo_height_fog = 0.55f;
+    float crystal_refract_strength = 0.75f;
 };
 PbrLightingLive pbr_lighting_live();
 void set_pbr_lighting_live(const PbrLightingLive& s);
