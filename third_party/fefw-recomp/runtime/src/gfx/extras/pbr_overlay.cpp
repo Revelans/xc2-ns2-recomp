@@ -109,7 +109,7 @@ bool parse_json_float(const std::string& json, const char* key, float& out) {
 }
 
 PbrLightingLive clamped_pbr(PbrLightingLive s) {
-    s.debug_view = std::clamp(s.debug_view, 0, 16);
+    s.debug_view = std::clamp(s.debug_view, 0, 18);
     s.gtao_strength = std::clamp(s.gtao_strength, 0.0f, 2.0f);
     s.gtao_radius = std::clamp(s.gtao_radius, 0.2f, 4.0f);
     s.contact_shadows_strength = std::clamp(s.contact_shadows_strength, 0.0f, 1.0f);
@@ -166,6 +166,11 @@ PbrLightingLive clamped_pbr(PbrLightingLive s) {
     s.ssgi_emissive_boost = std::clamp(s.ssgi_emissive_boost, 0.0f, 2.5f);
     s.atmo_height_fog = std::clamp(s.atmo_height_fog, 0.0f, 2.0f);
     s.crystal_refract_strength = std::clamp(s.crystal_refract_strength, 0.0f, 1.5f);
+    s.volumetric_strength = std::clamp(s.volumetric_strength, 0.0f, 2.0f);
+    s.volumetric_density = std::clamp(s.volumetric_density, 0.05f, 2.0f);
+    s.volumetric_anisotropy = std::clamp(s.volumetric_anisotropy, 0.10f, 0.92f);
+    s.volumetric_pt_boost = std::clamp(s.volumetric_pt_boost, 0.0f, 2.5f);
+    s.volumetric_height_falloff = std::clamp(s.volumetric_height_falloff, 0.0f, 0.15f);
     return s;
 }
 
@@ -260,6 +265,12 @@ bool read_preset_file(const std::filesystem::path& path, PbrLightingLive& out) {
     any |= parse_json_float(text, "ssgi_emissive_boost", tmp.ssgi_emissive_boost);
     any |= parse_json_float(text, "atmo_height_fog", tmp.atmo_height_fog);
     any |= parse_json_float(text, "crystal_refract_strength", tmp.crystal_refract_strength);
+    any |= parse_json_bool(text, "volumetric_enable", tmp.volumetric_enable);
+    any |= parse_json_float(text, "volumetric_strength", tmp.volumetric_strength);
+    any |= parse_json_float(text, "volumetric_density", tmp.volumetric_density);
+    any |= parse_json_float(text, "volumetric_anisotropy", tmp.volumetric_anisotropy);
+    any |= parse_json_float(text, "volumetric_pt_boost", tmp.volumetric_pt_boost);
+    any |= parse_json_float(text, "volumetric_height_falloff", tmp.volumetric_height_falloff);
     if (!any) return false;
     out = clamped_pbr(tmp);
     return true;
@@ -353,7 +364,13 @@ bool write_preset_file(const std::filesystem::path& path, const PbrLightingLive&
         "  \"delight_strength\": %.3f,\n"
         "  \"ssgi_emissive_boost\": %.3f,\n"
         "  \"atmo_height_fog\": %.3f,\n"
-        "  \"crystal_refract_strength\": %.3f\n"
+        "  \"crystal_refract_strength\": %.3f,\n"
+        "  \"volumetric_enable\": %s,\n"
+        "  \"volumetric_strength\": %.3f,\n"
+        "  \"volumetric_density\": %.3f,\n"
+        "  \"volumetric_anisotropy\": %.3f,\n"
+        "  \"volumetric_pt_boost\": %.3f,\n"
+        "  \"volumetric_height_falloff\": %.4f\n"
         "}\n",
         s.enabled ? "true" : "false", s.debug_view,
         s.gtao_enable ? "true" : "false", s.gtao_strength, s.gtao_radius,
@@ -391,7 +408,10 @@ bool write_preset_file(const std::filesystem::path& path, const PbrLightingLive&
         s.relink_black_lift, s.relink_char_light_couple,
         s.world_detail_enable ? "true" : "false",
         s.macro_variation, s.micro_normal_strength, s.delight_strength,
-        s.ssgi_emissive_boost, s.atmo_height_fog, s.crystal_refract_strength);
+        s.ssgi_emissive_boost, s.atmo_height_fog, s.crystal_refract_strength,
+        s.volumetric_enable ? "true" : "false",
+        s.volumetric_strength, s.volumetric_density, s.volumetric_anisotropy,
+        s.volumetric_pt_boost, s.volumetric_height_falloff);
     std::fclose(f);
     std::filesystem::rename(tmp, path, ec);
     if (ec) {
@@ -809,7 +829,7 @@ void pbr_overlay_draw(bool* open, uint32_t viewport_w, uint32_t viewport_h, floa
             ImGui::SameLine();
             if (ImGui::Button("全增强 (100%)", ImVec2(bw, 0))) { pbr.split_x = 1.0f; changed = true; }
         }
-        if (ImGui::Button("一键导出 14 层诊断图包 [Shift+F12]", ImVec2(-1.0f, 0.0f))) {
+        if (ImGui::Button("一键导出 20 层全量诊断图包 [Shift+F12]", ImVec2(-1.0f, 0.0f))) {
             pbr_request_diag_pack();
         }
         {
@@ -836,7 +856,9 @@ void pbr_overlay_draw(bool* open, uint32_t viewport_w, uint32_t viewport_h, floa
             "13 灰模校准 (Clay)",
             "14 全光源诊断 (Lights)",
             "15 阴影遮罩 (ShadowMask)",
-            "16 点光源 PBR 贡献 (PtLight PBR)"
+            "16 点光源 PBR 贡献 (PtLight PBR)",
+            "17 CSM 3D 对齐 (CSM Align)",
+            "18 体积光柱 (Volumetric Froxel)"
         };
         {
             const float orig_x = ImGui::GetCursorPosX();
@@ -967,6 +989,17 @@ void pbr_overlay_draw(bool* open, uint32_t viewport_w, uint32_t viewport_h, floa
                     if (ue_slider("atmo_den", "空气雾浓度", &pbr.atmo_density, 0.05f, 3.0f, 0.65f, "%.2f")) changed = true;
                     if (ue_slider("atmo_start", "起雾起始距离", &pbr.atmo_start_dist, 10.0f, 200.0f, 55.0f, "%.0f m")) changed = true;
                     if (ue_slider("atmo_halo", "太阳 Mie 光晕", &pbr.atmo_sun_halo, 0.0f, 2.5f, 0.75f, "%.2f")) changed = true;
+                }
+            }
+
+            if (ImGui::CollapsingHeader("真 3D 体积光柱 (Froxel)", ImGuiTreeNodeFlags_DefaultOpen)) {
+                if (ue_toggle("vol_on", "启用 3D Froxel 体积光柱", &pbr.volumetric_enable)) changed = true;
+                if (pbr.volumetric_enable) {
+                    if (ue_slider("vol_str", "体积光柱强度", &pbr.volumetric_strength, 0.0f, 2.0f, 0.65f, "%.2f")) changed = true;
+                    if (ue_slider("vol_den", "散射介质密度", &pbr.volumetric_density, 0.05f, 2.0f, 0.55f, "%.2f")) changed = true;
+                    if (ue_slider("vol_g", "前向各向异性 (Mie g)", &pbr.volumetric_anisotropy, 0.10f, 0.92f, 0.72f, "%.2f")) changed = true;
+                    if (ue_slider("vol_pt", "点光源体积光晕", &pbr.volumetric_pt_boost, 0.0f, 2.5f, 0.85f, "%.2f")) changed = true;
+                    if (ue_slider("vol_h", "低谷高度衰减率", &pbr.volumetric_height_falloff, 0.0f, 0.15f, 0.035f, "%.3f")) changed = true;
                 }
             }
 
@@ -1243,11 +1276,17 @@ constexpr DiagPackStep kDiagPackSteps[] = {
     {"06_matid.png", 5, 1.0f},
     {"07_gtao.png", 6, 1.0f},
     {"08_contact_shadow.png", 7, 1.0f},
-    {"09_ssgi.png", 9, 1.0f},
-    {"10_sky_ibl.png", 11, 1.0f},
-    {"11_lights.png", 14, 1.0f},
-    {"12_shadow_mask.png", 15, 1.0f},
-    {"13_ptlight_pbr.png", 16, 1.0f},
+    {"09_linear_depth.png", 8, 1.0f},
+    {"10_ssgi.png", 9, 1.0f},
+    {"11_ssr.png", 10, 1.0f},
+    {"12_sky_ibl.png", 11, 1.0f},
+    {"13_atmo.png", 12, 1.0f},
+    {"14_clay.png", 13, 1.0f},
+    {"15_lights.png", 14, 1.0f},
+    {"16_shadow_mask.png", 15, 1.0f},
+    {"17_ptlight_pbr.png", 16, 1.0f},
+    {"18_csm_align.png", 17, 1.0f},
+    {"19_volumetric.png", 18, 1.0f},
 };
 
 struct DiagPackState {
@@ -1333,7 +1372,13 @@ void write_diag_pack_meta(const std::filesystem::path& dir, const char* ts_str,
         "    \"delight_strength\": %.3f,\n"
         "    \"ssgi_emissive_boost\": %.3f,\n"
         "    \"atmo_height_fog\": %.3f,\n"
-        "    \"crystal_refract_strength\": %.3f\n"
+        "    \"crystal_refract_strength\": %.3f,\n"
+        "    \"volumetric_enable\": %s,\n"
+        "    \"volumetric_strength\": %.3f,\n"
+        "    \"volumetric_density\": %.3f,\n"
+        "    \"volumetric_anisotropy\": %.3f,\n"
+        "    \"volumetric_pt_boost\": %.3f,\n"
+        "    \"volumetric_height_falloff\": %.4f\n"
         "  },\n"
         "  \"light_snapshot\": {\n"
         "    \"valid\": %s,\n"
@@ -1373,6 +1418,9 @@ void write_diag_pack_meta(const std::filesystem::path& dir, const char* ts_str,
         cfg.temporal_motion_vectors ? "true" : "false",
         cfg.macro_variation, cfg.micro_normal_strength, cfg.delight_strength,
         cfg.ssgi_emissive_boost, cfg.atmo_height_fog, cfg.crystal_refract_strength,
+        cfg.volumetric_enable ? "true" : "false",
+        cfg.volumetric_strength, cfg.volumetric_density, cfg.volumetric_anisotropy,
+        cfg.volumetric_pt_boost, cfg.volumetric_height_falloff,
         ls.valid ? "true" : "false", ls.sun_active ? "true" : "false", ls.sun_weight,
         ls.has_time_of_day ? "true" : "false", ls.time_of_day,
         ls.sun_simulated ? "true" : "false",

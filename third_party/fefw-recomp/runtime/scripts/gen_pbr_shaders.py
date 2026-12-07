@@ -409,7 +409,7 @@ layout(set = 0, binding = 5, std140) uniform CsLightsUbo {
     vec4 cfg8;
     vec4 cfg9;             // x: char_shadow_weight, y: char_armor_spec, z: cs_full_res, w: moon_strength
     vec4 cfg10;            // x: relink_char_light_couple, y: macro_variation, z: micro_normal_strength, w: delight_strength
-    vec4 cfg11;            // x: atmo_height_fog, y: crystal_refract_strength, zw: reserved
+    vec4 cfg11;            // x: atmo_height_fog, y: crystal_refract_strength, z: volumetric_strength, w: froxel_active
 } cs_ubo;
 
 layout(push_constant) uniform Push {
@@ -908,6 +908,316 @@ void main() {
 }
 """
 
+CSM_COPY_COMP = r"""#version 450
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(set = 0, binding = 0) uniform sampler2D u_src;
+layout(set = 0, binding = 1, r32f) writeonly uniform image2D u_dst;
+
+layout(push_constant) uniform Push {
+    vec4 dims; // dst_w, dst_h, 1/dst_w, 1/dst_h
+} pc;
+
+void main() {
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 sz = ivec2(pc.dims.xy + 0.5);
+    if (p.x >= sz.x || p.y >= sz.y) return;
+    vec2 uv = (vec2(p) + 0.5) * pc.dims.zw;
+    float d = textureLod(u_src, uv, 0.0).r;
+    imageStore(u_dst, p, vec4(d, 0.0, 0.0, 1.0));
+}
+"""
+
+FROXEL_INJECT_COMP = r"""#version 450
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform sampler2D u_csm0;
+layout(set = 0, binding = 1) uniform sampler2D u_csm1;
+layout(set = 0, binding = 2) uniform sampler2D u_csm2;
+layout(set = 0, binding = 3) uniform sampler2D u_sky_probe;
+layout(set = 0, binding = 4) uniform sampler3D u_froxel_prev;
+layout(set = 0, binding = 5, rgba16f) writeonly uniform image3D u_froxel_curr;
+
+layout(set = 0, binding = 6, std140) uniform CompUbo {
+    vec4 dims;
+    vec4 proj_xy;
+    vec4 inv_v_row0;
+    vec4 inv_v_row1;
+    vec4 inv_v_row2;
+    vec4 inv_v_trans;
+    vec4 manual_sun_ws;
+    vec4 engine_sun_dir;
+    vec4 engine_sun_col;
+    vec4 engine_amb_col;
+    vec4 engine_char_dir;
+    vec4 pt_pos_rad[8];
+    vec4 pt_col_int[8];
+    vec4 cfg0;
+    vec4 cfg1;
+    vec4 cfg2;
+    vec4 cfg3;
+    vec4 cfg4;
+    vec4 cfg5;
+    vec4 cfg6;
+    vec4 cfg7;
+    vec4 cfg8;
+    vec4 cfg9;
+    vec4 cfg10;
+    vec4 cfg11;
+    vec4 csm_m0[4];
+    vec4 csm_m1[4];
+    vec4 csm_m2[4];
+    vec4 csm_dist;
+    vec4 csm_bias;
+} ubo;
+
+layout(push_constant) uniform Push {
+    vec4 c2p_row0;
+    vec4 c2p_row1;
+    vec4 c2p_row2;
+    vec4 prev_proj_xy;   // x: |p32|/p00, y: |p32|/|p11|, z: jit_x, w: jit_y
+    vec4 vol_params;     // x: density, y: anisotropy, z: pt_boost, w: height_falloff
+    vec4 vol_misc;       // x: z_near, y: z_far, z: frame_jitter, w: reset_history
+    vec4 grid_dims;      // x: 160, y: 90, z: 64, w: 1/64
+} pc;
+
+float ign3(ivec3 p) {
+    vec3 f = vec3(p);
+    return fract(52.9829189 * fract(dot(f, vec3(0.06711056, 0.00583715, 0.13274122))));
+}
+
+vec3 vs_to_ws_vec_f(vec3 v) {
+    if (ubo.inv_v_row0.w < 0.5) return v;
+    return vec3(dot(ubo.inv_v_row0.xyz, v),
+                dot(ubo.inv_v_row1.xyz, v),
+                dot(ubo.inv_v_row2.xyz, v));
+}
+
+vec3 csm_proj_vs_f(vec4 m[4], vec3 view_pos) {
+    return (m[0] * view_pos.x + m[1] * view_pos.y + m[2] * view_pos.z + m[3]).xyz;
+}
+
+float sample_csm_vol(vec3 view_pos) {
+    if (ubo.csm_dist.w < 0.5) return 0.0;
+
+    vec3 p0 = csm_proj_vs_f(ubo.csm_m0, view_pos);
+    if (all(greaterThanEqual(p0.xy, vec2(0.002))) && all(lessThanEqual(p0.xy, vec2(0.998))) &&
+        p0.z >= 0.0 && p0.z <= 1.0) {
+        float sd = textureLod(u_csm0, p0.xy, 0.0).r;
+        float b = max(ubo.csm_bias.x * 2.5, 0.00045);
+        return (sd >= 0.9999 || (p0.z - b) <= sd) ? 1.0 : 0.0;
+    }
+
+    vec3 p1 = csm_proj_vs_f(ubo.csm_m1, view_pos);
+    if (all(greaterThanEqual(p1.xy, vec2(0.002))) && all(lessThanEqual(p1.xy, vec2(0.998))) &&
+        p1.z >= 0.0 && p1.z <= 1.0) {
+        float sd = textureLod(u_csm1, p1.xy, 0.0).r;
+        float b = max(ubo.csm_bias.y * 2.0, 0.00075);
+        return (sd >= 0.9999 || (p1.z - b) <= sd) ? 1.0 : 0.0;
+    }
+
+    vec3 p2 = csm_proj_vs_f(ubo.csm_m2, view_pos);
+    if (all(greaterThanEqual(p2.xy, vec2(0.002))) && all(lessThanEqual(p2.xy, vec2(0.998))) &&
+        p2.z >= 0.0 && p2.z <= 1.0) {
+        float sd = textureLod(u_csm2, p2.xy, 0.0).r;
+        float b = max(ubo.csm_bias.z * 1.5, 0.00150);
+        return (sd >= 0.9999 || (p2.z - b) <= sd) ? 1.0 : 0.0;
+    }
+
+    return 1.0;
+}
+
+float hg_phase(float cos_t, float g) {
+    float g2 = g * g;
+    float denom = max(1.0 + g2 - 2.0 * g * cos_t, 0.03);
+    return (1.0 - g2) / (12.5663706 * pow(denom, 1.5));
+}
+
+void main() {
+    ivec3 gid = ivec3(gl_GlobalInvocationID.xyz);
+    ivec3 gsz = ivec3(pc.grid_dims.xyz + 0.5);
+    if (gid.x >= gsz.x || gid.y >= gsz.y || gid.z >= gsz.z) return;
+
+    vec2 uv = (vec2(gid.xy) + 0.5) / pc.grid_dims.xy;
+    float z_near = pc.vol_misc.x;
+    float z_far = pc.vol_misc.y;
+    float log_ratio = log(z_far / z_near);
+    float t_c = (float(gid.z) + 0.5) * pc.grid_dims.w;
+    float dist_c = z_near * exp(log_ratio * t_c);
+    float jit = fract(ign3(gid) + pc.vol_misc.z);
+    float t_jit = (float(gid.z) + jit) * pc.grid_dims.w;
+    float dist_jit = z_near * exp(log_ratio * t_jit);
+
+    vec2 ndc = vec2(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
+    vec3 view_dir_u = vec3(ndc.x * ubo.proj_xy.x, ndc.y * ubo.proj_xy.y, -1.0);
+    vec3 view_pos_c = view_dir_u * dist_c;
+    vec3 view_pos_jit = view_dir_u * dist_jit;
+    vec3 cam_ws = (ubo.inv_v_trans.w > 0.5) ? ubo.inv_v_trans.xyz : vec3(0.0);
+    vec3 ray_vs_dir = vs_to_ws_vec_f(view_dir_u);
+    vec3 world_pos_c = (ubo.inv_v_trans.w > 0.5) ? (cam_ws + ray_vs_dir * dist_c) : view_pos_c;
+
+    float dy = (ubo.inv_v_trans.w > 0.5) ? max(world_pos_c.y - ubo.inv_v_trans.y + 12.0, 0.0) : 0.0;
+    float height_w = exp(-dy * pc.vol_params.w);
+    float sigma_t = 0.0026 * pc.vol_params.x * height_w;
+
+    bool have_eng = (ubo.engine_amb_col.a > 0.5);
+    vec3 sun_dir_ws = (ubo.manual_sun_ws.w > 0.5 && have_eng)
+        ? normalize(ubo.engine_sun_dir.xyz)
+        : normalize(ubo.manual_sun_ws.xyz);
+    float sun_w = have_eng ? clamp(ubo.engine_sun_dir.w, 0.0, 1.0) : 1.0;
+
+    vec3 ray_ws = normalize(ray_vs_dir);
+    float cos_t = dot(ray_ws, sun_dir_ws);
+    float g_fwd = clamp(pc.vol_params.y, 0.10, 0.92);
+    float phase_fwd = min(hg_phase(cos_t, g_fwd), 2.8);
+    float fwd_gate = smoothstep(-0.15, 0.55, cos_t);
+    float phase = phase_fwd * (0.18 + 1.05 * fwd_gate) + 0.018 * (0.35 + 0.65 * fwd_gate);
+
+    float sun_elev = clamp(sun_dir_ws.y, 0.0, 1.0);
+    float golden_w = 1.0 - smoothstep(0.18, 0.62, sun_elev);
+    float elev_gain = mix(1.0, 1.75, golden_w);
+
+    vec3 sun_raw = have_eng
+        ? max(ubo.engine_sun_col.rgb * ubo.engine_sun_col.a, vec3(0.0))
+        : vec3(3.5, 3.2, 2.8);
+    vec3 sun_col = (sun_raw / (vec3(1.0) + sun_raw * 0.55)) * 0.60;
+    float sun_luma = max(dot(sun_col, vec3(0.2126, 0.7152, 0.0722)), 1e-4);
+    vec3 warm_tint = mix(vec3(1.04, 1.01, 0.94), vec3(1.22, 0.96, 0.68), golden_w);
+    sun_col = max(mix(vec3(sun_luma), sun_col * warm_tint, 1.20), vec3(0.0));
+    float sun_vis = sample_csm_vol(view_pos_jit);
+
+    float shaft_dist_fade = exp(-dist_c * 0.022);
+    float sun_sigma = 0.0048 * pc.vol_params.x * height_w * shaft_dist_fade * elev_gain;
+    vec3 scat_per_m = sun_col * (sun_vis * phase * sun_w * sun_sigma);
+
+    if (ubo.cfg9.w > 0.001 && sun_w < 0.25 && have_eng && ubo.engine_sun_dir.y > 0.08) {
+        float night_w = (1.0 - smoothstep(0.0, 0.25, sun_w)) * smoothstep(0.08, 0.22, ubo.engine_sun_dir.y);
+        float moon_vis = (ubo.csm_dist.w > 0.5) ? mix(0.45, 1.0, sun_vis) : 0.65;
+        vec3 moon_col = vec3(0.12, 0.20, 0.35) * clamp(ubo.cfg9.w, 0.0, 2.0);
+        scat_per_m += moon_col * (moon_vis * phase * night_w * (0.0018 * pc.vol_params.x * height_w * shaft_dist_fade));
+    }
+
+    int n_pts = clamp(int(ubo.engine_char_dir.w + 0.5), 0, 8);
+    if (pc.vol_params.z > 0.001 && ubo.inv_v_trans.w > 0.5 && n_pts > 0) {
+        float dist_a = z_near * exp(log_ratio * ((float(gid.z) + 0.25) * pc.grid_dims.w));
+        float dist_b = z_near * exp(log_ratio * ((float(gid.z) + 0.75) * pc.grid_dims.w));
+        vec3 wp_a = cam_ws + ray_vs_dir * dist_a;
+        vec3 wp_b = cam_ws + ray_vs_dir * dist_b;
+        vec3 pt_in = vec3(0.0);
+        for (int i = 0; i < n_pts; ++i) {
+            vec3 pt_pos = ubo.pt_pos_rad[i].xyz;
+            float pt_rad = max(ubo.pt_pos_rad[i].w, 0.5);
+            if (pt_rad > 45.0 && ubo.pt_col_int[i].w < 0.15) continue;
+            float halo_rad = clamp(pt_rad * 0.38, 1.2, 5.5);
+            vec3 raw_lcol = max(ubo.pt_col_int[i].rgb, vec3(0.0));
+            float lmax = max(raw_lcol.r, max(raw_lcol.g, raw_lcol.b));
+            if (lmax < 1e-4) continue;
+            vec3 pt_col = raw_lcol / (1.0 + lmax * 0.25);
+            float e_sum = 0.0;
+            for (int s = 0; s < 2; ++s) {
+                vec3 wp_s = (s == 0) ? wp_a : wp_b;
+                vec3 dvec = pt_pos - wp_s;
+                float d = length(dvec);
+                if (d < halo_rad) {
+                    float u = d / halo_rad;
+                    float win = clamp(1.0 - u * u, 0.0, 1.0);
+                    float att = (win * win * win) / (1.0 + 1.25 * d * d);
+                    float pt_cos = dot(ray_ws, dvec / max(d, 1e-4));
+                    float pt_phase = mix(0.45, 0.95, clamp(pt_cos * 0.5 + 0.5, 0.0, 1.0));
+                    e_sum += att * pt_phase;
+                }
+            }
+            if (e_sum > 0.0) {
+                pt_in += pt_col * (0.5 * e_sum);
+            }
+        }
+        float dens_scale = mix(0.45, 1.45, clamp(pc.vol_params.x * 0.5, 0.0, 1.0));
+        vec3 pt_scat = pt_in * (0.12 * pc.vol_params.z * dens_scale);
+        scat_per_m += pt_scat / (vec3(1.0) + pt_scat * 6.0);
+    }
+
+    vec4 cur_val = vec4(scat_per_m, sigma_t);
+
+    if (pc.vol_misc.w < 0.5) {
+        vec4 vp4 = vec4(view_pos_c, 1.0);
+        vec3 prev_vs = vec3(dot(pc.c2p_row0, vp4), dot(pc.c2p_row1, vp4), dot(pc.c2p_row2, vp4));
+        float prev_dist = -prev_vs.z;
+        if (prev_dist > z_near * 0.85 && prev_dist < z_far * 1.05) {
+            vec2 pndc = vec2(prev_vs.x / max(prev_dist * pc.prev_proj_xy.x, 1e-5),
+                             prev_vs.y / max(prev_dist * pc.prev_proj_xy.y, 1e-5));
+            vec2 puv = vec2(pndc.x * 0.5 + 0.5, 0.5 - pndc.y * 0.5);
+            float pt = log(clamp(prev_dist, z_near, z_far) / z_near) / log_ratio;
+            if (all(greaterThanEqual(puv, vec2(0.0))) && all(lessThanEqual(puv, vec2(1.0))) && pt >= 0.0 && pt <= 1.0) {
+                vec4 prev_val = textureLod(u_froxel_prev, vec3(puv, pt), 0.0);
+                cur_val = mix(prev_val, cur_val, 0.14);
+            }
+        }
+    }
+
+    imageStore(u_froxel_curr, gid, max(cur_val, vec4(0.0)));
+}
+"""
+
+FROXEL_INTEGRATE_COMP = r"""#version 450
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform sampler3D u_froxel_curr;
+layout(set = 0, binding = 1, rgba16f) writeonly uniform image3D u_froxel_acc;
+
+layout(push_constant) uniform Push {
+    vec4 params;  // x: 160, y: 90, z: z_near, w: z_far
+    vec4 params2; // x: sun_w
+} pc;
+
+void main() {
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (p.x >= int(pc.params.x + 0.5) || p.y >= int(pc.params.y + 0.5)) return;
+
+    float z_near = pc.params.z;
+    float z_far = pc.params.w;
+    float ratio = z_far / z_near;
+    ivec2 gmax = ivec2(int(pc.params.x + 0.5) - 1, int(pc.params.y + 0.5) - 1);
+    float day_w = clamp(pc.params2.x, 0.0, 1.0);
+    const vec3 luma_w = vec3(0.2126, 0.7152, 0.0722);
+    float ray_shadow_seen = 0.0;
+
+    vec3 accum_rgb = vec3(0.0);
+    float accum_trans = 1.0;
+
+    for (int iz = 0; iz < 64; ++iz) {
+        float z0 = z_near * pow(ratio, float(iz) / 64.0);
+        float z1 = z_near * pow(ratio, float(iz + 1) / 64.0);
+        float ds = max(z1 - z0, 0.01);
+
+        vec4 cell = texelFetch(u_froxel_curr, ivec3(p, iz), 0);
+        float sigma = max(cell.a, 0.0);
+        float slice_trans = exp(-sigma * ds);
+        vec3 slice_scat = cell.rgb * (1.0 - slice_trans) / max(sigma, 1e-5);
+
+        if (day_w > 0.05 && iz < 48) {
+            float c_l = dot(cell.rgb, luma_w);
+            float l0 = dot(texelFetch(u_froxel_curr, ivec3(clamp(p + ivec2(-3, 0), ivec2(0), gmax), iz), 0).rgb, luma_w);
+            float l1 = dot(texelFetch(u_froxel_curr, ivec3(clamp(p + ivec2( 3, 0), ivec2(0), gmax), iz), 0).rgb, luma_w);
+            float l2 = dot(texelFetch(u_froxel_curr, ivec3(clamp(p + ivec2( 0,-3), ivec2(0), gmax), iz), 0).rgb, luma_w);
+            float l3 = dot(texelFetch(u_froxel_curr, ivec3(clamp(p + ivec2( 0, 3), ivec2(0), gmax), iz), 0).rgb, luma_w);
+            float n_min = min(min(l0, l1), min(l2, l3));
+            float n_max = max(max(l0, l1), max(l2, l3));
+            if (c_l < 0.25 * n_max && n_max > 0.0004) {
+                ray_shadow_seen = min(ray_shadow_seen + 0.14, 1.0);
+            }
+            float edge_c = clamp((c_l - n_min) / max(c_l, 0.0004), 0.0, 1.0);
+            float shaft_boost = mix(1.0, 2.35, clamp(max(edge_c, ray_shadow_seen * 0.75), 0.0, 1.0) * day_w);
+            slice_scat *= shaft_boost;
+        }
+
+        accum_rgb += accum_trans * slice_scat;
+        accum_trans *= slice_trans;
+
+        imageStore(u_froxel_acc, ivec3(p, iz), vec4(accum_rgb, accum_trans));
+    }
+}
+"""
+
 COMPOSITE_COMP = r"""#version 450
 layout(local_size_x = 8, local_size_y = 8) in;
 
@@ -921,9 +1231,13 @@ layout(set = 0, binding = 6) uniform sampler2D u_shadow_raw;
 layout(set = 0, binding = 7) uniform sampler2D u_ssr_hist;
 layout(set = 0, binding = 8) uniform sampler2D u_sky_probe;
 layout(set = 0, binding = 9) uniform sampler2D u_shadow_mask;
-layout(set = 0, binding = 10, rgba16f) writeonly uniform image2D u_out;
+layout(set = 0, binding = 10) uniform sampler2D u_csm0;
+layout(set = 0, binding = 11) uniform sampler2D u_csm1;
+layout(set = 0, binding = 12) uniform sampler2D u_csm2;
+layout(set = 0, binding = 13) uniform sampler3D u_froxel_acc;
+layout(set = 0, binding = 14, rgba16f) writeonly uniform image2D u_out;
 
-layout(set = 0, binding = 11, std140) uniform CompUbo {
+layout(set = 0, binding = 15, std140) uniform CompUbo {
     vec4 dims;             // x: w, y: h, z: 1/w, w: 1/h
     vec4 proj_xy;          // x: |p32|/p00, y: |p32|/|p11|, z: jit_x, w: jit_y
     vec4 inv_v_row0;       // xyz: row 0 of inv(view) rotation, w: cam_valid
@@ -948,7 +1262,12 @@ layout(set = 0, binding = 11, std140) uniform CompUbo {
     vec4 cfg8;             // x: relink_foliage_sss, y: relink_black_lift, z: shadow_mask_valid, w: point_light_pbr_strength
     vec4 cfg9;             // x: char_shadow_weight, y: char_armor_spec, z: cs_full_res, w: moon_strength
     vec4 cfg10;            // x: relink_char_light_couple, y: macro_variation, z: micro_normal_strength, w: delight_strength
-    vec4 cfg11;            // x: atmo_height_fog, y: crystal_refract_strength, zw: reserved
+    vec4 cfg11;            // x: atmo_height_fog, y: crystal_refract_strength, z: volumetric_strength, w: froxel_active
+    vec4 csm_m0[4];        // LightViewProj cascade 0
+    vec4 csm_m1[4];        // LightViewProj cascade 1
+    vec4 csm_m2[4];        // LightViewProj cascade 2
+    vec4 csm_dist;         // x: d0, y: d1, z: d2, w: csm_valid
+    vec4 csm_bias;         // x: b0, y: b1, z: b2, w: convention_flags
 } ubo;
 
 float hash21(vec2 p) {
@@ -1067,6 +1386,52 @@ bool draw_light_swatches(ivec2 p, vec3 sun_dir_ws, float sun_w, out vec3 sw_out)
     else if (slot == 2) sw_out = ubo.engine_amb_col.rgb;
     else sw_out = ubo.pt_col_int[slot - 3].rgb;
     return true;
+}
+
+vec3 csm_proj_vs(vec4 m[4], vec3 view_pos) {
+    return (m[0] * view_pos.x + m[1] * view_pos.y + m[2] * view_pos.z + m[3]).xyz;
+}
+
+float sample_csm_3d(vec3 view_pos, out int cascade_idx, out vec3 dbg_uvz) {
+    cascade_idx = -1;
+    dbg_uvz = vec3(0.0);
+    if (ubo.csm_dist.w < 0.5) return 1.0;
+
+    vec3 p0 = csm_proj_vs(ubo.csm_m0, view_pos);
+    if (all(greaterThanEqual(p0.xy, vec2(0.002))) && all(lessThanEqual(p0.xy, vec2(0.998))) &&
+        p0.z >= 0.0 && p0.z <= 1.0) {
+        cascade_idx = 0;
+        dbg_uvz = p0;
+        float sd = textureLod(u_csm0, p0.xy, 0.0).r;
+        return (sd >= 0.9999 || (p0.z - ubo.csm_bias.x) <= sd) ? 1.0 : 0.0;
+    }
+
+    vec3 p1 = csm_proj_vs(ubo.csm_m1, view_pos);
+    if (all(greaterThanEqual(p1.xy, vec2(0.002))) && all(lessThanEqual(p1.xy, vec2(0.998))) &&
+        p1.z >= 0.0 && p1.z <= 1.0) {
+        cascade_idx = 1;
+        dbg_uvz = p1;
+        float sd = textureLod(u_csm1, p1.xy, 0.0).r;
+        return (sd >= 0.9999 || (p1.z - ubo.csm_bias.y) <= sd) ? 1.0 : 0.0;
+    }
+
+    vec3 p2 = csm_proj_vs(ubo.csm_m2, view_pos);
+    if (all(greaterThanEqual(p2.xy, vec2(0.002))) && all(lessThanEqual(p2.xy, vec2(0.998))) &&
+        p2.z >= 0.0 && p2.z <= 1.0) {
+        cascade_idx = 2;
+        dbg_uvz = p2;
+        float sd = textureLod(u_csm2, p2.xy, 0.0).r;
+        return (sd >= 0.9999 || (p2.z - ubo.csm_bias.z) <= sd) ? 1.0 : 0.0;
+    }
+
+    return 1.0;
+}
+
+vec4 sample_froxel(vec2 uv, float dist) {
+    float z_near = 0.5;
+    float z_far = 260.0;
+    float fz = log(clamp(dist, z_near, z_far) / z_near) / log(z_far / z_near);
+    return textureLod(u_froxel_acc, vec3(uv, clamp(fz, 0.0, 1.0)), 0.0);
 }
 
 void main() {
@@ -1195,7 +1560,93 @@ void main() {
             imageStore(u_out, p, vec4(0.0, 0.0, 0.0, 1.0));
             return;
         }
-        imageStore(u_out, p, scene);
+        if (dbg == 17) {
+            if (p.y >= 16 && p.y < 52 && p.x >= 16 && p.x < 160) {
+                int rel_x = p.x - 16;
+                if ((rel_x % 36) < 32) {
+                    int slot = rel_x / 36;
+                    vec3 sw = (slot == 0) ? ((ubo.csm_dist.w > 0.5) ? vec3(0.05, 0.85, 0.20) : vec3(0.85, 0.05, 0.05))
+                            : (slot == 1) ? vec3(0.15, 0.85, 0.95)
+                            : (slot == 2) ? vec3(0.95, 0.85, 0.15)
+                                          : vec3(0.95, 0.45, 0.15);
+                    imageStore(u_out, p, vec4(hdr_debug_map(sw), 1.0));
+                    return;
+                }
+            }
+            imageStore(u_out, p, vec4(scene.rgb * 0.18, 1.0));
+            return;
+        }
+        if (dbg == 18) {
+            if (p.y >= 16 && p.y < 52 && p.x >= 16 && p.x < 52) {
+                vec3 sw = (ubo.cfg11.w > 0.5) ? vec3(0.05, 0.85, 0.20) : vec3(0.85, 0.05, 0.05);
+                imageStore(u_out, p, vec4(hdr_debug_map(sw), 1.0));
+                return;
+            }
+            vec4 fvol = (ubo.cfg11.w > 0.5) ? sample_froxel(uv, 260.0) : vec4(0.0, 0.0, 0.0, 1.0);
+            imageStore(u_out, p, vec4(hdr_debug_map(fvol.rgb * 2.5), 1.0));
+            return;
+        }
+        vec3 sky_out = scene.rgb;
+        if (dbg == 0 && ubo.cfg11.w > 0.5 && ubo.cfg11.z > 0.001 && uv.x <= ubo.cfg0.w) {
+            vec4 fvol = sample_froxel(uv, 260.0);
+            float vol_str = ubo.cfg11.z;
+            vec3 vol_raw = max(fvol.rgb * vol_str, vec3(0.0));
+            vec3 vol_rgb = vol_raw / (vec3(1.0) + vol_raw * 1.4);
+            float vol_trans = mix(1.0, fvol.a, clamp(vol_str * 0.15, 0.0, 0.28));
+            sky_out = sky_out * vol_trans + vol_rgb;
+        }
+        imageStore(u_out, p, vec4(max(sky_out, vec3(0.0)), scene.a));
+        return;
+    }
+
+    if (dbg == 18) {
+        if (p.y >= 16 && p.y < 52 && p.x >= 16 && p.x < 52) {
+            vec3 sw = (ubo.cfg11.w > 0.5) ? vec3(0.05, 0.85, 0.20) : vec3(0.85, 0.05, 0.05);
+            imageStore(u_out, p, vec4(hdr_debug_map(sw), 1.0));
+            return;
+        }
+        vec4 fvol = (ubo.cfg11.w > 0.5) ? sample_froxel(uv, center_z) : vec4(0.0, 0.0, 0.0, 1.0);
+        float near_w = smoothstep(0.35, 1.5, center_z);
+        imageStore(u_out, p, vec4(hdr_debug_map(fvol.rgb * 2.5 * near_w), 1.0));
+        return;
+    }
+
+    if (dbg == 17) {
+        if (p.y >= 16 && p.y < 52 && p.x >= 16 && p.x < 160) {
+            int rel_x = p.x - 16;
+            if ((rel_x % 36) < 32) {
+                int slot = rel_x / 36;
+                vec3 sw = (slot == 0) ? ((ubo.csm_dist.w > 0.5) ? vec3(0.05, 0.85, 0.20) : vec3(0.85, 0.05, 0.05))
+                        : (slot == 1) ? vec3(0.15, 0.85, 0.95)
+                        : (slot == 2) ? vec3(0.95, 0.85, 0.15)
+                                      : vec3(0.95, 0.45, 0.15);
+                imageStore(u_out, p, vec4(hdr_debug_map(sw), 1.0));
+                return;
+            }
+        }
+        vec3 view_pos = uv_to_view(uv, center_z);
+        int casc = -1;
+        vec3 dbg_uvz = vec3(0.0);
+        float csm_vis = sample_csm_3d(view_pos, casc, dbg_uvz);
+        bool sm_lit = (!have_sm) || (sm.r > 0.5);
+        bool csm_lit = (csm_vis > 0.5);
+        vec3 casc_tint = (casc == 0) ? vec3(0.68, 0.84, 0.88)
+                       : (casc == 1) ? vec3(0.86, 0.84, 0.66)
+                       : (casc == 2) ? vec3(0.84, 0.72, 0.88)
+                                     : vec3(0.50, 0.50, 0.50);
+        vec3 vis_col;
+        if (casc < 0) {
+            vis_col = vec3(0.35, 0.35, 0.12);
+        } else if (csm_lit && sm_lit) {
+            vis_col = casc_tint;
+        } else if (!csm_lit && !sm_lit) {
+            vis_col = vec3(0.12, 0.16, 0.28);
+        } else if (!csm_lit && sm_lit) {
+            vis_col = vec3(0.10, 0.90, 0.20); // CSM shadowed, native SunShadowMask lit
+        } else {
+            vis_col = vec3(0.90, 0.15, 0.75); // CSM lit, native SunShadowMask shadowed (char/cloud/mismatch)
+        }
+        imageStore(u_out, p, vec4(hdr_debug_map(vis_col), 1.0));
         return;
     }
 
@@ -1664,26 +2115,39 @@ void main() {
 
         // 4.5d) Multi-Layer Translucent Eye (Cornea IBL + Dual Catchlight + Iris Caustic)
         if (toon_row == 1u && metalness < 0.15 && center_z < 8.0 && raw_albedo_luma > 0.015) {
-            float eye_fres = 0.06 + 0.94 * pow(1.0 - NdotV, 3.5);
+            float iris_sat = max(max(gcol.r, gcol.g), gcol.b) - min(min(gcol.r, gcol.g), gcol.b);
+            float iris_mask = smoothstep(0.10, 0.28, iris_sat);
+            float gcol_min = min(gcol.r, min(gcol.g, gcol.b));
+            float sclera_w = smoothstep(0.60, 0.88, gcol_min) * (1.0 - iris_mask);
+
+            vec3 eye_kcol = min(k_col, vec3(1.15));
+            vec3 eye_zen = min(zen, vec3(0.85));
+
+            float eye_fres = 0.06 + 0.88 * pow(1.0 - NdotV, 3.5);
             vec3 eye_sky = max(min(hemi_sky, vec3(0.75)), vec3(0.10, 0.14, 0.22));
-            vec3 cornea_refl = eye_sky * eye_fres * eye_light_floor * 0.95;
+            vec3 cornea_refl = eye_sky * eye_fres * eye_light_floor * 0.90;
 
             vec3 H_eye = normalize(k_dir + (-V_ray_ws));
-            float catch1 = pow(max(dot(N_ws, H_eye), 0.0), 72.0) * 1.35 * mix(0.45, 1.0, k_vis);
+            float catch1 = pow(max(dot(N_ws, H_eye), 0.0), 128.0) * 0.48 * mix(0.45, 1.0, k_vis) * eye_light_floor;
             vec3 sky_dir2 = normalize(vec3(-k_dir.x * 0.5, 0.88, -k_dir.z * 0.5));
             vec3 H_eye2 = normalize(sky_dir2 + (-V_ray_ws));
-            float catch2 = pow(max(dot(N_ws, H_eye2), 0.0), 32.0) * 0.38;
-            float wet_sheen = pow(NdotV, 16.0) * 0.12;
-            vec3 catch_col = k_col * catch1 + mix(zen, vec3(1.0), 0.55) * (catch2 + wet_sheen);
+            float catch2 = pow(max(dot(N_ws, H_eye2), 0.0), 48.0) * 0.18 * eye_light_floor;
+            float wet_sheen = pow(NdotV, 16.0) * 0.08 * eye_light_floor;
+            vec3 catch_col = (eye_kcol * catch1 + mix(eye_zen, vec3(1.0), 0.55) * (catch2 + wet_sheen))
+                           * mix(1.0, 0.25, sclera_w);
 
             float caustic_w = pow(clamp(dot(-N_ws, k_dir) * 0.5 + 0.5, 0.0, 1.0), 2.2)
                             * smoothstep(0.05, 0.45, NdotV);
-            float iris_sat = max(max(gcol.r, gcol.g), gcol.b) - min(min(gcol.r, gcol.g), gcol.b);
-            float iris_mask = smoothstep(0.10, 0.28, iris_sat);
-            vec3 iris_caustic = albedo_lin * k_col * caustic_w * iris_mask * 0.85 * eye_light_floor;
+            vec3 iris_caustic = albedo_lin * eye_kcol * caustic_w * iris_mask * 0.85 * eye_light_floor;
 
             float dist_fade = 1.0 - smoothstep(4.5, 8.0, center_z);
-            out_rgb += (cornea_refl + catch_col + iris_caustic) * dist_fade;
+            vec3 eye_add = max(cornea_refl + catch_col + iris_caustic, vec3(0.0)) * dist_fade;
+            // Shoulder curve: 0..knee is 100% untouched (full normal-angle upgrade), >knee smoothly caps below bloom
+            float knee = mix(0.18, 0.35, max(day_b, smoothstep(0.08, 0.35, raw_scene_luma)));
+            float head = mix(0.16, 0.30, max(day_b, smoothstep(0.08, 0.35, raw_scene_luma)));
+            vec3 over = max(eye_add - vec3(knee), vec3(0.0));
+            eye_add = min(eye_add, vec3(knee)) + over / (vec3(1.0) + over / max(head, 0.05));
+            out_rgb += eye_add;
         }
 
         // 4.5e) Anisotropic Hair Specular ("Angel Ring": Mythra=123, Pyra=4)
@@ -1800,6 +2264,15 @@ void main() {
         return;
     }
 
+    if (ubo.cfg11.w > 0.5 && ubo.cfg11.z > 0.001) {
+        vec4 fvol = sample_froxel(uv, center_z);
+        float vol_str = ubo.cfg11.z * smoothstep(0.35, 1.5, center_z);
+        vec3 vol_raw = max(fvol.rgb * vol_str, vec3(0.0));
+        vec3 vol_rgb = vol_raw / (vec3(1.0) + vol_raw * 1.4);
+        float vol_trans = mix(1.0, fvol.a, clamp(vol_str * 0.15, 0.0, 0.28));
+        out_rgb = out_rgb * vol_trans + vol_rgb;
+    }
+
     if (is_relink && ubo.cfg8.y > 0.0001) {
         float out_luma = dot(max(out_rgb, vec3(0.0)), luma_w);
         out_rgb = max(out_rgb, vec3(0.0)) + vec3(ubo.cfg8.y) * vec3(0.92, 0.95, 1.08) * (1.0 - smoothstep(0.0, 0.04, out_luma));
@@ -1882,6 +2355,9 @@ SHADERS = [
     ("kPbrSsrCs", "pbr_ssr.comp", SSR_COMP),
     ("kPbrTemporalDenoiseCs", "pbr_temporal.comp", TEMPORAL_DENOISE_COMP),
     ("kPbrShadowFilterCs", "pbr_shadow_filter.comp", SHADOW_FILTER_COMP),
+    ("kPbrCsmCopyCs", "pbr_csm_copy.comp", CSM_COPY_COMP),
+    ("kPbrFroxelInjectCs", "pbr_froxel_inject.comp", FROXEL_INJECT_COMP),
+    ("kPbrFroxelIntegrateCs", "pbr_froxel_integrate.comp", FROXEL_INTEGRATE_COMP),
     ("kPbrCompositeCs", "pbr_composite.comp", COMPOSITE_COMP),
 ]
 

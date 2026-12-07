@@ -257,6 +257,12 @@ struct PbrLightingLive {
     float ssgi_emissive_boost = 0.85f;
     float atmo_height_fog = 0.55f;
     float crystal_refract_strength = 0.75f;
+    bool volumetric_enable = true;
+    float volumetric_strength = 0.75f;
+    float volumetric_density = 0.55f;
+    float volumetric_anisotropy = 0.72f;
+    float volumetric_pt_boost = 0.45f;
+    float volumetric_height_falloff = 0.035f;
 };
 PbrLightingLive pbr_lighting_live();
 void set_pbr_lighting_live(const PbrLightingLive& s);
@@ -292,6 +298,17 @@ struct PbrLightSnapshot {
 };
 void pbr_set_light_snapshot(const PbrLightSnapshot& snap);
 PbrLightSnapshot pbr_light_snapshot();
+
+struct PbrCsmSnapshot {
+    bool valid = false;
+    uint64_t serial = 0;
+    float mat[3][16] = {};   // raw 16 floats each from DrPixlShadowCacheMan + {0x5cb0, 0xc250, 0x127f0}
+    float dist[3] = {};      // split distances (+0x5c50, +0xc1f0, +0x12790)
+    float bias[3] = {};      // shader depth biases (+0x5c58, +0xc1f8, +0x12798)
+    float zdepth[3] = {};    // ortho Z ranges (+0x5c5c, +0xc1fc, +0x1279c)
+};
+void pbr_set_csm_snapshot(const PbrCsmSnapshot& snap);
+PbrCsmSnapshot pbr_csm_snapshot();
 
 struct PbrDiagSnapshot {
     uint64_t gbuf_seen_frames = 0;

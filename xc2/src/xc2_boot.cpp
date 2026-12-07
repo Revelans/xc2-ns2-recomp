@@ -2047,6 +2047,12 @@ static void sample_xc2_light_snapshot_301(uint64_t main_base) {
         std::memcpy(&out, reinterpret_cast<const void*>(addr), sizeof(out));
         return true;
     };
+    {
+        float v_mat[16] = {}, vp_mat[16] = {};
+        if (read_t(main_base + 0x11a9a60ull, v_mat) && read_t(main_base + 0x11a9ae0ull, vp_mat)) {
+            nxrt::extras::pbr_set_camera_matrices(v_mat, vp_mat);
+        }
+    }
     auto norm3 = [](const float v[3], float out[3], float sign) -> bool {
         if (!std::isfinite(v[0]) || !std::isfinite(v[1]) || !std::isfinite(v[2])) return false;
         const float len = std::sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]);
@@ -2580,9 +2586,50 @@ static void arm_csm_shadow_hooks_301(uint64_t main_base) {
         c->v[2].f[0] = applied_zenith;
     });
 
-    // SunShadowMask pass (0x7100841b30): keep gDistAlpha[0] (character/dynamic shadow fade) in lockstep with csm_char_dist
+    // SunShadowMask pass (0x7100841b30): capture CSM cascades 0..2 matrices + keep gDistAlpha[0] in lockstep with csm_char_dist
     nxrt::hook_add_inline(main_base + 0x8422b8ull, [](::Ctx* c, uint64_t, void*) {
-        if (!c || !c->x[2]) return;
+        if (!c) return;
+        const uint64_t sman = c->x[23];
+        if (sman && nxrt::mem::is_mapped(sman + 0x5c50ull, 0x12830ull - 0x5c50ull)) {
+            static constexpr uint64_t kCascBase[3] = {0x5c50ull, 0xc1f0ull, 0x12790ull};
+            static constexpr uint64_t kMatOff[3]   = {0x5cb0ull, 0xc250ull, 0x127f0ull};
+            static std::atomic<uint64_t> s_csm_serial{0};
+            nxrt::extras::PbrCsmSnapshot snap;
+            bool ok = true;
+            for (int i = 0; i < 3; ++i) {
+                float hdr[4] = {};
+                std::memcpy(hdr, reinterpret_cast<const void*>(sman + kCascBase[i]), sizeof hdr);
+                snap.dist[i] = hdr[0];
+                snap.bias[i] = hdr[2];
+                snap.zdepth[i] = hdr[3];
+                std::memcpy(snap.mat[i], reinterpret_cast<const void*>(sman + kMatOff[i]), sizeof(snap.mat[i]));
+                if (!std::isfinite(snap.dist[i]) || !std::isfinite(snap.bias[i]) || !std::isfinite(snap.zdepth[i])) {
+                    ok = false;
+                }
+                for (float v : snap.mat[i]) {
+                    if (!std::isfinite(v)) ok = false;
+                }
+            }
+            if (ok) {
+                snap.valid = true;
+                snap.serial = s_csm_serial.fetch_add(1, std::memory_order_relaxed) + 1;
+                nxrt::extras::pbr_set_csm_snapshot(snap);
+                static bool s_logged_csm_mat = false;
+                if (!s_logged_csm_mat) {
+                    s_logged_csm_mat = true;
+                    const float* m = snap.mat[0];
+                    NXLOG_I("xc2-csm",
+                            "captured CSM0..2 mats: dist=(%.2f,%.2f,%.2f) bias=(%.6g,%.6g,%.6g) zdepth=(%.1f,%.1f,%.1f) "
+                            "gMat1=[%.5f,%.5f,%.5f,%.5f | %.5f,%.5f,%.5f,%.5f | %.5f,%.5f,%.5f,%.5f | %.5f,%.5f,%.5f,%.5f]",
+                            snap.dist[0], snap.dist[1], snap.dist[2],
+                            snap.bias[0], snap.bias[1], snap.bias[2],
+                            snap.zdepth[0], snap.zdepth[1], snap.zdepth[2],
+                            m[0], m[1], m[2], m[3], m[4], m[5], m[6], m[7],
+                            m[8], m[9], m[10], m[11], m[12], m[13], m[14], m[15]);
+                }
+            }
+        }
+        if (!c->x[2]) return;
         const auto cfg = nxrt::extras::pbr_lighting_live();
         if (!cfg.csm_enable) return;
         const float char_scale = std::clamp(cfg.csm_char_dist, 10.0f, 100.0f) / 100.0f;

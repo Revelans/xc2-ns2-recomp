@@ -3007,6 +3007,9 @@ Ref<Texture> g_scene_depth;                 // latest 3D G-buffer depth target f
 int g_scene_depth_mode = 0;                 // 0=fwd [0,1], 1=rev [0,1], 2=fwd [-1,1], 3=rev [-1,1]
 Ref<Texture> g_pbr_col, g_pbr_etc, g_pbr_nom, g_pbr_vel, g_pbr_depth;
 Ref<Texture> g_pbr_shadow_mask;
+Ref<Texture> g_pbr_csm_tex[4];
+uint32_t g_pbr_csm_bindings[4] = {};
+uint32_t g_pbr_csm_count = 0;
 int g_pbr_depth_mode = 0;
 bool g_pbr_gbuf_seen = false;
 bool g_pbr_gbuf_captured = false;
@@ -4940,6 +4943,31 @@ void pbr_capture_shadow_mask_now(const char* trigger) {
                                           VkExtent2D{se.width, se.height});
         wrote_back = true;
     }
+    if (g_pbr_csm_count >= 3 && extras::pbr_csm_capture_wanted()) {
+        // Pick 3 cascade textures (when 4 are bound, indices 0..2 initially; verified by binding dump + Debug View 17)
+        VkImageView views[3] = {};
+        VkImageLayout layouts[3] = {};
+        VkExtent2D extents[3] = {};
+        bool ok = true;
+        for (uint32_t i = 0; i < 3; ++i) {
+            Texture* t = g_pbr_csm_tex[i].get();
+            if (!t || !tex_gpu(t)) { ok = false; break; }
+            tex_ensure_current(t, *F);
+            const VkImageLayout sl = tex_sampled_layout(t);
+            tex_transition(t, *F, sl);
+            ViewRequest dr;
+            dr.depth_aspect = true;
+            VkImageView v = tex_sampled_view(t, dr);
+            if (!v) { ok = false; break; }
+            const VkExtent3D ext = tex_image_extent(t, 0);
+            views[i] = v;
+            layouts[i] = sl;
+            extents[i] = {ext.width, ext.height};
+        }
+        if (ok) {
+            extras::pbr_capture_csm_cascades(&device(), F->cb, views, layouts, extents, 3);
+        }
+    }
     g_dirty = kAllDirty;
     g_pbr_shadow_mask_captured = true;
     static bool s_logged_sm = false;
@@ -5101,6 +5129,8 @@ void scene_upscale_for_draw(const ProgLayout& pl) {
         }
     }
     g_pbr_shadow_mask = Ref<Texture>{};
+    for (auto& ct : g_pbr_csm_tex) ct = Ref<Texture>{};
+    g_pbr_csm_count = 0;
     g_pbr_vel = Ref<Texture>{};
     g_pbr_gbuf_seen = false;
     g_pbr_gbuf_captured = false;
@@ -5377,6 +5407,7 @@ bool begin_draw(int mode, bool indexed, int index_type, VkPrimitiveTopology* top
                 if (full_match || half_match) {
                     uint32_t d16_sq = 0;
                     Texture* seen_d16[8] = {};
+                    uint32_t seen_bind[8] = {};
                     for (uint32_t bi : pl->sampler_binding_idx) {
                         const BindingDesc& d = pl->bindings[bi];
                         if (d.nvn_stage != kFragment) continue;
@@ -5394,10 +5425,44 @@ bool begin_draw(int mode, bool indexed, int index_type, VkPrimitiveTopology* top
                             if (seen_d16[k] == r.tex) { dup = true; break; }
                         }
                         if (!dup && d16_sq < 8) {
-                            seen_d16[d16_sq++] = r.tex;
+                            seen_d16[d16_sq] = r.tex;
+                            seen_bind[d16_sq] = b.binding;
+                            ++d16_sq;
                         }
                     }
                     if (d16_sq >= 2) {
+                        for (uint32_t i = 1; i < d16_sq; ++i) {
+                            uint32_t kb = seen_bind[i];
+                            Texture* kt = seen_d16[i];
+                            uint32_t j = i;
+                            while (j > 0 && seen_bind[j - 1] > kb) {
+                                seen_bind[j] = seen_bind[j - 1];
+                                seen_d16[j] = seen_d16[j - 1];
+                                --j;
+                            }
+                            seen_bind[j] = kb;
+                            seen_d16[j] = kt;
+                        }
+                        g_pbr_csm_count = (std::min)(d16_sq, 4u);
+                        for (uint32_t k = 0; k < g_pbr_csm_count; ++k) {
+                            g_pbr_csm_tex[k] = Ref<Texture>::share(seen_d16[k]);
+                            g_pbr_csm_bindings[k] = seen_bind[k];
+                        }
+                        static bool s_logged_csm_binds = false;
+                        if (!s_logged_csm_binds) {
+                            s_logged_csm_binds = true;
+                            char buf[384] = {};
+                            int pos = 0;
+                            for (uint32_t k = 0; k < d16_sq && pos < 340; ++k) {
+                                const VkExtent3D ce = tex_image_extent(seen_d16[k], 0);
+                                pos += std::snprintf(buf + pos, sizeof(buf) - pos,
+                                                     "%s[%u]b%u=t%u(%ux%u,f%d)",
+                                                     k ? " " : "", k, seen_bind[k], seen_d16[k]->id,
+                                                     ce.width, ce.height, static_cast<int>(tex_vk_format(seen_d16[k])));
+                            }
+                            NXLOG_I(kTag, "pbr: SunShadowMask d16_sq=%u fs=%s %s",
+                                    d16_sq, S.stage[kFragment] ? S.stage[kFragment]->hash.c_str() : "-", buf);
+                        }
                         g_pbr_shadow_mask = S.color_tex[0];
                         g_pbr_shadow_mask_seen = true;
                     }
@@ -9166,6 +9231,8 @@ void replay_shutdown() {
     g_pbr_vel = Ref<Texture>{};
     g_pbr_depth = Ref<Texture>{};
     g_pbr_shadow_mask = Ref<Texture>{};
+    for (auto& ct : g_pbr_csm_tex) ct = Ref<Texture>{};
+    g_pbr_csm_count = 0;
     g_pbr_gbuf_seen = false;
     g_pbr_gbuf_captured = false;
     g_pbr_shadow_mask_seen = false;
@@ -9189,6 +9256,8 @@ ReplayGauges g_replay_gauges;
 
 Ref<Texture> take_scene_depth(int* out_depth_mode) {
     g_pbr_shadow_mask = Ref<Texture>{};
+    for (auto& ct : g_pbr_csm_tex) ct = Ref<Texture>{};
+    g_pbr_csm_count = 0;
     g_pbr_vel = Ref<Texture>{};
     g_pbr_gbuf_seen = false;
     g_pbr_gbuf_captured = false;

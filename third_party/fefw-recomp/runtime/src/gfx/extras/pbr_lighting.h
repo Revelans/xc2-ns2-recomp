@@ -40,6 +40,11 @@ void pbr_copy_shadow_mask_back(void* gfx_device, VkCommandBuffer cb,
                                 VkImage dst_image, VkFormat dst_format,
                                 VkExtent2D extent);
 
+bool pbr_csm_capture_wanted();
+void pbr_capture_csm_cascades(void* gfx_device, VkCommandBuffer cb,
+                              const VkImageView views[3], const VkImageLayout layouts[3],
+                              const VkExtent2D extents[3], uint32_t count);
+
 // Runs half-res XeGTAO + half-res Contact Shadows + full-res bilateral composite / debug visualization.
 // Must be called outside any active render pass. `scene_color` must be in `scene_layout`.
 // Returns an RGBA16F VkImageView in VK_IMAGE_LAYOUT_GENERAL (or VK_NULL_HANDLE on failure / if G-Buffer wasn't captured).

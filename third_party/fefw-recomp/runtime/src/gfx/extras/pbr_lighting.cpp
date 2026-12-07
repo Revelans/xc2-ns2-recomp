@@ -183,6 +183,28 @@ struct ShadowFilterPush {
 };
 static_assert(sizeof(ShadowFilterPush) == 32);
 
+struct CsmCopyPush {
+    float dims[4];
+};
+static_assert(sizeof(CsmCopyPush) == 16);
+
+struct FroxelPush {
+    float c2p_row0[4];
+    float c2p_row1[4];
+    float c2p_row2[4];
+    float prev_proj_xy[4];
+    float vol_params[4];
+    float vol_misc[4];
+    float grid_dims[4];
+};
+static_assert(sizeof(FroxelPush) == 112);
+
+struct FroxelIntPush {
+    float params[4];
+    float params2[4];
+};
+static_assert(sizeof(FroxelIntPush) == 32);
+
 struct CompUbo {
     float dims[4];
     float proj_xy[4];
@@ -209,8 +231,13 @@ struct CompUbo {
     float cfg9[4];
     float cfg10[4];
     float cfg11[4];
+    float csm_m0[16];
+    float csm_m1[16];
+    float csm_m2[16];
+    float csm_dist[4];
+    float csm_bias[4];
 };
-static_assert(sizeof(CompUbo) == 624);
+static_assert(sizeof(CompUbo) == 848);
 
 // ---- Vulkan resource management ----------------------------------------------------------------------------------------------------
 struct TrackedTex {
@@ -232,11 +259,16 @@ struct TargetEntry {
     bool gbuf_vel_valid = false;
     TrackedTex lin_depth, shadow_raw, shadow_raw_full, shadow_mask, shadow_mask_raw;
     bool shadow_mask_valid = false;
+    TrackedTex csm_depth[3];
+    bool csm_valid = false;
+    uint32_t csm_res = 0;
     TrackedTex radiance_half, lin_depth_half[2];
     TrackedTex sky_probe[2];
     TrackedTex gi_raw, ssr_raw;
     TrackedTex gi_hist[2], ssr_hist[2];
+    TrackedTex froxel_raw[2], froxel_acc;
     bool hist_valid = false;
+    bool froxel_hist_valid = false;
     uint32_t hist_idx = 0;
     CameraInfo prev_cam;
     uint64_t last_used = 0;
@@ -253,6 +285,9 @@ struct TargetEntry {
         shadow_mask.destroy(dev);
         shadow_mask_raw.destroy(dev);
         shadow_mask_valid = false;
+        for (auto& ct : csm_depth) ct.destroy(dev);
+        csm_valid = false;
+        csm_res = 0;
         radiance_half.destroy(dev);
         lin_depth_half[0].destroy(dev);
         lin_depth_half[1].destroy(dev);
@@ -264,7 +299,11 @@ struct TargetEntry {
         gi_hist[1].destroy(dev);
         ssr_hist[0].destroy(dev);
         ssr_hist[1].destroy(dev);
+        froxel_raw[0].destroy(dev);
+        froxel_raw[1].destroy(dev);
+        froxel_acc.destroy(dev);
         hist_valid = false;
+        froxel_hist_valid = false;
         hist_idx = 0;
     }
 };
@@ -297,6 +336,9 @@ struct State {
     std::mutex light_mu;
     PbrLightSnapshot light_snap;
 
+    std::mutex csm_mu;
+    PbrCsmSnapshot csm_snap;
+
     std::mutex diag_mu;
     PbrDiagSnapshot diag;
     PbrLightingLive last_cfg_written;
@@ -308,7 +350,7 @@ struct State {
     VkSampler nearest = VK_NULL_HANDLE;
     VkSampler linear = VK_NULL_HANDLE;
     VkDescriptorPool pool = VK_NULL_HANDLE;
-    PipeObj p_lin, p_prep, p_sky, p_ssgi, p_cs, p_ssr, p_temp, p_shadow_filter, p_comp;
+    PipeObj p_lin, p_prep, p_sky, p_ssgi, p_cs, p_ssr, p_temp, p_shadow_filter, p_csm_copy, p_froxel_inject, p_froxel_integrate, p_comp;
     gfx::Buffer comp_ubos[PipeObj::kRing] = {};
 
     static constexpr size_t kMaxEntries = 4;
@@ -564,12 +606,12 @@ bool ensure_init(gfx::Device* dev) {
     vk_gauge_samplers().add(1);
 
     const VkDescriptorPoolSize ps[] = {
-        {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 960},
-        {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 288},
-        {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 64},
+        {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1600},
+        {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 384},
+        {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 96},
     };
     VkDescriptorPoolCreateInfo dpi = {VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
-    dpi.maxSets = PipeObj::kRing * 9;
+    dpi.maxSets = PipeObj::kRing * 12;
     dpi.poolSizeCount = 3;
     dpi.pPoolSizes = ps;
     if (vkCreateDescriptorPool(d, &dpi, nullptr, &s.pool) != VK_SUCCESS) { pbr_shutdown(); return false; }
@@ -583,7 +625,10 @@ bool ensure_init(gfx::Device* dev) {
         !make_pipe_obj(*dev, s.pool, 4, 1, 0, sizeof(SsrPush), kPbrSsrCs, sizeof(kPbrSsrCs), s.p_ssr) ||
         !make_pipe_obj(*dev, s.pool, 7, 2, 0, sizeof(TemporalPush), kPbrTemporalDenoiseCs, sizeof(kPbrTemporalDenoiseCs), s.p_temp) ||
         !make_pipe_obj(*dev, s.pool, 3, 1, 0, sizeof(ShadowFilterPush), kPbrShadowFilterCs, sizeof(kPbrShadowFilterCs), s.p_shadow_filter) ||
-        !make_pipe_obj(*dev, s.pool, 10, 1, 1, 0, kPbrCompositeCs, sizeof(kPbrCompositeCs), s.p_comp)) {
+        !make_pipe_obj(*dev, s.pool, 1, 1, 0, sizeof(CsmCopyPush), kPbrCsmCopyCs, sizeof(kPbrCsmCopyCs), s.p_csm_copy) ||
+        !make_pipe_obj(*dev, s.pool, 5, 1, 1, sizeof(FroxelPush), kPbrFroxelInjectCs, sizeof(kPbrFroxelInjectCs), s.p_froxel_inject) ||
+        !make_pipe_obj(*dev, s.pool, 1, 1, 0, sizeof(FroxelIntPush), kPbrFroxelIntegrateCs, sizeof(kPbrFroxelIntegrateCs), s.p_froxel_integrate) ||
+        !make_pipe_obj(*dev, s.pool, 14, 1, 1, 0, kPbrCompositeCs, sizeof(kPbrCompositeCs), s.p_comp)) {
         NXLOG_E(kTag, "pipeline creation failed");
         pbr_shutdown();
         return false;
@@ -639,6 +684,18 @@ TargetEntry* get_or_create_entry(gfx::Device& dev, uint32_t w, uint32_t h,
         return dev.create_image(d, &dst.img) == VK_SUCCESS;
     };
 
+    auto mk3d = [&](TrackedTex& dst, uint32_t tw, uint32_t th, uint32_t td, VkFormat fmt, VkImageUsageFlags usage, const char* name) {
+        gfx::ImageDesc d;
+        d.type = VK_IMAGE_TYPE_3D;
+        d.format = fmt;
+        d.width = tw;
+        d.height = th;
+        d.depth = td;
+        d.usage = usage;
+        d.name = name;
+        return dev.create_image(d, &dst.img) == VK_SUCCESS;
+    };
+
     const uint32_t hw = std::max(1u, (w + 1u) / 2u);
     const uint32_t hh = std::max(1u, (h + 1u) / 2u);
     const VkImageUsageFlags half_rw = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
@@ -665,11 +722,18 @@ TargetEntry* get_or_create_entry(gfx::Device& dev, uint32_t w, uint32_t h,
         !mk(e.gi_hist[0], hw, hh, VK_FORMAT_R16G16B16A16_SFLOAT, half_rw, "pbr_gi_hist0") ||
         !mk(e.gi_hist[1], hw, hh, VK_FORMAT_R16G16B16A16_SFLOAT, half_rw, "pbr_gi_hist1") ||
         !mk(e.ssr_hist[0], hw, hh, VK_FORMAT_R16G16B16A16_SFLOAT, half_rw, "pbr_ssr_hist0") ||
-        !mk(e.ssr_hist[1], hw, hh, VK_FORMAT_R16G16B16A16_SFLOAT, half_rw, "pbr_ssr_hist1")) {
+        !mk(e.ssr_hist[1], hw, hh, VK_FORMAT_R16G16B16A16_SFLOAT, half_rw, "pbr_ssr_hist1") ||
+        !mk(e.csm_depth[0], 1024, 1024, VK_FORMAT_R32_SFLOAT, half_rw, "pbr_csm_depth0") ||
+        !mk(e.csm_depth[1], 1024, 1024, VK_FORMAT_R32_SFLOAT, half_rw, "pbr_csm_depth1") ||
+        !mk(e.csm_depth[2], 1024, 1024, VK_FORMAT_R32_SFLOAT, half_rw, "pbr_csm_depth2") ||
+        !mk3d(e.froxel_raw[0], 160, 90, 64, VK_FORMAT_R16G16B16A16_SFLOAT, half_rw, "pbr_froxel_raw0") ||
+        !mk3d(e.froxel_raw[1], 160, 90, 64, VK_FORMAT_R16G16B16A16_SFLOAT, half_rw, "pbr_froxel_raw1") ||
+        !mk3d(e.froxel_acc, 160, 90, 64, VK_FORMAT_R16G16B16A16_SFLOAT, half_rw, "pbr_froxel_acc")) {
         e.destroy(dev);
         NXLOG_E(kTag, "failed to create PBR G-buffer / Phase 2 targets (%ux%u)", w, h);
         return nullptr;
     }
+    e.csm_res = 1024;
 
     s.entries.push_back(std::move(e));
     return &s.entries.back();
@@ -873,6 +937,18 @@ PbrLightSnapshot pbr_light_snapshot() {
     State& s = st();
     std::lock_guard<std::mutex> lk(s.light_mu);
     return s.light_snap;
+}
+
+void pbr_set_csm_snapshot(const PbrCsmSnapshot& snap) {
+    State& s = st();
+    std::lock_guard<std::mutex> lk(s.csm_mu);
+    s.csm_snap = snap;
+}
+
+PbrCsmSnapshot pbr_csm_snapshot() {
+    State& s = st();
+    std::lock_guard<std::mutex> lk(s.csm_mu);
+    return s.csm_snap;
 }
 
 void pbr_capture_gbuffer(void* gfx_device, VkCommandBuffer cb,
@@ -1122,6 +1198,68 @@ void pbr_copy_shadow_mask_back(void* gfx_device, VkCommandBuffer cb,
                    VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
 }
 
+bool pbr_csm_capture_wanted() {
+    static const bool env_verify = []() {
+        const char* v = std::getenv("NXRT_PBR_CSM_VERIFY");
+        return v && v[0] == '1';
+    }();
+    const PbrLightingLive cfg = pbr_lighting_live();
+    return env_verify || cfg.debug_view == 17 || cfg.debug_view == 18 || (cfg.enabled && cfg.volumetric_enable);
+}
+
+void pbr_capture_csm_cascades(void* gfx_device, VkCommandBuffer cb,
+                              const VkImageView views[3], const VkImageLayout layouts[3],
+                              const VkExtent2D extents[3], uint32_t count) {
+    auto* dev = static_cast<gfx::Device*>(gfx_device);
+    State& s = st();
+    TargetEntry* e = s.last_captured;
+    if (!ensure_init(dev) || !cb || !e || count < 3 || s.p_csm_copy.pipe == VK_NULL_HANDLE || e->csm_res == 0) {
+        return;
+    }
+    for (uint32_t i = 0; i < 3; ++i) {
+        if (!views[i] || extents[i].width < 16 || extents[i].height < 16) return;
+    }
+
+    for (uint32_t i = 0; i < 3; ++i) {
+        transition_tex(cb, e->csm_depth[i], VK_IMAGE_LAYOUT_GENERAL,
+                       VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT,
+                       VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
+
+        const uint32_t slot = s.p_csm_copy.next;
+        s.p_csm_copy.next = (s.p_csm_copy.next + 1) % PipeObj::kRing;
+        VkDescriptorSet set = s.p_csm_copy.sets[slot];
+        write_desc_compute(dev->device(), set, {
+            {s.nearest, {views[i], layouts[i]}},
+        }, {e->csm_depth[i].img.view});
+
+        CsmCopyPush pc = {};
+        pc.dims[0] = static_cast<float>(e->csm_res);
+        pc.dims[1] = static_cast<float>(e->csm_res);
+        pc.dims[2] = 1.0f / pc.dims[0];
+        pc.dims[3] = 1.0f / pc.dims[1];
+
+        vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, s.p_csm_copy.pipe);
+        vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, s.p_csm_copy.pl, 0, 1, &set, 0, nullptr);
+        vkCmdPushConstants(cb, s.p_csm_copy.pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof pc, &pc);
+        vkCmdDispatch(cb, (e->csm_res + 7) / 8, (e->csm_res + 7) / 8, 1);
+
+        transition_tex(cb, e->csm_depth[i], VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                       VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+                       VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+    }
+    e->csm_valid = true;
+
+    static bool s_logged_csm_cap = false;
+    if (!s_logged_csm_cap) {
+        s_logged_csm_cap = true;
+        NXLOG_I(kTag, "captured CSM0..2 depth maps src=(%ux%u,%ux%u,%ux%u) -> %ux%u R32_SFLOAT",
+                extents[0].width, extents[0].height,
+                extents[1].width, extents[1].height,
+                extents[2].width, extents[2].height,
+                e->csm_res, e->csm_res);
+    }
+}
+
 VkImageView pbr_evaluate(void* gfx_device, VkCommandBuffer cb,
                          VkImageView scene_color, VkImageLayout scene_layout,
                          VkExtent2D scene_extent, uint32_t frame_index,
@@ -1228,7 +1366,7 @@ VkImageView pbr_evaluate(void* gfx_device, VkCommandBuffer cb,
     ubo.cfg0[1] = std::clamp(cfg.contact_shadows_strength, 0.0f, 1.0f);
     ubo.cfg0[2] = std::clamp(cfg.toon_protection, 0.0f, 1.0f);
     ubo.cfg0[3] = std::clamp(cfg.split_x, 0.0f, 1.0f);
-    ubo.cfg1[0] = static_cast<float>(std::clamp(cfg.debug_view, 0, 16));
+    ubo.cfg1[0] = static_cast<float>(std::clamp(cfg.debug_view, 0, 18));
     ubo.cfg1[1] = cfg.gtao_enable ? 1.0f : 0.0f;
     ubo.cfg1[2] = cfg.contact_shadows_enable ? 1.0f : 0.0f;
     ubo.cfg1[3] = cfg.ssgi_enable ? 1.0f : 0.0f;
@@ -1275,8 +1413,55 @@ VkImageView pbr_evaluate(void* gfx_device, VkCommandBuffer cb,
     ubo.cfg10[3] = wd_on ? std::clamp(cfg.delight_strength, 0.0f, 1.0f) : 0.0f;
     ubo.cfg11[0] = (wd_on && cfg.atmo_enable) ? std::clamp(cfg.atmo_height_fog, 0.0f, 2.0f) : 0.0f;
     ubo.cfg11[1] = wd_on ? std::clamp(cfg.crystal_refract_strength, 0.0f, 1.5f) : 0.0f;
-    ubo.cfg11[2] = 0.0f;
-    ubo.cfg11[3] = 0.0f;
+    const PbrCsmSnapshot csms = pbr_csm_snapshot();
+    const bool do_froxel = (cfg.volumetric_enable && (cfg.debug_view == 0 || cfg.debug_view == 18)) || cfg.debug_view == 18;
+    const bool froxel_ready = do_froxel && cam.valid;
+    ubo.cfg11[2] = cfg.volumetric_enable ? std::clamp(cfg.volumetric_strength, 0.0f, 2.0f) : 0.0f;
+    ubo.cfg11[3] = froxel_ready ? 1.0f : 0.0f;
+
+    for (int i = 0; i < 16; ++i) {
+        ubo.csm_m0[i] = csms.mat[0][i];
+        ubo.csm_m1[i] = csms.mat[1][i];
+        ubo.csm_m2[i] = csms.mat[2][i];
+    }
+    ubo.csm_dist[0] = csms.dist[0];
+    ubo.csm_dist[1] = csms.dist[1];
+    ubo.csm_dist[2] = csms.dist[2];
+    ubo.csm_dist[3] = (e->csm_valid && csms.valid) ? 1.0f : 0.0f;
+    ubo.csm_bias[0] = csms.bias[0];
+    ubo.csm_bias[1] = csms.bias[1];
+    ubo.csm_bias[2] = csms.bias[2];
+    ubo.csm_bias[3] = 0.0f;
+
+    if (cam.valid && csms.valid && ubo.inv_v_trans[3] > 0.5f) {
+        static bool s_logged_csm_proj = false;
+        if (!s_logged_csm_proj) {
+            s_logged_csm_proj = true;
+            const float px = ubo.inv_v_trans[0] - ubo.inv_v_row0[2] * 5.0f;
+            const float py = ubo.inv_v_trans[1] - ubo.inv_v_row1[2] * 5.0f;
+            const float pz = ubo.inv_v_trans[2] - ubo.inv_v_row2[2] * 5.0f;
+            auto mul_col = [](const float m[16], float x, float y, float z, float o[4]) {
+                for (int r = 0; r < 4; ++r)
+                    o[r] = m[0 + r] * x + m[4 + r] * y + m[8 + r] * z + m[12 + r];
+            };
+            auto mul_row = [](const float m[16], float x, float y, float z, float o[4]) {
+                for (int r = 0; r < 4; ++r)
+                    o[r] = m[r * 4 + 0] * x + m[r * 4 + 1] * y + m[r * 4 + 2] * z + m[r * 4 + 3];
+            };
+            float wc[4], wr[4], vc[4], vr[4];
+            mul_col(csms.mat[0], px, py, pz, wc);
+            mul_row(csms.mat[0], px, py, pz, wr);
+            mul_col(csms.mat[0], 0.0f, 0.0f, -5.0f, vc);
+            mul_row(csms.mat[0], 0.0f, 0.0f, -5.0f, vr);
+            NXLOG_I(kTag,
+                    "CSM0 proj test cam=(%.2f,%.2f,%.2f) p_ws=(%.2f,%.2f,%.2f) | "
+                    "WS_col=(%.4f,%.4f,%.4f,%.4f) WS_row=(%.4f,%.4f,%.4f,%.4f) | "
+                    "VS_col=(%.4f,%.4f,%.4f,%.4f) VS_row=(%.4f,%.4f,%.4f,%.4f)",
+                    ubo.inv_v_trans[0], ubo.inv_v_trans[1], ubo.inv_v_trans[2], px, py, pz,
+                    wc[0], wc[1], wc[2], wc[3], wr[0], wr[1], wr[2], wr[3],
+                    vc[0], vc[1], vc[2], vc[3], vr[0], vr[1], vr[2], vr[3]);
+        }
+    }
 
     const uint32_t cslot = s.p_comp.next;
     s.p_comp.next = (s.p_comp.next + 1) % PipeObj::kRing;
@@ -1562,6 +1747,23 @@ VkImageView pbr_evaluate(void* gfx_device, VkCommandBuffer cb,
         clear_tex_ro(cb, e->ssr_raw, 0.0f, 0.0f, 0.0f, 0.0f);
     }
 
+    M4 curr_view_inv;
+    const bool inv_ok = cam.valid && inverse(cam.view, curr_view_inv);
+    M4 c2p;
+    for (int i = 0; i < 4; ++i) c2p.at(i, i) = 1.0;
+
+    bool reset_history = !e->hist_valid || !cam.valid || !e->prev_cam.valid || !inv_ok;
+    if (!reset_history) {
+        c2p = mul(e->prev_cam.view, curr_view_inv);
+        const double tx = c2p.at(0, 3), ty = c2p.at(1, 3), tz = c2p.at(2, 3);
+        if (tx * tx + ty * ty + tz * tz > 15.0 * 15.0 || c2p.at(2, 2) < 0.7) {
+            reset_history = true;
+        }
+    }
+
+    const float prev_mul_x = e->prev_cam.valid ? static_cast<float>(std::fabs(e->prev_cam.p32) / e->prev_cam.p00) : mul_x;
+    const float prev_mul_y = e->prev_cam.valid ? static_cast<float>(std::fabs(e->prev_cam.p32) / e->prev_cam.p11) : mul_y;
+
     // Pass 5: Temporal Reprojection & Variance Clamping Denoiser
     {
         if (e->lin_depth_half[prev_idx].layout == VK_IMAGE_LAYOUT_UNDEFINED) {
@@ -1580,23 +1782,6 @@ VkImageView pbr_evaluate(void* gfx_device, VkCommandBuffer cb,
         transition_tex(cb, e->ssr_hist[curr_idx], VK_IMAGE_LAYOUT_GENERAL,
                        VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT,
                        VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
-
-        M4 curr_view_inv;
-        const bool inv_ok = cam.valid && inverse(cam.view, curr_view_inv);
-        M4 c2p;
-        for (int i = 0; i < 4; ++i) c2p.at(i, i) = 1.0;
-
-        bool reset_history = !e->hist_valid || !cam.valid || !e->prev_cam.valid || !inv_ok;
-        if (!reset_history) {
-            c2p = mul(e->prev_cam.view, curr_view_inv);
-            const double tx = c2p.at(0, 3), ty = c2p.at(1, 3), tz = c2p.at(2, 3);
-            if (tx * tx + ty * ty + tz * tz > 15.0 * 15.0 || c2p.at(2, 2) < 0.7) {
-                reset_history = true;
-            }
-        }
-
-        const float prev_mul_x = e->prev_cam.valid ? static_cast<float>(std::fabs(e->prev_cam.p32) / e->prev_cam.p00) : mul_x;
-        const float prev_mul_y = e->prev_cam.valid ? static_cast<float>(std::fabs(e->prev_cam.p32) / e->prev_cam.p11) : mul_y;
 
         TemporalPush pc = {};
         pc.dims[0] = static_cast<float>(hw);
@@ -1649,6 +1834,98 @@ VkImageView pbr_evaluate(void* gfx_device, VkCommandBuffer cb,
                        VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
     }
 
+    for (int i = 0; i < 3; ++i) {
+        if (e->csm_depth[i].layout == VK_IMAGE_LAYOUT_UNDEFINED) {
+            clear_tex_ro(cb, e->csm_depth[i], 1.0f, 0.0f, 0.0f, 0.0f);
+        }
+    }
+
+    // Pass 5.5: True 3D Froxel Volumetric Injection + Front-to-Back Integration (160x90x64)
+    if (froxel_ready && s.p_froxel_inject.pipe != VK_NULL_HANDLE && s.p_froxel_integrate.pipe != VK_NULL_HANDLE) {
+        if (e->froxel_raw[prev_idx].layout == VK_IMAGE_LAYOUT_UNDEFINED) {
+            clear_tex_ro(cb, e->froxel_raw[prev_idx], 0.0f, 0.0f, 0.0f, 0.0f);
+        }
+        transition_tex(cb, e->froxel_raw[curr_idx], VK_IMAGE_LAYOUT_GENERAL,
+                       VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT,
+                       VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
+
+        FroxelPush fpc = {};
+        for (int c = 0; c < 4; ++c) {
+            fpc.c2p_row0[c] = static_cast<float>(c2p.at(0, c));
+            fpc.c2p_row1[c] = static_cast<float>(c2p.at(1, c));
+            fpc.c2p_row2[c] = static_cast<float>(c2p.at(2, c));
+        }
+        fpc.prev_proj_xy[0] = prev_mul_x;
+        fpc.prev_proj_xy[1] = prev_mul_y;
+        fpc.prev_proj_xy[2] = static_cast<float>(e->prev_cam.jit_x);
+        fpc.prev_proj_xy[3] = static_cast<float>(e->prev_cam.jit_y);
+        fpc.vol_params[0] = std::clamp(cfg.volumetric_density, 0.05f, 2.0f);
+        fpc.vol_params[1] = std::clamp(cfg.volumetric_anisotropy, 0.10f, 0.92f);
+        fpc.vol_params[2] = std::clamp(cfg.volumetric_pt_boost, 0.0f, 2.5f);
+        fpc.vol_params[3] = std::clamp(cfg.volumetric_height_falloff, 0.0f, 0.15f);
+        fpc.vol_misc[0] = 0.5f;
+        fpc.vol_misc[1] = 260.0f;
+        fpc.vol_misc[2] = std::fmod(static_cast<float>(frame_index) * 0.6180339887f, 1.0f);
+        fpc.vol_misc[3] = (!e->froxel_hist_valid || reset_history) ? 1.0f : 0.0f;
+        fpc.grid_dims[0] = 160.0f;
+        fpc.grid_dims[1] = 90.0f;
+        fpc.grid_dims[2] = 64.0f;
+        fpc.grid_dims[3] = 1.0f / 64.0f;
+
+        const uint32_t islot = s.p_froxel_inject.next;
+        s.p_froxel_inject.next = (s.p_froxel_inject.next + 1) % PipeObj::kRing;
+        VkDescriptorSet iset = s.p_froxel_inject.sets[islot];
+        write_desc_compute(dev->device(), iset, {
+            {s.nearest, {e->csm_depth[0].img.view, e->csm_depth[0].layout}},
+            {s.nearest, {e->csm_depth[1].img.view, e->csm_depth[1].layout}},
+            {s.nearest, {e->csm_depth[2].img.view, e->csm_depth[2].layout}},
+            {s.nearest, {e->sky_probe[curr_idx].img.view, e->sky_probe[curr_idx].layout}},
+            {s.linear, {e->froxel_raw[prev_idx].img.view, e->froxel_raw[prev_idx].layout}},
+        }, {e->froxel_raw[curr_idx].img.view}, s.comp_ubos[cslot].buffer, sizeof ubo);
+
+        vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, s.p_froxel_inject.pipe);
+        vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, s.p_froxel_inject.pl, 0, 1, &iset, 0, nullptr);
+        vkCmdPushConstants(cb, s.p_froxel_inject.pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof fpc, &fpc);
+        vkCmdDispatch(cb, 20, 12, 64);
+
+        transition_tex(cb, e->froxel_raw[curr_idx], VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                       VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+                       VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+
+        transition_tex(cb, e->froxel_acc, VK_IMAGE_LAYOUT_GENERAL,
+                       VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT,
+                       VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
+
+        FroxelIntPush ipc = {};
+        ipc.params[0] = 160.0f;
+        ipc.params[1] = 90.0f;
+        ipc.params[2] = 0.5f;
+        ipc.params[3] = 260.0f;
+        ipc.params2[0] = ubo.engine_sun_dir[3];
+
+        const uint32_t rslot = s.p_froxel_integrate.next;
+        s.p_froxel_integrate.next = (s.p_froxel_integrate.next + 1) % PipeObj::kRing;
+        VkDescriptorSet rset = s.p_froxel_integrate.sets[rslot];
+        write_desc_compute(dev->device(), rset, {
+            {s.nearest, {e->froxel_raw[curr_idx].img.view, e->froxel_raw[curr_idx].layout}},
+        }, {e->froxel_acc.img.view});
+
+        vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, s.p_froxel_integrate.pipe);
+        vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, s.p_froxel_integrate.pl, 0, 1, &rset, 0, nullptr);
+        vkCmdPushConstants(cb, s.p_froxel_integrate.pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof ipc, &ipc);
+        vkCmdDispatch(cb, 20, 12, 1);
+
+        transition_tex(cb, e->froxel_acc, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                       VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+                       VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+        e->froxel_hist_valid = true;
+    } else {
+        e->froxel_hist_valid = false;
+        if (e->froxel_acc.layout == VK_IMAGE_LAYOUT_UNDEFINED) {
+            clear_tex_ro(cb, e->froxel_acc, 0.0f, 0.0f, 0.0f, 1.0f);
+        }
+    }
+
     // Pass 6: Full-res bilateral upsample & Phase 2B composite
     transition_tex(cb, oe->out_color, VK_IMAGE_LAYOUT_GENERAL,
                    VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT,
@@ -1670,6 +1947,10 @@ VkImageView pbr_evaluate(void* gfx_device, VkCommandBuffer cb,
         {s.linear, {e->ssr_hist[curr_idx].img.view, e->ssr_hist[curr_idx].layout}},
         {s.nearest, {e->sky_probe[curr_idx].img.view, e->sky_probe[curr_idx].layout}},
         {s.linear, {e->shadow_mask.img.view, e->shadow_mask.layout}},
+        {s.nearest, {e->csm_depth[0].img.view, e->csm_depth[0].layout}},
+        {s.nearest, {e->csm_depth[1].img.view, e->csm_depth[1].layout}},
+        {s.nearest, {e->csm_depth[2].img.view, e->csm_depth[2].layout}},
+        {s.linear, {e->froxel_acc.img.view, e->froxel_acc.layout}},
     }, {oe->out_color.img.view}, s.comp_ubos[cslot].buffer, sizeof ubo);
 
     vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, s.p_comp.pipe);
@@ -1685,6 +1966,7 @@ VkImageView pbr_evaluate(void* gfx_device, VkCommandBuffer cb,
     e->hist_valid = true;
     e->hist_idx ^= 1u;
     e->shadow_mask_valid = false;
+    e->csm_valid = false;
 
     {
         std::lock_guard<std::mutex> lk(s.diag_mu);
@@ -1718,6 +2000,9 @@ void pbr_shutdown() {
     destroy_pipe_obj(d, s.p_ssr);
     destroy_pipe_obj(d, s.p_temp);
     destroy_pipe_obj(d, s.p_shadow_filter);
+    destroy_pipe_obj(d, s.p_csm_copy);
+    destroy_pipe_obj(d, s.p_froxel_inject);
+    destroy_pipe_obj(d, s.p_froxel_integrate);
     destroy_pipe_obj(d, s.p_comp);
     for (auto& b : s.comp_ubos) {
         if (b) { s.dev->destroy_buffer(b); b = gfx::Buffer{}; }
