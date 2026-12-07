@@ -1450,7 +1450,7 @@ void main() {
     // 4.5) Relink Stylized Material Passes: World-Coupled Character Lighting, Terminator SSS, Depth Rim, Foliage SSS
     if (is_relink) {
         float NdotL = dot(N_ws, sun_dir_ws);
-        bool is_foliage = (mat_id == 3u) || (mat_id == 1u && metalness < 0.08 && gcol.g > gcol.r * 1.06 && gcol.g > gcol.b * 1.06);
+        bool is_foliage = (mat_id == 3u);
         if (mat_id == 2u) {
             float pt_key_w = clamp(best_pt_score * 3.5, 0.0, 1.0) * (1.0 - smoothstep(0.05, 0.30, sun_w));
             vec3 day_key_col = mix(vec3(1.0), clamp(sun_tint, vec3(0.75), vec3(1.35)), 0.75);
@@ -1523,10 +1523,75 @@ void main() {
                 float night_rim_scale = mix(0.42, 1.0, max(sun_w, pt_key_w));
                 out_rgb += rim_col * clamp(rim_mask, 0.0, 1.4) * dir_gate * night_rim_scale * ubo.cfg7.x * 0.60;
             }
-        } else if (is_foliage && ubo.cfg8.x > 0.001) {
+        } else if (is_foliage && ubo.cfg8.x > 0.001 && sun_w > 0.01) {
             float backlit = pow(clamp(dot(-sun_dir_ws, V_ray_ws), 0.0, 1.0), 2.5) * 0.65
                           + 0.35 * clamp(NdotL * 0.5 + 0.5, 0.0, 1.0);
-            out_rgb += albedo_lin * vec3(1.05, 1.22, 0.72) * backlit * ubo.cfg8.x * 0.35 * mix(0.45, 1.0, ao);
+            float fol_vis = have_sm ? mix(0.25, 1.0, sun_vis) : 1.0;
+            out_rgb += albedo_lin * vec3(1.05, 1.22, 0.72) * backlit * ubo.cfg8.x * 0.35 * sun_w * fol_vis * mix(0.45, 1.0, ao);
+        }
+    }
+
+    // 4.5d & 4.5e) Character Next-Gen Eye & Hair Shading (active whenever PBR is enabled)
+    if (!is_clay && mat_id == 2u) {
+        uint toon_row = uint(getc.b * 256.0);
+        float pt_w_char = clamp(best_pt_score * 3.5, 0.0, 1.0) * (1.0 - smoothstep(0.05, 0.30, sun_w));
+        float day_b = smoothstep(0.08, 0.30, sun_w);
+        vec3 d_key_col = mix(vec3(1.0), clamp(sun_tint, vec3(0.75), vec3(1.35)), 0.75);
+        vec3 n_key_dir = normalize(mix((ubo.cfg9.w > 0.001 && ubo.engine_sun_dir.y > 0.08) ? eng_sun_d : vec3(0.15, 0.85, 0.50), best_pt_dir_ws, pt_w_char));
+        vec3 n_key_col = mix(max(ubo.engine_sun_col.rgb, vec3(0.35, 0.50, 0.78)), best_pt_col, pt_w_char);
+        vec3 k_dir = normalize(mix(n_key_dir, eng_sun_d, day_b));
+        vec3 k_col = mix(n_key_col, d_key_col, day_b);
+        float d_vis = have_sm ? (sun_vis * mix(1.0, cs, 0.35)) : mix(1.0, cs, 0.35);
+        float n_vis = mix(mix(0.55, 1.0, cs), mix(0.30, 1.0, cs), pt_w_char);
+        float k_vis = mix(n_vis, d_vis, day_b);
+        float eye_light_floor = max(max(sun_w, pt_w_char), 0.25);
+
+        // 4.5d) Multi-Layer Translucent Eye (Cornea IBL + Dual Catchlight + Iris Caustic)
+        if (toon_row == 1u && metalness < 0.15 && center_z < 8.0 && raw_albedo_luma > 0.015) {
+            float eye_fres = 0.06 + 0.94 * pow(1.0 - NdotV, 3.5);
+            vec3 eye_sky = max(min(hemi_sky, vec3(0.75)), vec3(0.10, 0.14, 0.22));
+            vec3 cornea_refl = eye_sky * eye_fres * eye_light_floor * 0.95;
+
+            vec3 H_eye = normalize(k_dir + (-V_ray_ws));
+            float catch1 = pow(max(dot(N_ws, H_eye), 0.0), 72.0) * 1.35 * mix(0.45, 1.0, k_vis);
+            vec3 sky_dir2 = normalize(vec3(-k_dir.x * 0.5, 0.88, -k_dir.z * 0.5));
+            vec3 H_eye2 = normalize(sky_dir2 + (-V_ray_ws));
+            float catch2 = pow(max(dot(N_ws, H_eye2), 0.0), 32.0) * 0.38;
+            float wet_sheen = pow(NdotV, 16.0) * 0.12;
+            vec3 catch_col = k_col * catch1 + mix(zen, vec3(1.0), 0.55) * (catch2 + wet_sheen);
+
+            float caustic_w = pow(clamp(dot(-N_ws, k_dir) * 0.5 + 0.5, 0.0, 1.0), 2.2)
+                            * smoothstep(0.05, 0.45, NdotV);
+            float iris_sat = max(max(gcol.r, gcol.g), gcol.b) - min(min(gcol.r, gcol.g), gcol.b);
+            float iris_mask = smoothstep(0.10, 0.28, iris_sat);
+            vec3 iris_caustic = albedo_lin * k_col * caustic_w * iris_mask * 0.85 * eye_light_floor;
+
+            float dist_fade = 1.0 - smoothstep(4.5, 8.0, center_z);
+            out_rgb += (cornea_refl + catch_col + iris_caustic) * dist_fade;
+        }
+
+        // 4.5e) Anisotropic Hair Specular ("Angel Ring": Mythra=123, Pyra=4)
+        if ((toon_row == 123u || toon_row == 4u) && metalness < 0.15 && center_z < 18.0) {
+            vec3 T_raw = vec3(0.0, 1.0, 0.0) - N_ws * N_ws.y;
+            vec3 T_hair = (dot(T_raw, T_raw) > 1e-4)
+                ? normalize(T_raw)
+                : normalize(vec3(1.0, 0.0, 0.0) - N_ws * N_ws.x);
+            vec3 H_hair = normalize(k_dir + (-V_ray_ws));
+            vec3 T1 = normalize(T_hair + N_ws * 0.12);
+            vec3 T2 = normalize(T_hair - N_ws * 0.18);
+            float sinTH1 = sqrt(max(1.0 - pow(dot(T1, H_hair), 2.0), 0.0));
+            float sinTH2 = sqrt(max(1.0 - pow(dot(T2, H_hair), 2.0), 0.0));
+            float nl_gate = smoothstep(-0.10, 0.45, dot(N_ws, k_dir));
+            float spec1 = pow(sinTH1, 48.0) * nl_gate;
+            float spec2 = pow(sinTH2, 16.0) * smoothstep(-0.15, 0.40, dot(N_ws, k_dir));
+            float h_fade = 1.0 - smoothstep(10.0, 18.0, center_z);
+            float hair_light_w = max(sun_w, pt_w_char * 0.85);
+            float hair_night_moon = (1.0 - smoothstep(0.05, 0.30, sun_w)) * 0.14 * max(ubo.cfg9.w, 0.25);
+            float hair_energy = max(hair_light_w, hair_night_moon);
+            vec3 spec1_col = mix(albedo_lin * 1.15, vec3(1.0), 0.32) * mix(vec3(1.0), k_col, 0.55);
+            vec3 hair_spec = (spec1_col * spec1 * 0.13 + albedo_lin * k_col * spec2 * 0.14)
+                            * mix(0.25, 1.0, k_vis) * mix(0.25, 1.0, ao) * hair_energy * h_fade;
+            out_rgb += hair_spec;
         }
     }
 
