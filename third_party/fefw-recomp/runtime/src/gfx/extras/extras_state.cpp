@@ -301,6 +301,7 @@ std::atomic<uint32_t> g_pbr_seq{0};
 PbrLightingLive g_pbr_live;
 
 void init_pbr_live_once() {
+    const char* pbr_env = std::getenv("NXRT_PBR_FORCE_ENABLE");
     const bool force_on = config_get_bool("pbr", "force_enable", false);
     const char* csm_env = std::getenv("NXRT_CSM_FORCE_ENABLE");
     const bool force_csm = csm_env && csm_env[0] && csm_env[0] != '0';
@@ -310,7 +311,12 @@ void init_pbr_live_once() {
     const bool force_relink = relink_env && relink_env[0] && relink_env[0] != '0';
 
     std::lock_guard<std::mutex> lk(g_pbr_mu);
-    if (force_on) g_pbr_live.enabled = true;
+    if (pbr_env && pbr_env[0]) {
+        const std::string v = lower(pbr_env);
+        g_pbr_live.enabled = !(v == "0" || v == "false" || v == "off");
+    } else if (force_on) {
+        g_pbr_live.enabled = true;
+    }
     if (force_csm) g_pbr_live.csm_enable = true;
     if (force_csm_res >= 1.0f) g_pbr_live.csm_res_scale = force_csm_res;
     if (force_relink) g_pbr_live.relink_mode = true;
