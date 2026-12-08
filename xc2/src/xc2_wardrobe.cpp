@@ -330,6 +330,7 @@ SourceFns source_fns(Source s) {
     case Source::OrbEquip: return {0x224ee0ull, 0x224ef0ull};
     case Source::HanaAssist: return {0x226e80ull, 0x226e70ull};
     case Source::DriverModel2: return {0, 0};
+    case Source::PcEquipAlt: return {0x225dd0ull, 0x225dc0ull};
     }
     return {0, 0};
 }
@@ -366,6 +367,8 @@ uint64_t outfit_model(::Ctx* c, const Outfit& o, uint32_t owner_id) {
     c->x[1] = o.item_id;
     nxrt::dispatch_call(c, g_main_base + fns.owner);
     if (static_cast<uint32_t>(c->x[0]) != owner_id) return 0;
+    if (o.source == Source::PcEquipAlt && morag_alt_model(owner_id, true, guest_string(model)))
+        return g_main_base + 0xc2ca9cull;  // "pc/pc110602" (Mòrag's Hair Up Obligatory Leave swimsuit)
     return model;
 }
 

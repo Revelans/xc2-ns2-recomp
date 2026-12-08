@@ -13,7 +13,8 @@ enum class Kind : uint8_t { Driver, Blade };
 
 // The bdat table whose row holds the outfit's Model column (and the owner column the game checks it against).
 // DriverModel2 reads CHR_Dr::Model2 (e.g. Rex's Chapter 8+ Master Driver suit).
-enum class Source : uint8_t { PcEquip, OrbEquip, HanaAssist, DriverModel2 };
+// PcEquipAlt resolves an alternate variant of an ITM_PcEquip outfit (Mòrag's Hair Up Obligatory Leave swimsuit).
+enum class Source : uint8_t { PcEquip, OrbEquip, HanaAssist, DriverModel2, PcEquipAlt };
 
 struct Outfit {
     const char* value;    // nxrt.ini value
@@ -59,6 +60,7 @@ inline constexpr Outfit kMorag[] = {
     {"dress_uniform", "Dress Uniform", "穿着礼服的梅勒芙", Source::PcEquip, 651},
     {"scarlet_inquisitor", "Scarlet Inquisitor", "穿着深红礼服的梅勒芙", Source::PcEquip, 656},
     {"obligatory_leave", "Obligatory Leave", "无可奈何穿着泳装的梅勒芙", Source::PcEquip, 684},
+    {"obligatory_leave_hair_up", "Obligatory Leave (Hair Up)", "无可奈何穿着泳装的梅勒芙（盘发）", Source::PcEquipAlt, 684},
 };
 inline constexpr Outfit kZeke[] = {
     {"embercake", "Embercake", "深红霸王形态的齐格", Source::PcEquip, 652},

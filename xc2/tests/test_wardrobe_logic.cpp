@@ -52,8 +52,10 @@ void test_catalog_is_consistent() {
         for (uint8_t i = 0; i < ch.outfit_count; ++i) {
             const Outfit& o = ch.outfits[i];
             EXPECT_TRUE(values.insert(o.value).second);  // unique per character, never "game" / "classic"
-            // Drivers wear accessories or story Model2 (Master Driver Rex); Blades wear Aux Cores, and Poppi wears parts.
-            if (ch.kind == Kind::Driver) EXPECT_TRUE(o.source == Source::PcEquip || o.source == Source::DriverModel2);
+            // Drivers wear accessories, alt variants, or story Model2 (Master Driver Rex); Blades wear Aux Cores, and Poppi wears parts.
+            if (ch.kind == Kind::Driver)
+                EXPECT_TRUE(o.source == Source::PcEquip || o.source == Source::DriverModel2 ||
+                            o.source == Source::PcEquipAlt);
             else if (ch.id >= 1005 && ch.id <= 1007) EXPECT_TRUE(o.source == Source::HanaAssist);
             else EXPECT_TRUE(o.source == Source::OrbEquip);
         }
@@ -156,6 +158,11 @@ void test_morag_alt_model() {
     EXPECT_TRUE(!morag_alt_model(6, false, "pc/pc110601"));
     EXPECT_TRUE(!morag_alt_model(6, true, "pc/pc100601"));
     EXPECT_TRUE(!morag_alt_model(1, true, "pc/pc110601"));
+    const Character& morag = character(Kind::Driver, 6);
+    const Override hair_up = decide(morag, parse_pick(morag, "obligatory_leave_hair_up"));
+    EXPECT_TRUE(hair_up.action == Override::Action::Outfit);
+    EXPECT_TRUE(hair_up.outfit->source == Source::PcEquipAlt);
+    EXPECT_EQ(hair_up.outfit->item_id, 684);
 }
 
 void test_dynamic_characters_and_source_models() {
