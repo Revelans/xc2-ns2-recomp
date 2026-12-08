@@ -52,8 +52,8 @@ void test_catalog_is_consistent() {
         for (uint8_t i = 0; i < ch.outfit_count; ++i) {
             const Outfit& o = ch.outfits[i];
             EXPECT_TRUE(values.insert(o.value).second);  // unique per character, never "game" / "classic"
-            // Drivers wear accessories; Blades wear Aux Cores, and Poppi wears parts.
-            if (ch.kind == Kind::Driver) EXPECT_TRUE(o.source == Source::PcEquip);
+            // Drivers wear accessories or story Model2 (Master Driver Rex); Blades wear Aux Cores, and Poppi wears parts.
+            if (ch.kind == Kind::Driver) EXPECT_TRUE(o.source == Source::PcEquip || o.source == Source::DriverModel2);
             else if (ch.id >= 1005 && ch.id <= 1007) EXPECT_TRUE(o.source == Source::HanaAssist);
             else EXPECT_TRUE(o.source == Source::OrbEquip);
         }
@@ -99,6 +99,10 @@ void test_decide() {
     const Character& rex = character(Kind::Driver, 1);
     EXPECT_TRUE(decide(rex, kPickGame).action == Override::Action::Stock);
     EXPECT_TRUE(decide(rex, kPickClassic).action == Override::Action::Classic);
+    const Override md = decide(rex, parse_pick(rex, "master_driver"));
+    EXPECT_TRUE(md.action == Override::Action::Outfit);
+    EXPECT_TRUE(md.outfit->source == Source::DriverModel2);
+    EXPECT_EQ(md.outfit->item_id, 1);
     const Override o = decide(rex, parse_pick(rex, "cloud_sea_shark"));
     EXPECT_TRUE(o.action == Override::Action::Outfit);
     EXPECT_EQ(o.outfit->item_id, 681);
@@ -155,18 +159,28 @@ void test_morag_alt_model() {
 }
 
 void test_dynamic_characters_and_source_models() {
-    // Stock story costumes (group 00..14) resolve directly to kCharacters.
+    // Stock story costumes (group 00..14, variant 01..04) resolve directly to kCharacters.
     EXPECT_EQ(stock_character_index_for_source_model("bl/bl000201"), find_character(Kind::Blade, 1002));
     EXPECT_EQ(stock_character_index_for_source_model("bl/bl110201"), find_character(Kind::Blade, 1002));
+    EXPECT_EQ(stock_character_index_for_source_model("bl/bl100102"), find_character(Kind::Blade, 1001));  // Mythra-Style Pyra
+    EXPECT_EQ(stock_character_index_for_source_model("bl/bl000102"), find_character(Kind::Blade, 1001));  // Disguised Pyra
+    EXPECT_EQ(stock_character_index_for_source_model("bl/bl120403"), find_character(Kind::Blade, 1011));  // Blade Nia dress
+    EXPECT_EQ(stock_character_index_for_source_model("pc/pc000103"), find_character(Kind::Driver, 1));    // Master Driver Rex
+    EXPECT_EQ(stock_character_index_for_source_model("pc/pc000301"), find_character(Kind::Driver, 4));    // Tora
+    EXPECT_EQ(stock_character_index_for_source_model("pc/pc000501"), find_character(Kind::Driver, 3));    // Zeke
+    EXPECT_EQ(stock_character_index_for_source_model("pc/pc110602"), find_character(Kind::Driver, 6));    // Mòrag swimsuit alt
+    EXPECT_EQ(stock_character_index_for_source_model("bl/bl000501"), find_character(Kind::Blade, 1004));  // Dromarch
+    EXPECT_EQ(stock_character_index_for_source_model("bl/bl000901"), find_character(Kind::Blade, 1010));  // Pandoria
+    EXPECT_EQ(stock_character_index_for_source_model("bl/bl001001"), find_character(Kind::Blade, 1009));  // Brighid
     EXPECT_EQ(stock_character_index_for_source_model("pc/pc000201"), find_character(Kind::Driver, 2));
     // Rare/Torna/DLC Blades (group >= 20) MUST NOT collide with story Blades (e.g. bl300101 / bl500101 != Pyra).
     EXPECT_EQ(stock_character_index_for_source_model("bl/bl300101"), -1);
     EXPECT_EQ(stock_character_index_for_source_model("bl/bl500101"), -1);
     EXPECT_EQ(stock_character_index_for_source_model("bl/bl500201"), -1);
     EXPECT_EQ(stock_character_index_for_source_model("bl/bl400101"), -1);
-    // Story Blades without stock costumes (e.g. Pneuma 1003, Roc 1008) also return -1 so they get dynamic rows.
+    // Story characters without stock costumes (e.g. Pneuma bl000301, Vandham pc000701) return -1 so they get dynamic rows.
     EXPECT_EQ(stock_character_index_for_source_model("bl/bl000301"), -1);
-    EXPECT_EQ(stock_character_index_for_source_model("bl/bl000801"), -1);
+    EXPECT_EQ(stock_character_index_for_source_model("pc/pc000701"), -1);
 
     // Extra character name catalog lookup.
     const ExtraCharacterName* kosmos = find_extra_character_name(Kind::Blade, 1039);

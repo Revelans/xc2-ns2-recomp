@@ -96,23 +96,23 @@ int find_dynamic_character(Kind kind, uint32_t id) {
     return -1;
 }
 
-// Resolves any Blade/Driver stock model path (e.g. "bl/bl302501", "bl/bl500201", "pc/pc000501") to its CHR_Bl / CHR_Dr
-// ID by querying XC2's own bdat character-model getters. Only called when an extra-character mod is present in wardrobe/.
+// Resolves any Blade/Driver stock model path (e.g. "bl/bl302501", "bl/bl500201", "pc/pc000701", "pc/pc000103") to its
+// CHR_Bl / CHR_Dr ID by querying XC2's own bdat getters. Only called when an extra-character or alt-model mod is in wardrobe/.
 bool resolve_character_from_bdat(::Ctx* ctx, const std::string& source_model, Kind& out_kind, uint32_t& out_id) {
     if (!ctx || !g_main_base) return false;
-    const uint64_t chr_mgr = deref_ptr2(g_main_base + 0xe67d68ull);
-    if (!chr_mgr) return false;
 
     const ::Ctx saved = *ctx;
     bool found = false;
     if (source_model.compare(0, 3, "bl/") == 0) {
+        const uint64_t bl_mgr = deref_ptr2(g_main_base + 0xe67d68ull);
+        if (!bl_mgr) return false;
         for (uint32_t blade_id = 1001; blade_id <= 1115; ++blade_id) {
-            ctx->x[0] = chr_mgr;
+            ctx->x[0] = bl_mgr;
             ctx->x[1] = blade_id;
             nxrt::dispatch_call(ctx, g_main_base + 0x1f4b20ull);  // CHR_Bl::Model id
             const uint32_t model_id = static_cast<uint32_t>(ctx->x[0]);
             if (model_id == 0) continue;
-            ctx->x[0] = chr_mgr;
+            ctx->x[0] = bl_mgr;
             ctx->x[1] = model_id;
             nxrt::dispatch_call(ctx, g_main_base + 0x1f4d50ull);  // RSC_Model::Model string
             if (!ctx->x[0]) continue;
@@ -124,17 +124,22 @@ bool resolve_character_from_bdat(::Ctx* ctx, const std::string& source_model, Ki
             }
         }
     } else if (source_model.compare(0, 3, "pc/") == 0) {
+        const uint64_t dr_mgr = deref_ptr2(g_main_base + 0xe67ab0ull);
+        if (!dr_mgr) return false;
         for (uint32_t driver_id = 1; driver_id <= 12; ++driver_id) {
-            ctx->x[0] = chr_mgr;
-            ctx->x[1] = driver_id;
-            nxrt::dispatch_call(ctx, g_main_base + 0x1fade0ull);  // CHR_Dr::Model string
-            if (!ctx->x[0]) continue;
-            if (lower_str(guest_string(ctx->x[0], 32)) == source_model) {
-                out_kind = Kind::Driver;
-                out_id = driver_id;
-                found = true;
-                break;
+            for (const uint64_t getter : {0x1fade0ull, 0x1fae00ull}) {  // CHR_Dr::Model, CHR_Dr::Model2
+                ctx->x[0] = dr_mgr;
+                ctx->x[1] = driver_id;
+                nxrt::dispatch_call(ctx, g_main_base + getter);
+                if (!ctx->x[0]) continue;
+                if (lower_str(guest_string(ctx->x[0], 32)) == source_model) {
+                    out_kind = Kind::Driver;
+                    out_id = driver_id;
+                    found = true;
+                    break;
+                }
             }
+            if (found) break;
         }
     }
     *ctx = saved;
@@ -324,12 +329,30 @@ SourceFns source_fns(Source s) {
     case Source::PcEquip: return {0x225dd0ull, 0x225dc0ull};
     case Source::OrbEquip: return {0x224ee0ull, 0x224ef0ull};
     case Source::HanaAssist: return {0x226e80ull, 0x226e70ull};
+    case Source::DriverModel2: return {0, 0};
     }
     return {0, 0};
 }
 
+// Reads CHR_Dr::Model (second_model=false, e.g. Rex's Salvager Suit) or CHR_Dr::Model2 (second_model=true, e.g.
+// Rex's Master Driver suit) directly from bdat_dr_mgr (main+0xe67ab0).
+uint64_t driver_story_model(::Ctx* c, uint32_t driver_id, bool second_model) {
+    const uint64_t dr_mgr = deref_ptr2(g_main_base + 0xe67ab0ull);
+    if (!dr_mgr) return 0;
+    c->x[0] = dr_mgr;
+    c->x[1] = driver_id;
+    nxrt::dispatch_call(c, g_main_base + (second_model ? 0x1fae00ull : 0x1fade0ull));
+    const uint64_t model = c->x[0];
+    uint8_t first = 0;
+    if (!model || !read_guest(model, first) || first == 0) return 0;
+    return model;
+}
+
 // The guest pointer to the outfit's model path, or 0 when the table does not give one for this character.
 uint64_t outfit_model(::Ctx* c, const Outfit& o, uint32_t owner_id) {
+    if (o.source == Source::DriverModel2) {
+        return (o.item_id == owner_id) ? driver_story_model(c, owner_id, true) : 0;
+    }
     const uint64_t mgr = deref_ptr2(g_main_base + 0xe67e18ull);
     const SourceFns fns = source_fns(o.source);
     if (!mgr || !fns.model) return 0;
@@ -435,7 +458,11 @@ int answer_outfit(::Ctx* c, Kind kind) {
         return 1;
     }
     uint64_t model = 0;
-    if (o.action == Override::Action::Outfit) {
+    if (o.action == Override::Action::Classic && kind == Kind::Driver) {
+        // Return CHR_Dr::Model explicitly so "Classic" keeps Rex's Salvager Suit even after Chapter 7
+        // (returning 0 would let the caller at 0x342068 fall through to CHR_Dr::Model2 = Master Driver).
+        model = driver_story_model(c, id, false);
+    } else if (o.action == Override::Action::Outfit) {
         model = outfit_model(c, *o.outfit, id);
         if (!model) {
             *c = saved;

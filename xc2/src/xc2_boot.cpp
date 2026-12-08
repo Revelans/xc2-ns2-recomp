@@ -279,12 +279,13 @@ static const nxrt::play::GameToggle kXc2Toggles[] = {
         "衣橱",
         "Wardrobe",
         "开启：在下方为每位御刃者与异刃选择服装，在大地图上立即生效（战斗或过场动画中则在结束后生效）。"
-        "纯外观：不会装备或卸下任何物品，也不写入存档。关闭：服装重新由游戏决定（饰品、辅助核心、「新造型」选项）。"
-        "写入 [xc2] wardrobe，实时生效。",
+        "纯外观：不会装备或卸下任何物品，也不写入存档。注意：列表包含后期队员与剧情/DLC 服装，仅在可接受剧透和提前解锁时开启。"
+        "关闭：服装重新由游戏决定（饰品、辅助核心、「新造型」选项）。写入 [xc2] wardrobe，实时生效。",
         "On: pick each Driver's and Blade's outfit in the rows below; it shows in the field right away (after the "
         "battle or cutscene if one is running). Purely visual: nothing is equipped or removed and the save is not "
-        "written. Off: outfits follow the game again (accessories, Aux Cores, the New Style option). Writes [xc2] "
-        "wardrobe; applies live.",
+        "written. Note: lists late-game party members and story/DLC outfits - only enable if you are okay with "
+        "spoilers and early unlocks. Off: outfits follow the game again (accessories, Aux Cores, the New Style "
+        "option). Writes [xc2] wardrobe; applies live.",
         "衣橱已开启",
         "Wardrobe on",
         "衣橱已关闭（服装由游戏决定）",

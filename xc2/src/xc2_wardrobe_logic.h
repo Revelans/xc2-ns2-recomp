@@ -12,7 +12,8 @@ namespace xc2::wardrobe {
 enum class Kind : uint8_t { Driver, Blade };
 
 // The bdat table whose row holds the outfit's Model column (and the owner column the game checks it against).
-enum class Source : uint8_t { PcEquip, OrbEquip, HanaAssist };
+// DriverModel2 reads CHR_Dr::Model2 (e.g. Rex's Chapter 8+ Master Driver suit).
+enum class Source : uint8_t { PcEquip, OrbEquip, HanaAssist, DriverModel2 };
 
 struct Outfit {
     const char* value;    // nxrt.ini value
@@ -39,6 +40,7 @@ constexpr const char* kValueClassic = "classic";  // the original look, whatever
 // ---- catalog (item ids from ITM_PcEquip / ITM_OrbEquip / ITM_HanaAssist; each row's Model is that outfit) ----------
 
 inline constexpr Outfit kRex[] = {
+    {"master_driver", "Master Driver", "天之圣杯御刃者", Source::DriverModel2, 1},
     {"prototype_suit", "Prototype Suit", "穿着试验品深潜服的莱克斯", Source::PcEquip, 648},
     {"cloud_sea_king", "Cloud Sea King", "穿着云海大王打捞服的莱克斯", Source::PcEquip, 654},
     {"cloud_sea_shark", "Cloud Sea Shark", "穿着云海鲨泳装的莱克斯", Source::PcEquip, 681},
@@ -290,8 +292,10 @@ inline const ExtraCharacterName* find_extra_character_name(Kind kind, uint32_t i
     return nullptr;
 }
 
-// Maps a standard story costume model path (group 00..14, e.g. "bl/bl000201" or "pc/pc110201") to its index in
-// kCharacters, or -1 if it belongs to a Rare/Torna/DLC Blade (group >= 20) or an extra character.
+// Maps a standard story costume model path (group 00..14, variant 01..04, e.g. "bl/bl000201", "bl/bl100102",
+// "pc/pc110602") to its index in kCharacters, or -1 if it belongs to a Rare/Torna/DLC Blade (group >= 20) or an
+// extra character. Model numbers (YY in pcXXYYZZ / blXXYYZZ) do not always match CHR_Dr / CHR_Bl row IDs (e.g.
+// Tora is pc..03.. / CHR_Dr 4, Blade Nia is bl..04.. / CHR_Bl 1011), so we map them explicitly.
 inline int stock_character_index_for_source_model(std::string_view source_model) {
     const size_t slash = source_model.find_last_of('/');
     const std::string_view stem = (slash == std::string_view::npos) ? source_model : source_model.substr(slash + 1);
@@ -301,10 +305,33 @@ inline int stock_character_index_for_source_model(std::string_view source_model)
     }
     const int group = (stem[2] - '0') * 10 + (stem[3] - '0');
     if (group >= 20) return -1;  // bl20..bl99 are Common/Rare/Torna/DLC Blades, not story outfits
-    if (stem[6] != '0' || stem[7] != '1') return -1;
-    const uint32_t num = static_cast<uint32_t>((stem[4] - '0') * 10 + (stem[5] - '0'));
-    if (stem.substr(0, 2) == "pc") return find_character(Kind::Driver, num);
-    if (stem.substr(0, 2) == "bl") return find_character(Kind::Blade, 1000u + num);
+    const int variant = (stem[6] - '0') * 10 + (stem[7] - '0');
+    if (variant < 1 || variant > 4) return -1;
+    const uint32_t model_num = static_cast<uint32_t>((stem[4] - '0') * 10 + (stem[5] - '0'));
+    if (stem.substr(0, 2) == "pc") {
+        switch (model_num) {
+        case 1: return find_character(Kind::Driver, 1);  // Rex
+        case 2: return find_character(Kind::Driver, 2);  // Nia
+        case 3: return find_character(Kind::Driver, 4);  // Tora
+        case 5: return find_character(Kind::Driver, 3);  // Zeke
+        case 6: return find_character(Kind::Driver, 6);  // Mòrag
+        default: return -1;
+        }
+    }
+    if (stem.substr(0, 2) == "bl") {
+        switch (model_num) {
+        case 1: return find_character(Kind::Blade, 1001);   // Pyra
+        case 2: return find_character(Kind::Blade, 1002);   // Mythra
+        case 4: return find_character(Kind::Blade, 1011);   // Nia (Blade)
+        case 5: return find_character(Kind::Blade, 1004);   // Dromarch
+        case 6: return find_character(Kind::Blade, 1005);   // Poppi α
+        case 7: return find_character(Kind::Blade, 1006);   // Poppi QT
+        case 8: return find_character(Kind::Blade, 1007);   // Poppi QTπ
+        case 9: return find_character(Kind::Blade, 1010);   // Pandoria
+        case 10: return find_character(Kind::Blade, 1009);  // Brighid
+        default: return -1;
+        }
+    }
     return -1;
 }
 
