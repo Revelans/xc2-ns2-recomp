@@ -1253,7 +1253,12 @@ static std::atomic<int64_t> g_teardown_fps{60};
 static nxrt::GuestFn g_orig_821b40 = nullptr;
 static nxrt::GuestFn g_orig_822570 = nullptr;
 static nxrt::GuestFn g_orig_822600 = nullptr;
-static std::atomic<bool> g_mpf_read_check_scaled_this_frame{false};
+// DrMdoCtlSeamMpf::checkRead runs many times per frame and f_710082a600 rewrites the streaming distance (40 or 60)
+// at the top of every call, so a once-per-frame override only survived the first call and the rest of the frame streamed
+// at the vanilla 60 m - which is exactly the "grass stops at 60 m" that survived every slider change. Scale every call
+// and count them so the frequency is on record.
+static std::atomic<uint32_t> g_mpf_check_calls_this_frame{0};
+static std::atomic<uint32_t> g_mpf_check_calls_last{0};
 static std::atomic<int> g_mpf_stream_last_load_m{-1};
 constexpr uint32_t kMpfOrigAllocSize = 0x2e5a20u;
 constexpr uint32_t kMpfOrigPoolBytes = 0x2c0000u;
@@ -1629,6 +1634,10 @@ static void apply_seam_mpf_grass_distance(uint64_t seam_all) {
                 cfg.lod_enable ? "ON" : "OFF", gs, touched, touched_auto,
                 used_b / 1024, total_b / 1024, pct, free_blks, max_free / 1024,
                 total_subtiles, max_subtiles, max_cap, total_subtile_bytes / 1024u);
+        if (cfg.lod_enable) {
+            NXLOG_I("xc2-lod", "seam checkRead calls/frame = %u (the distance override runs on every one of them)",
+                    g_mpf_check_calls_last.load(std::memory_order_relaxed));
+        }
         // Handover 202: the Mpf tuning page (main+0xe8e000) is where the game keeps the streaming window's numbers -
         // four counts at 0xcbc/0xcc4/0xccc/0xcd4 and two distances at 0xcb4/0xcd0. The window itself is the pointer at
         // [mgr+0x3d18]; DrMdoCtlMpfAutoMgr::init points it at base+0x2e2000, and the next structure starts at
@@ -1674,7 +1683,8 @@ static void apply_seam_mpf_grass_distance(uint64_t seam_all) {
 }
 
 static void wrap_teardown_821b40(::Ctx* c) {
-    g_mpf_read_check_scaled_this_frame.store(false, std::memory_order_relaxed);
+    g_mpf_check_calls_last.store(g_mpf_check_calls_this_frame.exchange(0, std::memory_order_relaxed),
+                                 std::memory_order_relaxed);
     if (c && c->x[0]) apply_seam_mpf_grass_distance(c->x[0]);
     if (c && g_teardown_fps.load(std::memory_order_relaxed) > 60) handle_teardown_tick(c->x[0], true);
     if (g_orig_821b40) g_orig_821b40(c);
@@ -1716,7 +1726,7 @@ static void arm_seam_grass_hook_301(uint64_t main_base) {
     });
 
     nxrt::hook_add_entry(main_base + 0x892790ull, [](::Ctx*, uint64_t, void*) -> int {
-        if (g_mpf_read_check_scaled_this_frame.exchange(true, std::memory_order_relaxed)) return 0;
+        g_mpf_check_calls_this_frame.fetch_add(1, std::memory_order_relaxed);
         const auto cfg = nxrt::extras::pbr_lighting_live();
         if (!cfg.lod_enable) return 0;
         const uint64_t addr = g_main_base + 0x0e8ecd0ull;
