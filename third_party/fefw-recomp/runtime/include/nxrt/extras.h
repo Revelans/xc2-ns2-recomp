@@ -248,7 +248,6 @@ struct PbrLightingLive {
     float relink_rim_width = 2.0f;
     float relink_rough_floor = 0.38f;
     float relink_metal_boost = 1.40f;
-    float relink_foliage_sss = 0.55f;
     float relink_black_lift = 0.0f;
     float relink_char_light_couple = 0.75f;
     bool world_detail_enable = true;
@@ -274,6 +273,9 @@ struct PbrLightingLive {
     // (< 0 = follow the engine sun weight).
     bool toon_grad_albedo = false;
     float toon_grad_day_override = -1.0f;
+    // Diagnostics: copy the G-Buffer Etc target back from the GPU every ~2 s and publish its histogram in
+    // pbr_diag.json. Read-only observation (one 8 MB copy every other second), no effect on the rendered frame.
+    bool flags_hist = false;
 };
 PbrLightingLive pbr_lighting_live();
 void set_pbr_lighting_live(const PbrLightingLive& s);
@@ -339,6 +341,21 @@ struct PbrDiagSnapshot {
     char capture_trigger[32] = {};
     char tonemap_hash[32] = {};
     char last_skip[64] = {};
+    // Material flags byte (Etc.a) histogram of one captured G-Buffer, refreshed while PbrLightingLive::flags_hist is on.
+    // The game's own model shaders write that byte; the composite reads its low two bits as mat_id and Etc.b as the toon row.
+    bool etc_hist_valid = false;
+    uint32_t etc_hist_frames = 0;
+    uint32_t etc_hist_w = 0, etc_hist_h = 0;
+    uint32_t etc_a_hist[256] = {};      // Etc.a, 0..255
+    uint32_t etc_b_hist[256] = {};      // Etc.b, 0..255 (the toon-row source)
+    uint32_t etc_a7_hist[8] = {};       // Etc.a & 7
+    uint32_t etc_matid_hist[4] = {};    // Etc.a & 3, what the composite calls mat_id
+    // Joint (Etc.a, Etc.b) counts, largest 64 pairs only: a material bakes its flags byte and its toon row together, so
+    // the pair is what identifies a material when one of the two is ambiguous.
+    uint32_t etc_pair_count = 0;
+    uint32_t etc_pair_a[64] = {};
+    uint32_t etc_pair_b[64] = {};
+    uint32_t etc_pair_n[64] = {};
 };
 PbrDiagSnapshot pbr_diag_snapshot();
 

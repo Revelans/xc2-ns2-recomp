@@ -109,7 +109,7 @@ bool parse_json_float(const std::string& json, const char* key, float& out) {
 }
 
 PbrLightingLive clamped_pbr(PbrLightingLive s) {
-    s.debug_view = std::clamp(s.debug_view, 0, 19);
+    s.debug_view = std::clamp(s.debug_view, 0, 20);
     s.gtao_strength = std::clamp(s.gtao_strength, 0.0f, 2.0f);
     s.gtao_radius = std::clamp(s.gtao_radius, 0.2f, 4.0f);
     s.contact_shadows_strength = std::clamp(s.contact_shadows_strength, 0.0f, 1.0f);
@@ -157,7 +157,6 @@ PbrLightingLive clamped_pbr(PbrLightingLive s) {
     s.relink_rim_width = std::clamp(s.relink_rim_width, 0.5f, 4.0f);
     s.relink_rough_floor = std::clamp(s.relink_rough_floor, 0.04f, 0.75f);
     s.relink_metal_boost = std::clamp(s.relink_metal_boost, 0.5f, 2.5f);
-    s.relink_foliage_sss = std::clamp(s.relink_foliage_sss, 0.0f, 1.5f);
     s.relink_black_lift = std::clamp(s.relink_black_lift, 0.0f, 0.01f);
     s.relink_char_light_couple = std::clamp(s.relink_char_light_couple, 0.0f, 1.5f);
     s.macro_variation = std::clamp(s.macro_variation, 0.0f, 1.5f);
@@ -257,7 +256,6 @@ bool read_preset_file(const std::filesystem::path& path, PbrLightingLive& out) {
     any |= parse_json_float(text, "relink_rim_width", tmp.relink_rim_width);
     any |= parse_json_float(text, "relink_rough_floor", tmp.relink_rough_floor);
     any |= parse_json_float(text, "relink_metal_boost", tmp.relink_metal_boost);
-    any |= parse_json_float(text, "relink_foliage_sss", tmp.relink_foliage_sss);
     any |= parse_json_float(text, "relink_black_lift", tmp.relink_black_lift);
     any |= parse_json_float(text, "relink_char_light_couple", tmp.relink_char_light_couple);
     any |= parse_json_bool(text, "world_detail_enable", tmp.world_detail_enable);
@@ -278,6 +276,7 @@ bool read_preset_file(const std::filesystem::path& path, PbrLightingLive& out) {
     any |= parse_json_bool(text, "toon_grad_dlc", tmp.toon_grad_dlc);
     any |= parse_json_bool(text, "toon_grad_albedo", tmp.toon_grad_albedo);
     any |= parse_json_float(text, "toon_grad_day_override", tmp.toon_grad_day_override);
+    any |= parse_json_bool(text, "flags_hist", tmp.flags_hist);
     if (!any) return false;
     out = clamped_pbr(tmp);
     return true;
@@ -362,7 +361,6 @@ bool write_preset_file(const std::filesystem::path& path, const PbrLightingLive&
         "  \"relink_rim_width\": %.3f,\n"
         "  \"relink_rough_floor\": %.3f,\n"
         "  \"relink_metal_boost\": %.3f,\n"
-        "  \"relink_foliage_sss\": %.3f,\n"
         "  \"relink_black_lift\": %.4f,\n"
         "  \"relink_char_light_couple\": %.3f,\n"
         "  \"world_detail_enable\": %s,\n"
@@ -382,7 +380,8 @@ bool write_preset_file(const std::filesystem::path& path, const PbrLightingLive&
         "  \"toon_grad_strength\": %.3f,\n"
         "  \"toon_grad_dlc\": %s,\n"
         "  \"toon_grad_albedo\": %s,\n"
-        "  \"toon_grad_day_override\": %.3f\n"
+        "  \"toon_grad_day_override\": %.3f,\n"
+        "  \"flags_hist\": %s\n"
         "}\n",
         s.enabled ? "true" : "false", s.debug_view,
         s.gtao_enable ? "true" : "false", s.gtao_strength, s.gtao_radius,
@@ -416,7 +415,7 @@ bool write_preset_file(const std::filesystem::path& path, const PbrLightingLive&
         s.relink_mode ? "true" : "false",
         s.relink_ao_tint, s.relink_shadow_tint, s.relink_shadow_sat,
         s.relink_terminator_sss, s.relink_rim_strength, s.relink_rim_width,
-        s.relink_rough_floor, s.relink_metal_boost, s.relink_foliage_sss,
+        s.relink_rough_floor, s.relink_metal_boost,
         s.relink_black_lift, s.relink_char_light_couple,
         s.world_detail_enable ? "true" : "false",
         s.macro_variation, s.micro_normal_strength, s.delight_strength,
@@ -425,7 +424,8 @@ bool write_preset_file(const std::filesystem::path& path, const PbrLightingLive&
         s.volumetric_strength, s.volumetric_density, s.volumetric_anisotropy,
         s.volumetric_pt_boost, s.volumetric_height_falloff,
         s.toon_grad_enable ? "true" : "false", s.toon_grad_strength, s.toon_grad_dlc ? "true" : "false",
-        s.toon_grad_albedo ? "true" : "false", s.toon_grad_day_override);
+        s.toon_grad_albedo ? "true" : "false", s.toon_grad_day_override,
+        s.flags_hist ? "true" : "false");
     std::fclose(f);
     std::filesystem::rename(tmp, path, ec);
     if (ec) {
@@ -633,7 +633,6 @@ PbrLightingLive make_relink_preset() {
     s.relink_rim_width = 2.0f;
     s.relink_rough_floor = 0.38f;
     s.relink_metal_boost = 1.40f;
-    s.relink_foliage_sss = 0.55f;
     s.relink_black_lift = 0.0f;
     s.relink_char_light_couple = 0.75f;
     return s;
@@ -652,7 +651,6 @@ PbrLightingLive make_relink_daylight_preset() {
     s.relink_shadow_sat = 1.24f;
     s.relink_terminator_sss = 0.68f;
     s.relink_rim_strength = 0.78f;
-    s.relink_foliage_sss = 0.75f;
     s.relink_black_lift = 0.001f;
     return s;
 }
@@ -873,7 +871,8 @@ void pbr_overlay_draw(bool* open, uint32_t viewport_w, uint32_t viewport_h, floa
             "16 点光源 PBR 贡献 (PtLight PBR)",
             "17 CSM 3D 对齐 (CSM Align)",
             "18 体积光柱 (Volumetric Froxel)",
-            "19 官方卡通渐变 (ToonGrad)"
+            "19 官方卡通渐变 (ToonGrad)",
+            "20 材质 flags 三合一 (Etc.a / &7 / toon 行)"
         };
         {
             const float orig_x = ImGui::GetCursorPosX();
@@ -907,7 +906,6 @@ void pbr_overlay_draw(bool* open, uint32_t viewport_w, uint32_t viewport_h, floa
                     if (ue_slider("rl_rim_w", "边缘光基准宽度", &pbr.relink_rim_width, 0.5f, 4.0f, 2.0f, "%.1f px")) changed = true;
                     if (ue_slider("rl_rough_fl", "非金属粗糙度下限", &pbr.relink_rough_floor, 0.04f, 0.75f, 0.38f, "%.2f")) changed = true;
                     if (ue_slider("rl_metal", "脆金属镜面/IBL 增益", &pbr.relink_metal_boost, 0.50f, 2.50f, 1.40f, "%.2f")) changed = true;
-                    if (ue_slider("rl_foliage", "植被逆光透射 (Mat=3)", &pbr.relink_foliage_sss, 0.0f, 1.50f, 0.55f, "%.2f")) changed = true;
                     if (ue_slider("rl_black", "插画空气感黑位抬升", &pbr.relink_black_lift, 0.0f, 0.010f, 0.0f, "%.4f")) changed = true;
                     if (ue_slider("rl_char_cpl", "角色光影环境融入 (阴影/夜色/二分)", &pbr.relink_char_light_couple, 0.0f, 1.50f, 0.75f, "%.2f")) changed = true;
                 }
@@ -927,6 +925,32 @@ void pbr_overlay_draw(bool* open, uint32_t viewport_w, uint32_t viewport_h, floa
                     if (ue_slider("tg_dayw", "日/夜表覆盖 (-1 = 跟随引擎太阳权重)", &pbr.toon_grad_day_override, -1.0f, 1.0f, -1.0f, "%.2f")) changed = true;
                     ImGui::TextDisabled("行号 = G-Buffer Etc.B 的 toon id，u = N·L 映射；强度 1.0 为官方乘算色");
                     ImGui::TextDisabled("覆盖 0 = 强制夜表、1 = 强制日表（只换表，不改周围光照；用于夜表观感 A/B）");
+                }
+            }
+
+            if (ImGui::CollapsingHeader("材质 flags 诊断 (MatID 证据)", ImGuiTreeNodeFlags_DefaultOpen)) {
+                if (ue_toggle("fh_on", "采集 G-Buffer Etc.a 直方图 (每 2 s 一次)", &pbr.flags_hist)) changed = true;
+                ImGui::TextDisabled("只读观测：把 Etc 目标拷回 CPU 统计，不改画面；结果写 pbr_diag.json");
+                if (!diag.etc_hist_valid) {
+                    ImGui::TextDisabled("还没有样本：打开开关后等 1–2 秒（需 G-Buffer 已捕获）");
+                } else {
+                    const double total = (diag.etc_hist_w && diag.etc_hist_h)
+                        ? static_cast<double>(diag.etc_hist_w) * static_cast<double>(diag.etc_hist_h)
+                        : 1.0;
+                    ImGui::Text("%ux%u 第 %u 帧样本", diag.etc_hist_w, diag.etc_hist_h, diag.etc_hist_frames);
+                    ImGui::Text("flags&3: 0=%.1f%% 1=%.1f%% 2=%.1f%% 3=%.1f%%",
+                                100.0 * diag.etc_matid_hist[0] / total, 100.0 * diag.etc_matid_hist[1] / total,
+                                100.0 * diag.etc_matid_hist[2] / total, 100.0 * diag.etc_matid_hist[3] / total);
+                    ImGui::Text("flags&7: %.1f/%.1f/%.1f/%.1f/%.1f/%.1f/%.1f/%.1f%%",
+                                100.0 * diag.etc_a7_hist[0] / total, 100.0 * diag.etc_a7_hist[1] / total,
+                                100.0 * diag.etc_a7_hist[2] / total, 100.0 * diag.etc_a7_hist[3] / total,
+                                100.0 * diag.etc_a7_hist[4] / total, 100.0 * diag.etc_a7_hist[5] / total,
+                                100.0 * diag.etc_a7_hist[6] / total, 100.0 * diag.etc_a7_hist[7] / total);
+                    if (diag.etc_pair_count > 0) {
+                        ImGui::Text("最多的一对: flags=0x%02X / toon 行 %u (%.1f%%)",
+                                    diag.etc_pair_a[0], diag.etc_pair_b[0], 100.0 * diag.etc_pair_n[0] / total);
+                    }
+                    ImGui::TextDisabled("最高 Etc.a 值见 pbr_diag.json 的 etc_a_top / etc_a_hist；成对表见 etc_pairs；调试视图 20 可看三合一着色");
                 }
             }
 

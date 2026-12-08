@@ -11,6 +11,7 @@
 #include <filesystem>
 #include <mutex>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "nxrt/config.h"
@@ -277,6 +278,11 @@ struct TargetEntry {
     bool hist_valid = false;
     bool froxel_hist_valid = false;
     uint32_t hist_idx = 0;
+    // Material flags histogram: gbuf_etc is copied into this host-visible buffer and read back a few frames later.
+    gfx::Buffer etc_readback;
+    uint32_t etc_readback_w = 0, etc_readback_h = 0;
+    bool etc_hist_armed = false;    // a copy was recorded into some frame's command buffer
+    uint32_t etc_hist_wait = 0;     // frames still to wait before that copy may be read on the CPU
     CameraInfo prev_cam;
     uint64_t last_used = 0;
 
@@ -312,6 +318,13 @@ struct TargetEntry {
         hist_valid = false;
         froxel_hist_valid = false;
         hist_idx = 0;
+        if (etc_readback) {
+            dev.destroy_buffer(etc_readback);
+            etc_readback = gfx::Buffer{};
+        }
+        etc_readback_w = etc_readback_h = 0;
+        etc_hist_armed = false;
+        etc_hist_wait = 0;
     }
 };
 
@@ -351,6 +364,10 @@ struct State {
     PbrLightingLive last_cfg_written;
     bool has_written_cfg = false;
     std::chrono::steady_clock::time_point last_diag_write{};
+    std::chrono::steady_clock::time_point last_flags_hist_req{};
+    bool has_flags_hist_req = false;
+    // 256x256 joint (flags byte, toon row) counts, render thread only; published as the 64 largest pairs.
+    std::vector<uint32_t> etc_joint;
 
     gfx::Device* dev = nullptr;
     bool init_tried = false, init_ok = false;
@@ -414,6 +431,59 @@ void maybe_write_diag_json(bool force = false) {
     const std::string tmp_path = path + ".tmp";
     FILE* f = std::fopen(tmp_path.c_str(), "w");
     if (!f) return;
+
+    // The flags histogram is a few hundred numbers, so it is assembled as text instead of hundreds of format specifiers.
+    auto hist_text = [](const uint32_t* v, int n) {
+        std::string out;
+        out.reserve(static_cast<size_t>(n) * 8u);
+        for (int i = 0; i < n; ++i) {
+            if (i) out += ',';
+            out += std::to_string(v[i]);
+        }
+        return out;
+    };
+    const std::string etc_a_hist_text = hist_text(snap.etc_a_hist, 256);
+    const std::string etc_b_hist_text = hist_text(snap.etc_b_hist, 256);
+    std::string etc_top_text = "[";
+    {
+        // Twelve most frequent Etc.a values as [value, pixels] pairs: the first thing to read in the file.
+        bool first = true;
+        bool taken[256] = {};
+        for (int k = 0; k < 12; ++k) {
+            int best_v = -1;
+            uint32_t best_c = 0;
+            for (int v = 0; v < 256; ++v) {
+                if (taken[v]) continue;
+                if (snap.etc_a_hist[v] > best_c) {
+                    best_c = snap.etc_a_hist[v];
+                    best_v = v;
+                }
+            }
+            if (best_v < 0 || best_c == 0) break;
+            taken[best_v] = true;
+            if (!first) etc_top_text += ',';
+            first = false;
+            etc_top_text += '[';
+            etc_top_text += std::to_string(best_v);
+            etc_top_text += ',';
+            etc_top_text += std::to_string(best_c);
+            etc_top_text += ']';
+        }
+        etc_top_text += ']';
+    }
+    std::string etc_pairs_text = "[";
+    for (uint32_t i = 0; i < snap.etc_pair_count && i < 64u; ++i) {
+        if (i) etc_pairs_text += ',';
+        etc_pairs_text += '[';
+        etc_pairs_text += std::to_string(snap.etc_pair_a[i]);
+        etc_pairs_text += ',';
+        etc_pairs_text += std::to_string(snap.etc_pair_b[i]);
+        etc_pairs_text += ',';
+        etc_pairs_text += std::to_string(snap.etc_pair_n[i]);
+        etc_pairs_text += ']';
+    }
+    etc_pairs_text += ']';
+
     std::fprintf(f,
         "{\n"
         "  \"settings\": {\n"
@@ -452,7 +522,8 @@ void maybe_write_diag_json(bool force = false) {
         "    \"toon_grad_strength\": %.3f,\n"
         "    \"toon_grad_dlc\": %s,\n"
         "    \"toon_grad_albedo\": %s,\n"
-        "    \"toon_grad_day_override\": %.3f\n"
+        "    \"toon_grad_day_override\": %.3f,\n"
+        "    \"flags_hist\": %s\n"
         "  },\n"
         "  \"diag\": {\n"
         "    \"gbuf_seen_frames\": %llu,\n"
@@ -471,7 +542,16 @@ void maybe_write_diag_json(bool force = false) {
         "    \"scene_tex_id\": %u,\n"
         "    \"capture_trigger\": \"%s\",\n"
         "    \"tonemap_hash\": \"%s\",\n"
-        "    \"last_skip\": \"%s\"\n"
+        "    \"last_skip\": \"%s\",\n"
+        "    \"etc_hist_valid\": %s,\n"
+        "    \"etc_hist_frames\": %u,\n"
+        "    \"etc_hist_size\": [%u, %u],\n"
+        "    \"etc_matid_hist\": [%u, %u, %u, %u],\n"
+        "    \"etc_a7_hist\": [%u, %u, %u, %u, %u, %u, %u, %u],\n"
+        "    \"etc_a_top\": %s,\n"
+        "    \"etc_a_hist\": [%s],\n"
+        "    \"etc_b_hist\": [%s],\n"
+        "    \"etc_pairs\": %s\n"
         "  }\n"
         "}\n",
         cfg.enabled ? "true" : "false", cfg.debug_view,
@@ -488,7 +568,7 @@ void maybe_write_diag_json(bool force = false) {
         cfg.relink_mode ? "true" : "false",
         cfg.toon_grad_enable ? "true" : "false", cfg.toon_grad_strength,
         cfg.toon_grad_dlc ? "true" : "false", cfg.toon_grad_albedo ? "true" : "false",
-        cfg.toon_grad_day_override,
+        cfg.toon_grad_day_override, cfg.flags_hist ? "true" : "false",
         static_cast<unsigned long long>(snap.gbuf_seen_frames),
         static_cast<unsigned long long>(snap.gbuf_captured_frames),
         static_cast<unsigned long long>(snap.tonemap_hits),
@@ -500,7 +580,14 @@ void maybe_write_diag_json(bool force = false) {
         snap.gbuf_draws, snap.gbuf_draws_after_cap,
         snap.gbuf_tex_ids[0], snap.gbuf_tex_ids[1], snap.gbuf_tex_ids[2], snap.gbuf_tex_ids[3],
         snap.scene_tex_id, snap.capture_trigger,
-        snap.tonemap_hash, snap.last_skip);
+        snap.tonemap_hash, snap.last_skip,
+        snap.etc_hist_valid ? "true" : "false",
+        snap.etc_hist_frames,
+        snap.etc_hist_w, snap.etc_hist_h,
+        snap.etc_matid_hist[0], snap.etc_matid_hist[1], snap.etc_matid_hist[2], snap.etc_matid_hist[3],
+        snap.etc_a7_hist[0], snap.etc_a7_hist[1], snap.etc_a7_hist[2], snap.etc_a7_hist[3],
+        snap.etc_a7_hist[4], snap.etc_a7_hist[5], snap.etc_a7_hist[6], snap.etc_a7_hist[7],
+        etc_top_text.c_str(), etc_a_hist_text.c_str(), etc_b_hist_text.c_str(), etc_pairs_text.c_str());
     std::fclose(f);
     std::error_code ec;
     std::filesystem::rename(tmp_path, path, ec);
@@ -769,7 +856,9 @@ TargetEntry* get_or_create_entry(gfx::Device& dev, uint32_t w, uint32_t h,
     const uint32_t hh = std::max(1u, (h + 1u) / 2u);
     const VkImageUsageFlags half_rw = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
     if (!mk(e.gbuf_col, w, h, col_fmt, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, "pbr_gbuf_col") ||
-        !mk(e.gbuf_etc, w, h, etc_fmt, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, "pbr_gbuf_etc") ||
+        !mk(e.gbuf_etc, w, h, etc_fmt,
+            VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
+            "pbr_gbuf_etc") ||
         !mk(e.gbuf_nom, w, h, nom_fmt, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, "pbr_gbuf_nom") ||
         !mk(e.gbuf_vel, w, h, VK_FORMAT_R16G16_SFLOAT, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, "pbr_gbuf_vel") ||
         !mk(e.lin_depth, w, h, VK_FORMAT_R32_SFLOAT, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT, "pbr_lin_depth") ||
@@ -1355,6 +1444,161 @@ void pbr_capture_csm_cascades(void* gfx_device, VkCommandBuffer cb,
     }
 }
 
+// ---- material flags histogram ------------------------------------------------------------------------------------------------
+// The game writes a "flags byte" into the alpha of the second G-Buffer target (Etc). Its low two bits are what the composite
+// calls mat_id and Etc.b is the toon-row source; the byte itself is a constant the game's own model shaders emit, so the only
+// honest way to learn what the values mean is to measure a real frame. While the End page switch is on, this copies that target
+// back every couple of seconds and publishes the distribution in pbr_diag.json. It observes; it does not change the picture.
+constexpr uint32_t kFlagsHistIntervalMs = 2000;
+// The copy is recorded into frame N's command buffer and the CPU may run two frames ahead of the GPU, so wait until frame N has
+// certainly completed before reading the mapped buffer (frames in flight is 3; 4 leaves a frame of slack).
+constexpr uint32_t kFlagsHistDelayFrames = 4;
+
+void flags_hist_publish(gfx::Device& dev, TargetEntry* e) {
+    if (!e->etc_readback || !e->etc_readback.mapped || e->etc_readback_w == 0 || e->etc_readback_h == 0) return;
+    dev.invalidate_buffer(e->etc_readback);
+    const uint8_t* px = static_cast<const uint8_t*>(e->etc_readback.mapped);
+    const size_t n = static_cast<size_t>(e->etc_readback_w) * static_cast<size_t>(e->etc_readback_h);
+    uint32_t a_hist[256] = {}, b_hist[256] = {}, a7[8] = {}, mid[4] = {};
+    State& s = st();
+    if (s.etc_joint.size() != 256u * 256u) {
+        s.etc_joint.assign(256u * 256u, 0u);
+    } else {
+        std::fill(s.etc_joint.begin(), s.etc_joint.end(), 0u);
+    }
+    std::vector<uint32_t>& joint = s.etc_joint;
+    for (size_t i = 0; i < n; ++i) {
+        const uint8_t a = px[i * 4u + 3u];
+        const uint8_t b = px[i * 4u + 2u];
+        ++a_hist[a];
+        ++b_hist[b];
+        ++a7[a & 7u];
+        ++mid[a & 3u];
+        ++joint[(static_cast<size_t>(a) << 8) | b];
+    }
+
+    // Only the largest pairs are kept: a frame shows a handful of distinct flags values, so the joint table is sparse.
+    std::vector<std::pair<uint32_t, uint32_t>> pairs;   // (count, key)
+    pairs.reserve(4096);
+    for (uint32_t key = 0; key < 256u * 256u; ++key) {
+        if (joint[key]) pairs.emplace_back(joint[key], key);
+    }
+    constexpr size_t kMaxPairs = 64;
+    if (pairs.size() > kMaxPairs) {
+        std::partial_sort(pairs.begin(), pairs.begin() + kMaxPairs, pairs.end(),
+                          [](const std::pair<uint32_t, uint32_t>& x, const std::pair<uint32_t, uint32_t>& y) {
+                              return x.first > y.first;
+                          });
+        pairs.resize(kMaxPairs);
+    } else {
+        std::sort(pairs.begin(), pairs.end(),
+                  [](const std::pair<uint32_t, uint32_t>& x, const std::pair<uint32_t, uint32_t>& y) {
+                      return x.first > y.first;
+                  });
+    }
+    {
+        std::lock_guard<std::mutex> lk(s.diag_mu);
+        ++s.diag.etc_hist_frames;
+        s.diag.etc_hist_valid = true;
+        s.diag.etc_hist_w = e->etc_readback_w;
+        s.diag.etc_hist_h = e->etc_readback_h;
+        for (int i = 0; i < 256; ++i) {
+            s.diag.etc_a_hist[i] = a_hist[i];
+            s.diag.etc_b_hist[i] = b_hist[i];
+        }
+        for (int i = 0; i < 8; ++i) s.diag.etc_a7_hist[i] = a7[i];
+        for (int i = 0; i < 4; ++i) s.diag.etc_matid_hist[i] = mid[i];
+        s.diag.etc_pair_count = static_cast<uint32_t>(std::min<size_t>(pairs.size(), kMaxPairs));
+        for (size_t i = 0; i < kMaxPairs; ++i) {
+            if (i < pairs.size()) {
+                s.diag.etc_pair_a[i] = (pairs[i].second >> 8) & 0xFFu;
+                s.diag.etc_pair_b[i] = pairs[i].second & 0xFFu;
+                s.diag.etc_pair_n[i] = pairs[i].first;
+            } else {
+                s.diag.etc_pair_a[i] = s.diag.etc_pair_b[i] = s.diag.etc_pair_n[i] = 0;
+            }
+        }
+    }
+
+    uint32_t top_v[6] = {}, top_c[6] = {};
+    for (int v = 0; v < 256; ++v) {
+        const uint32_t c = a_hist[v];
+        for (int k = 0; k < 6; ++k) {
+            if (c > top_c[k]) {
+                for (int j = 5; j > k; --j) {
+                    top_c[j] = top_c[j - 1];
+                    top_v[j] = top_v[j - 1];
+                }
+                top_c[k] = c;
+                top_v[k] = static_cast<uint32_t>(v);
+                break;
+            }
+        }
+    }
+    NXLOG_I(kTag,
+            "flags histogram %ux%u: mat_id(flags&3)=%u/%u/%u/%u  top Etc.a = %u:%u %u:%u %u:%u %u:%u %u:%u %u:%u",
+            e->etc_readback_w, e->etc_readback_h,
+            mid[0], mid[1], mid[2], mid[3],
+            top_v[0], top_c[0], top_v[1], top_c[1], top_v[2], top_c[2],
+            top_v[3], top_c[3], top_v[4], top_c[4], top_v[5], top_c[5]);
+    maybe_write_diag_json(true);
+}
+
+void flags_hist_tick(gfx::Device& dev, VkCommandBuffer cb, TargetEntry* e, const PbrLightingLive& cfg) {
+    if (!e || !cb) return;
+    State& s = st();
+
+    // 1) A copy recorded a few frames ago is complete by now: read it and publish the histogram.
+    if (e->etc_hist_armed) {
+        if (e->etc_hist_wait > 0) --e->etc_hist_wait;
+        if (e->etc_hist_wait == 0) {
+            e->etc_hist_armed = false;
+            flags_hist_publish(dev, e);
+        }
+    }
+    if (!cfg.flags_hist) return;
+    if (e->etc_hist_armed) return;   // one copy in flight is enough
+
+    const auto now = std::chrono::steady_clock::now();
+    if (s.has_flags_hist_req &&
+        std::chrono::duration_cast<std::chrono::milliseconds>(now - s.last_flags_hist_req).count() <
+            static_cast<long long>(kFlagsHistIntervalMs)) {
+        return;
+    }
+
+    const VkDeviceSize bytes = static_cast<VkDeviceSize>(e->w) * static_cast<VkDeviceSize>(e->h) * 4u;
+    if (!e->etc_readback || e->etc_readback.size < bytes) {
+        if (e->etc_readback) {
+            dev.destroy_buffer(e->etc_readback);
+            e->etc_readback = gfx::Buffer{};
+        }
+        if (dev.create_buffer(bytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT, gfx::MemoryUse::Readback, &e->etc_readback,
+                              "pbr_etc_readback") != VK_SUCCESS) {
+            pbr_note_diag_skip("flags_hist_alloc_fail");
+            return;
+        }
+    }
+
+    transition_tex(cb, e->gbuf_etc, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                   VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
+                   VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_READ_BIT);
+    VkBufferImageCopy region = {};
+    region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+    region.imageExtent = {e->w, e->h, 1};
+    vkCmdCopyImageToBuffer(cb, e->gbuf_etc.img.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, e->etc_readback.buffer, 1,
+                           &region);
+    transition_tex(cb, e->gbuf_etc, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                   VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_READ_BIT,
+                   VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+
+    e->etc_readback_w = e->w;
+    e->etc_readback_h = e->h;
+    e->etc_hist_armed = true;
+    e->etc_hist_wait = kFlagsHistDelayFrames;
+    s.last_flags_hist_req = now;
+    s.has_flags_hist_req = true;
+}
+
 VkImageView pbr_evaluate(void* gfx_device, VkCommandBuffer cb,
                          VkImageView scene_color, VkImageLayout scene_layout,
                          VkExtent2D scene_extent, uint32_t frame_index,
@@ -1370,6 +1614,9 @@ VkImageView pbr_evaluate(void* gfx_device, VkCommandBuffer cb,
 
     const PbrLightingLive cfg = pbr_lighting_live();
     if (!cfg.enabled) return VK_NULL_HANDLE;
+
+    // Debug observation only: copy the Etc target back now and then so the flags byte can be counted for real.
+    flags_hist_tick(*dev, cb, e, cfg);
 
     OutEntry* oe = get_or_create_out_entry(*dev, scene_extent.width, scene_extent.height);
     if (!oe) {
@@ -1462,7 +1709,7 @@ VkImageView pbr_evaluate(void* gfx_device, VkCommandBuffer cb,
     ubo.cfg0[1] = std::clamp(cfg.contact_shadows_strength, 0.0f, 1.0f);
     ubo.cfg0[2] = std::clamp(cfg.toon_protection, 0.0f, 1.0f);
     ubo.cfg0[3] = std::clamp(cfg.split_x, 0.0f, 1.0f);
-    ubo.cfg1[0] = static_cast<float>(std::clamp(cfg.debug_view, 0, 19));
+    ubo.cfg1[0] = static_cast<float>(std::clamp(cfg.debug_view, 0, 20));
     ubo.cfg1[1] = cfg.gtao_enable ? 1.0f : 0.0f;
     ubo.cfg1[2] = cfg.contact_shadows_enable ? 1.0f : 0.0f;
     ubo.cfg1[3] = cfg.ssgi_enable ? 1.0f : 0.0f;
@@ -1490,7 +1737,7 @@ VkImageView pbr_evaluate(void* gfx_device, VkCommandBuffer cb,
     ubo.cfg7[1] = std::clamp(cfg.relink_rim_width, 0.5f, 4.0f);
     ubo.cfg7[2] = std::clamp(cfg.relink_rough_floor, 0.04f, 0.75f);
     ubo.cfg7[3] = std::clamp(cfg.relink_metal_boost, 0.5f, 2.5f);
-    ubo.cfg8[0] = std::clamp(cfg.relink_foliage_sss, 0.0f, 1.5f);
+    ubo.cfg8[0] = 0.0f;   // was the Mat=3 foliage SSS strength; that branch is gone (handover 202)
     ubo.cfg8[1] = std::clamp(cfg.relink_black_lift, 0.0f, 0.01f);
     ubo.cfg8[2] = e->shadow_mask_valid ? 1.0f : 0.0f;
     ubo.cfg8[3] = cfg.point_light_pbr_enable ? std::clamp(cfg.point_light_pbr_strength, 0.0f, 2.5f) : 0.0f;

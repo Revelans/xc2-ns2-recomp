@@ -309,6 +309,10 @@ void init_pbr_live_once() {
     const float force_csm_res = csm_res_env ? std::clamp(static_cast<float>(std::atof(csm_res_env)), 1.0f, 4.0f) : 0.0f;
     const char* relink_env = std::getenv("NXRT_PBR_FORCE_RELINK");
     const bool force_relink = relink_env && relink_env[0] && relink_env[0] != '0';
+    // The material-flags histogram is an End page switch, and a headless run has no End page. This turns it on for a
+    // scripted capture (tools\run\play.ps1 -Env @{NXRT_PBR_FLAGS_HIST='1'}); it only observes the G-Buffer.
+    const char* hist_env = std::getenv("NXRT_PBR_FLAGS_HIST");
+    const bool force_hist = hist_env && hist_env[0] && hist_env[0] != '0';
 
     std::lock_guard<std::mutex> lk(g_pbr_mu);
     if (pbr_env && pbr_env[0]) {
@@ -320,6 +324,7 @@ void init_pbr_live_once() {
     if (force_csm) g_pbr_live.csm_enable = true;
     if (force_csm_res >= 1.0f) g_pbr_live.csm_res_scale = force_csm_res;
     if (force_relink) g_pbr_live.relink_mode = true;
+    if (force_hist) g_pbr_live.flags_hist = true;
 }
 }  // namespace
 

@@ -1259,7 +1259,7 @@ layout(set = 0, binding = 15, std140) uniform CompUbo {
     vec4 cfg5;             // x: atmo_density, y: atmo_sun_halo, z: atmo_start_dist, w: relink_mode
     vec4 cfg6;             // x: relink_ao_tint, y: relink_shadow_tint, z: relink_shadow_sat, w: relink_terminator_sss
     vec4 cfg7;             // x: relink_rim_strength, y: relink_rim_width, z: relink_rough_floor, w: relink_metal_boost
-    vec4 cfg8;             // x: relink_foliage_sss, y: relink_black_lift, z: shadow_mask_valid, w: point_light_pbr_strength
+    vec4 cfg8;             // x: (unused - was the Mat=3 foliage SSS strength), y: relink_black_lift, z: shadow_mask_valid, w: point_light_pbr_strength
     vec4 cfg9;             // x: char_shadow_weight, y: char_armor_spec, z: cs_full_res, w: moon_strength
     vec4 cfg10;            // x: relink_char_light_couple, y: macro_variation, z: micro_normal_strength, w: delight_strength
     vec4 cfg11;            // x: atmo_height_fog, y: crystal_refract_strength, z: volumetric_strength, w: froxel_active
@@ -1467,6 +1467,18 @@ vec4 sample_froxel(vec2 uv, float dist) {
     float z_far = 260.0;
     float fz = log(clamp(dist, z_near, z_far) / z_near) / log(z_far / z_near);
     return textureLod(u_froxel_acc, vec3(uv, clamp(fz, 0.0, 1.0)), 0.0);
+}
+
+vec3 flags7_palette(uint v) {
+    // Eight distinct colours for the low three bits of the material flags byte (debug view 20, middle band).
+    if (v == 0u) return vec3(0.22, 0.22, 0.24);
+    if (v == 1u) return vec3(0.15, 0.85, 0.30);
+    if (v == 2u) return vec3(0.10, 0.80, 0.95);
+    if (v == 3u) return vec3(0.95, 0.85, 0.15);
+    if (v == 4u) return vec3(0.85, 0.20, 0.75);
+    if (v == 5u) return vec3(0.25, 0.35, 0.95);
+    if (v == 6u) return vec3(0.95, 0.50, 0.12);
+    return vec3(0.95, 0.95, 0.95);
 }
 
 void main() {
@@ -1712,6 +1724,33 @@ void main() {
 
     uint flags = uint(getc.a * 255.0 + 0.1);
     uint mat_id = flags & 3u;
+    // mat_id is flags & 3 and, measured over five frames (handover 202), it splits as
+    //   0 = sky/background (flags 0x00) and terrain/grass (0x04, 0x84 - the grass lands here, not in 3),
+    //   1 = world props (0x01, 0x11), 2 = characters (0x02, 0x12, 0x42, 0x52; 0x42 is the hair pass, toon row 123),
+    //   3 = a tiny character-adjacent class (0.00-0.16% of the screen, toon row 128) - not foliage, not hair.
+    // The distance rule below therefore reads "skip distant terrain and sky", which is what it always did.
+
+    // Debug 20: the three readings of the flags byte side by side, so one screenshot answers "what is in this byte".
+    // Left third = the whole Etc.a byte, middle third = Etc.a & 7, right third = Etc.b (the toon row the ramp indexes).
+    if (dbg == 20) {
+        float band_w = ubo.dims.x / 3.0;
+        int band = (float(p.x) < band_w) ? 0 : ((float(p.x) < band_w * 2.0) ? 1 : 2);
+        vec3 vis = vec3(0.0);
+        if (p.y < 16) {
+            // Legend strip: the ramp each band is showing, so the colours stay decodable in a saved screenshot.
+            float lx = clamp((float(p.x) - float(band) * band_w) / band_w, 0.0, 1.0);
+            vis = (band == 1) ? flags7_palette(uint(clamp(floor(lx * 8.0), 0.0, 7.0)))
+                              : vec3(floor(lx * 255.0) / 255.0);
+        } else if (band == 0) {
+            vis = vec3(float(flags) / 255.0);
+        } else if (band == 1) {
+            vis = flags7_palette(flags & 7u);
+        } else {
+            vis = vec3(floor(clamp(getc.b, 0.0, 1.0) * 255.0 + 0.5) / 255.0);
+        }
+        imageStore(u_out, p, vec4(vis, 1.0));
+        return;
+    }
     if (mat_id == 0u && center_z > 120.0 && dbg != 11 && dbg != 12 && dbg != 19) {
         imageStore(u_out, p, (dbg == 16) ? vec4(0.0, 0.0, 0.0, 1.0) : scene);
         return;
@@ -1954,8 +1993,11 @@ void main() {
     float dist_nonmetal = 1.0 - smoothstep(30.0, 110.0, center_z);
     float dist_metal = 1.0 - smoothstep(80.0, 260.0, center_z);
     float refl_dist = mix(dist_nonmetal, dist_metal, smoothstep(0.25, 0.55, metalness));
-    float ibl_mat = (mat_id == 3u) ? 0.25 : 1.0;
-    float spec_occ = mix(0.25, 1.0, ao) * (smooth_f * smooth_f) * refl_dist * ibl_mat;
+    // The old "mat_id == 3 means foliage, so cut its IBL to 0.25" rule is gone. Five captured frames (grass / hair
+    // closeup / heel closeup / pure sky / looking straight down, in-game 14:02 through 01:09) put mat_id 3 at 0.00-0.16%
+    // of the screen and never on vegetation: grass and terrain are mat_id 0 with flags 0x04/0x84, sky is 0x00, world
+    // props 0x01/0x11 and characters 0x02/0x12/0x42/0x52. See docs/internal/handover 202.
+    float spec_occ = mix(0.25, 1.0, ao) * (smooth_f * smooth_f) * refl_dist;
     float night_ibl = have_engine_lights ? mix(mix(0.55, 1.0, smoothstep(0.25, 0.55, metalness)), 1.0, sun_w) : 1.0;
     vec3 ibl_refl = (ubo.cfg3.x > 0.5) ? (sky_ibl_col * spec_occ * ubo.cfg3.y * night_ibl) : vec3(0.0);
 
@@ -2076,7 +2118,6 @@ void main() {
     // 4.5) Relink Stylized Material Passes: World-Coupled Character Lighting, Terminator SSS, Depth Rim, Foliage SSS
     if (is_relink) {
         float NdotL = dot(N_ws, sun_dir_ws);
-        bool is_foliage = (mat_id == 3u);
         if (mat_id == 2u) {
             float pt_key_w = clamp(best_pt_score * 3.5, 0.0, 1.0) * (1.0 - smoothstep(0.05, 0.30, sun_w));
             vec3 day_key_col = mix(vec3(1.0), clamp(sun_tint, vec3(0.75), vec3(1.35)), 0.75);
@@ -2164,11 +2205,6 @@ void main() {
                 float night_rim_scale = mix(0.42, 1.0, max(sun_w, pt_key_w));
                 out_rgb += rim_col * clamp(rim_mask, 0.0, 1.4) * dir_gate * night_rim_scale * ubo.cfg7.x * 0.60;
             }
-        } else if (is_foliage && ubo.cfg8.x > 0.001 && sun_w > 0.01) {
-            float backlit = pow(clamp(dot(-sun_dir_ws, V_ray_ws), 0.0, 1.0), 2.5) * 0.65
-                          + 0.35 * clamp(NdotL * 0.5 + 0.5, 0.0, 1.0);
-            float fol_vis = have_sm ? mix(0.25, 1.0, sun_vis) : 1.0;
-            out_rgb += albedo_lin * vec3(1.05, 1.22, 0.72) * backlit * ubo.cfg8.x * 0.35 * sun_w * fol_vis * mix(0.45, 1.0, ao);
         }
     }
 
