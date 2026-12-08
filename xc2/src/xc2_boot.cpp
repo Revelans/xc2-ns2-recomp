@@ -1770,6 +1770,12 @@ static void arm_seam_grass_hook_301(uint64_t main_base) {
 
     // NOTE: 0x71007fdc70 (DrMdoCtlMpf::uploadFadeUbo) packs 1/(s1-s0) for grass-to-terrain shading/color
     // blend; modifying either s0 or s1 darkens near/mid grass. Leave it 100% vanilla.
+    //
+    // 2026-12-08: a probe here read the per-entry range out of the 52-byte table it walks (fields at +24/+28) and
+    // measured start/end = 3/30, 8/70, 5/30, 10/40 - the 25-70 m handover 149 describes. Extending that end with the
+    // grass slider did NOT push the visible grass edge out and made the screen flash black, so the range is not what
+    // cuts the picture and it is left vanilla. The probe was removed again; the numbers are in handover 202.
+
 
     // Keep dense inner grass radius gentle (30m -> max 45m) so mid-ground doesn't stack heavy dark tufts
     // while still smoothing out the near-to-mid density transition.
@@ -1780,7 +1786,14 @@ static void arm_seam_grass_hook_301(uint64_t main_base) {
         const float dist = c->v[14].f[0];
         if (!std::isfinite(dist) || dist < 40.0f || dist > 600.0f) return;
         const float gs = std::clamp(cfg.grass_dist_scale, 0.5f, 4.0f);
-        const float inner_r = std::clamp(30.0f * (1.0f + (gs - 1.0f) * 0.25f), 30.0f, (std::min)(45.0f, dist * 0.45f));
+        // The dense inner ring is the grass you actually see close up; it was capped at 45 m because 75 m cost 15 fps
+        // (handover 149, section 3.3). If the visible grass edge sits at a fixed distance whatever the slider says,
+        // this cap is the first suspect, so let it be raised without a rebuild.
+        static const float inner_cap = []() {
+            const char* v = std::getenv("NXRT_GRASS_INNER_MAX");
+            return v && v[0] ? std::clamp(static_cast<float>(std::atof(v)), 30.0f, 200.0f) : 45.0f;
+        }();
+        const float inner_r = std::clamp(30.0f * (1.0f + (gs - 1.0f) * 0.25f), 30.0f, (std::min)(inner_cap, dist * 0.45f));
         c->v[12].f[0] = inner_r;
         c->v[0].f[0] = -inner_r;
         static std::atomic<int> s_last_inner_m{-1};
