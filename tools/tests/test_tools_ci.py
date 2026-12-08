@@ -36,9 +36,11 @@ class ShaderAndCiToolsTests(unittest.TestCase):
 
         payload = zlib.compress(b"xbc1 test payload " * 8)
         f_good = io.BytesIO((b"\x00" * ard_index.HEADER) + payload)
-        self.assertTrue(ard_index.looks_valid(f_good, 0, len(payload)))
+        self.assertTrue(ard_index.looks_valid(f_good, 0, 1, 0, len(payload)))
         f_bad = io.BytesIO((b"\x00" * ard_index.HEADER) + (b"\xff\x00\x11\x22" * 16))
-        self.assertFalse(ard_index.looks_valid(f_bad, 0, 64))
+        self.assertFalse(ard_index.looks_valid(f_bad, 0, 1, 0, 64))
+        # version 3 claims a zstd frame: plain zlib bytes must not pass
+        self.assertFalse(ard_index.looks_valid(f_good, 0, 3, 0, len(payload)))
 
     def test_ci_invariants_helpers(self):
         self.assertFalse(check_invariants.check_private_not_tracked(["work/foo.txt", "README.md"])[0])

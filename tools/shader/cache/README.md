@@ -49,16 +49,23 @@ one object per step, and the exit codes are 0 ok / 2 bad arguments / 3 input mis
 ```
 bf2.ard record
   0x00  "xbc1"          magic
+  0x04  u32             version: 1 = zlib payload, 3 = zstd payload (newer archive generation)
   0x08  u32             uncompressed size
   0x0c  u32             compressed size
   0x14  name            NUL-terminated, padded to 0x30
-  0x30  zlib payload
+  0x30  payload         "compressed size" bytes
 ```
 
 The records are **not contiguous**: their offsets are scattered with gaps of up to ~11 KB, so the index
-cannot be produced by walking. Scanning for the magic and validating each candidate by inflating it is both
-simpler and safe — on the retail archive 2 of 75,648 candidates are coincidences inside compressed data and
-are dropped.
+cannot be produced by walking. Scanning for the magic and validating each candidate by its own payload header
+is both simpler and safe — on the retail archive 2 of 75,648 candidates are coincidences inside compressed
+data and are dropped.
+
+The index is a TSV: `offset, name, unc, comp, checksum, ver`. The `ver` column was added for the newer
+generation of archives (the NS2-era `bf3.ard` keeps this exact header but compresses with zstd); a reader
+that only knows the original five columns can treat such an index as version 1. Reading a version-3 index
+needs `zstandard` (`pip install zstandard`), which the setup already carries for `.nup` packages. Measured
+on a 10.7 GB version-3 archive: 65 s and 92,893 records.
 
 ## The embedded group format
 

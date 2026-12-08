@@ -46,14 +46,32 @@ MANIFEST_COLUMNS = ("id\tstage\tcode_off\tcode_size\tctrl_off\tctrl_size\tprogra
 
 
 def load_index(path):
+    """Read an ard_index.py TSV: (offset, name, unc, comp, ver).
+
+    The ver column arrived with the NS2-era archives; a five-column index is treated as version 1 (zlib).
+    """
     recs = []
     with open(path, encoding="utf-8") as f:
         f.readline()
         for line in f:
             p = line.rstrip("\n").split("\t")
             if len(p) >= 5:
-                recs.append((int(p[0]), p[1], int(p[2]), int(p[3])))
+                ver = int(p[5]) if len(p) >= 6 and p[5] else 1
+                recs.append((int(p[0]), p[1], int(p[2]), int(p[3]), ver))
     return recs
+
+
+def inflate_record(f, off, ver, unc, comp):
+    """Inflate one xbc1 payload: version 1 is zlib (XC2), version 3 is zstd (NS2-era archives)."""
+    f.seek(off + HEADER)
+    blob = f.read(comp)
+    if ver == 1:
+        return zlib.decompress(blob)
+    try:
+        import zstandard
+    except ImportError:
+        raise RuntimeError("this index has zstd records (xbc1 version 3): install zstandard to read them")
+    return zstandard.ZstdDecompressor().decompress(blob, max_output_size=unc or 0)
 
 
 def load_known(path):
@@ -76,10 +94,9 @@ def check_pair(ard, recs, sample=24):
     step = max(1, len(recs) // sample)
     ok = bad = 0
     with open(ard, "rb") as f:
-        for off, name, unc, comp in recs[::step][:sample]:
-            f.seek(off + HEADER)
+        for off, name, unc, comp, ver in recs[::step][:sample]:
             try:
-                if len(zlib.decompress(f.read(comp))) == unc:
+                if len(inflate_record(f, off, ver, unc, comp)) == unc:
                     ok += 1
                 else:
                     bad += 1
@@ -261,10 +278,9 @@ def main(argv):
         l_known_hit = 0
         l_entries = []
         l_progs = []
-        for idx, off, _name, _unc, comp in batch_items:
-            f.seek(off + HEADER)
+        for idx, off, _name, unc, comp, ver in batch_items:
             try:
-                data = zlib.decompress(f.read(comp))
+                data = inflate_record(f, off, ver, unc, comp)
             except Exception:
                 l_inflate_fail += 1
                 continue
@@ -317,7 +333,7 @@ def main(argv):
 
     workers = a.jobs if a.jobs > 0 else min(12, max(2, os.cpu_count() or 4))
     batch_size = 400
-    indexed = [(i, off, name, unc, comp) for i, (off, name, unc, comp) in enumerate(recs)]
+    indexed = [(i, off, name, unc, comp, ver) for i, (off, name, unc, comp, ver) in enumerate(recs)]
     batches = [indexed[i:i + batch_size] for i in range(0, len(indexed), batch_size)]
     try:
         if workers <= 1 or len(batches) <= 1:
@@ -356,7 +372,7 @@ def main(argv):
     if known:
         print("  known   : %d of the distinct blocks are hashes the runtime has asked for" % stat["known_hit"])
     if not (a.programs_only and prog_list) and not seen:
-        print("ERROR: no embedded block found. Is this a 3.0.1 archive?", file=sys.stderr)
+        print("ERROR: no embedded block found. Is this a 3.0.1 archive, or is zstandard missing?", file=sys.stderr)
         return 1
     return 0
 
