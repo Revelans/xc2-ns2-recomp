@@ -952,8 +952,9 @@ std::vector<std::filesystem::path> find_wardrobe_wimdos(const std::filesystem::p
     return out;
 }
 
-// Allocates a non-colliding costume slot: digits 15..39 for standard story characters (source group 00..14),
-// or digits 60..89 for Rare/Torna/DLC Blades (source group 20..99) so they never collide with story IDs.
+// Allocates a non-colliding costume slot: digits 15..99 for standard story characters (source group 00..14),
+// or digits 60..99 for Rare/Torna/DLC Blades (source group 20..99), skipping stock family prefixes (20, 30, 40,
+// 50, 70) and checking both used_slots and bf2.arh so slots never collide with stock or each other.
 bool allocate_wardrobe_slot(const std::string& model_dir, int source_group, const std::string& char_code,
                             const std::map<std::string, ArhEntryInfo>& arh_map,
                             std::map<std::string, int>& next_slot,
@@ -961,13 +962,15 @@ bool allocate_wardrobe_slot(const std::string& model_dir, int source_group, cons
                             std::string& slot_stem, std::string& slot_id) {
     const bool is_standard = (source_group < 20);
     const int range_start = is_standard ? 15 : 60;
-    const int range_end = is_standard ? 39 : 89;
+    const int range_end = 99;
     const std::string bucket_key = model_dir + (is_standard ? "/std/" : "/ext/") + char_code;
     int& num = next_slot[bucket_key];
     if (num == 0) num = range_start;
     while (num <= range_end) {
+        const int cand = num++;
+        if (cand == 20 || cand == 30 || cand == 40 || cand == 50 || cand == 70) continue;
         char num_str[4];
-        std::snprintf(num_str, sizeof num_str, "%02d", num++);
+        std::snprintf(num_str, sizeof num_str, "%02d", cand);
         slot_stem = model_dir + num_str + char_code;
         slot_id = model_dir + "/" + slot_stem;
         if (used_slots.count(slot_id)) continue;
@@ -1630,12 +1633,29 @@ bool make_layout(const std::string& host_dir, Layout& L, std::string* err) {
                 put32(pos, static_cast<uint32_t>(v & 0xFFFFFFFFull));
                 put32(pos + 4, static_cast<uint32_t>(v >> 32));
             };
-            for (const auto& kv : mr.loose) {
+            // Order .wismt entries before .wimdo entries so any NS1->NS2 shader upgrade can sync its sibling
+            // .wimdo's embedded StreamHeader (MXMD+0x24) before the .wimdo is packed into bf2.ard.
+            std::vector<const std::pair<const std::string, LooseModFile>*> ordered_loose;
+            ordered_loose.reserve(mr.loose.size());
+            for (const auto& kv : mr.loose) ordered_loose.push_back(&kv);
+            std::stable_partition(ordered_loose.begin(), ordered_loose.end(), [](const auto* entry) {
+                return entry->first.size() > 6 && entry->first.compare(entry->first.size() - 6, 6, ".wismt") == 0;
+            });
+            std::error_code m2c_ec;
+            const std::filesystem::path m2c_cache = std::filesystem::current_path(m2c_ec) / ".ns2_wismt_cache";
+            std::map<std::string, std::pair<std::wstring, uint64_t>> synced_wimdos;
+
+            for (const auto* kv_ptr : ordered_loose) {
+                const auto& kv = *kv_ptr;
                 if (L.ard_recs.count(kv.first)) continue;   // explicit .rec takes precedence
                 auto hit = arh_map.find(kv.first);
                 if (hit == arh_map.end()) continue;
                 const ArhEntryInfo& ent = hit->second;
-                const LooseModFile& lf = kv.second;
+                LooseModFile lf = kv.second;
+                if (auto sw = synced_wimdos.find(kv.first); sw != synced_wimdos.end()) {
+                    lf.path = sw->second.first;
+                    lf.size = sw->second.second;
+                }
                 if (lf.size > 0xFFFFFFFFull) continue;
                 uint32_t adler = 1;
                 uint8_t first4[4] = {};
@@ -1693,6 +1713,20 @@ bool make_layout(const std::string& host_dir, Layout& L, std::string* err) {
                                     "(%u shaders, %u names only the 3.0.1 build declares, %u only the mod's)",
                                     lf.owner.c_str(), kv.first.c_str(), tr.shader_count, tr.iface.stock_only,
                                     tr.iface.mod_only);
+                            const std::string sib_wimdo = kv.first.substr(0, kv.first.size() - 6) + ".wimdo";
+                            if (auto wit = mr.loose.find(sib_wimdo); wit != mr.loose.end()) {
+                                uint64_t cache_hash = 1469598103934665603ull;
+                                for (wchar_t ch : lf.path) { cache_hash ^= static_cast<uint64_t>(static_cast<uint16_t>(ch)); cache_hash *= 1099511628211ull; }
+                                for (unsigned char ch : kv.first) { cache_hash ^= ch; cache_hash *= 1099511628211ull; }
+                                cache_hash ^= lf.size ^ (wismt_strict ? 1ull : 0ull);
+                                cache_hash *= 1099511628211ull;
+                                std::wstring synced_host;
+                                uint64_t synced_size = 0;
+                                if (sync_wimdo_to_cache(wit->second.path, tr, cache_hash, m2c_cache,
+                                                        synced_host, synced_size)) {
+                                    synced_wimdos[sib_wimdo] = {std::move(synced_host), synced_size};
+                                }
+                            }
                         }
                     } else if (is_drsm_wismt) {
                         NXLOG_W("mods", "mods: %s: kept the mod's own shaders in %s (%s; %u shaders looked at)",

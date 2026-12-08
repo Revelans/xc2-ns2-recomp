@@ -77,7 +77,7 @@ std::array<DynamicCharacter, kMaxDynamicCharacters> g_dynamic_chars;     // appe
 std::atomic<size_t> g_dynamic_count{0};
 std::atomic<bool> g_mods_ready{false};  // release-stored only after g_mods, g_mod_views, and g_dynamic_chars are immutable
 
-constexpr unsigned kOptionHeadroom = 24;  // stock options (<= 7) + mod slots
+constexpr unsigned kOptionHeadroom = 64;  // stock options (<= 7) + up to ~57 mod slots per character
 
 uint64_t g_main_base = 0;
 void sync_config(bool mark_dirty);
