@@ -509,3 +509,29 @@ git log --oneline 6f1d964..HEAD -- third_party/fefw-recomp
   - `runtime/docs/CONFIG.md`: both switches documented.
   - Measured 2026-12-08 (headless, title scene, 2560x1440): `Etc.a` takes {0, 1, 2, 3, 18, 66, 82, 132}; A=132 pairs only with B=255 (349,485-351,826 px, bottom ground/grass band y=1211-1439), A=3 pairs only with B=128 (284-634 px, inside the characters' silhouette), hair A=66 pairs with B=123 (12,189-12,832 px). Nothing reads A=3 or A=132; the conclusion is in handover 204.
 
+| `runtime/include/nxrt/extras.h` | 2026-12-08 | PBR hair SNN: PbrLightingLive gains hair_snn_enable / hair_snn_strength / hair_snn_rows_mode (XC3's horizontal symmetric-nearest-neighbour hair base filter, row set switchable) |
+| `runtime/src/gfx/extras/pbr_lighting.cpp` | 2026-12-08 | PBR hair SNN: CompUbo 864 -> 912 B (hair_cfg + a 256-bit hair-row mask), the composite applies the row-masked SNN to the scene base |
+| `runtime/src/gfx/extras/pbr_overlay.cpp` | 2026-12-08 | PBR hair SNN: End page section with a row-set combo, preset JSON keys and clamps |
+| `runtime/src/gfx/extras/extras_state.cpp` | 2026-12-08 | PBR hair SNN: NXRT_PBR_HAIR_SNN / _STR / _ROWS environment overrides for headless A/B |
+| `runtime/scripts/gen_pbr_shaders.py` | 2026-12-08 | PBR hair SNN: UBO row mask, SNN helper and base application in COMPOSITE |
+| `runtime/src/gfx/extras/pbr_shaders.inc` | 2026-12-08 | regenerated: COMPOSITE_COMP gains the hair SNN path |
+| `runtime/include/nxrt/extras.h` | 2026-12-08 | PBR eye 4.5d: eye_enable / eye_strength (cfg8.x) and debug view 21 (eye mask); hair SNN archived off by default |
+| `runtime/src/gfx/extras/pbr_lighting.cpp` | 2026-12-08 | PBR eye 4.5d: cfg8.x carries the eye strength (was the Mat=3 foliage SSS slot), debug view range 0..21 |
+| `runtime/src/gfx/extras/pbr_overlay.cpp` | 2026-12-08 | PBR eye 4.5d: End page section, preset JSON keys, debug view 21 entry |
+| `runtime/src/gfx/extras/extras_state.cpp` | 2026-12-08 | PBR eye 4.5d: NXRT_PBR_EYE / NXRT_PBR_EYE_STR environment overrides |
+| `runtime/scripts/gen_pbr_shaders.py` | 2026-12-08 | PBR eye 4.5d: strength gate, debug view 21 eye-mask slice |
+| `runtime/src/gfx/extras/pbr_shaders.inc` | 2026-12-08 | regenerated: COMPOSITE_COMP eye strength + debug view 21 |
+| `runtime/include/nxrt/extras.h` | 2026-12-08 | PBR eye 4.5d: eye_ssr_strength / eye_depth_strength / eye_lid_strength (XC3 eye-layer stand-ins, Nia first) |
+| `runtime/src/gfx/extras/pbr_lighting.cpp` | 2026-12-08 | PBR eye 4.5d: CompUbo 912 -> 928 B (eye_cfg2), the layer strengths reach the composite |
+| `runtime/src/gfx/extras/pbr_overlay.cpp` | 2026-12-08 | PBR eye 4.5d: three layer sliders, preset JSON keys and clamps |
+| `runtime/scripts/gen_pbr_shaders.py` | 2026-12-08 | PBR eye 4.5d: cornea SSR reflection, iris refraction/limbal ring, lid shadow and shaded-sclera warmth |
+| `runtime/src/gfx/extras/pbr_shaders.inc` | 2026-12-08 | regenerated: COMPOSITE_COMP eye-layer stand-ins |
+| `runtime/scripts/gen_pbr_shaders.py` | 2026-12-08 | PBR eye 4.5d: SSR_COMP exempts eye pixels (toon row 1, MatID 2) from the roughness and toon-protection gates so the cornea reflection has data; debug view 21 tints cyan where SSR data exists; stylised cornea Fresnel base |
+| `runtime/src/gfx/extras/pbr_shaders.inc` | 2026-12-08 | regenerated: SSR_COMP eye exemption + debug view 21 SSR tint |
+| `runtime/include/nxrt/extras.h` | 2026-12-08 | PBR eye 4.5d: eye_sky_strength (sky layer on top of the local environment colour); the cornea reflection is now engine ambient + local GI instead of the raw sky probe |
+| `runtime/src/gfx/extras/pbr_lighting.cpp` | 2026-12-08 | PBR eye 4.5d: CompUbo 928 -> 944 B (eye_cfg3), sky-layer strength reaches the composite |
+| `runtime/src/gfx/extras/pbr_overlay.cpp` | 2026-12-08 | PBR eye 4.5d: sky-layer slider, preset JSON key, relabelled environment slider |
+| `runtime/scripts/gen_pbr_shaders.py` | 2026-12-08 | PBR eye 4.5d: environment colour from engine ambient + SSGI gated by sky visibility, sky layer luma-normalised against the eye albedo, old constant hemi term removed; debug view 21 tints by local environment brightness; SSR_COMP back to its original gates |
+| `runtime/src/gfx/extras/pbr_shaders.inc` | 2026-12-08 | regenerated: COMPOSITE_COMP environment-based eye reflection |
+| `runtime/include/nxrt/extras.h` | 2026-12-08 | PBR: sim_sun_arc defaults to off (a moving sun makes A/B testing unstable; the End page still has the switch) |
+| `runtime/src/gfx/extras/pbr_shaders.inc` | 2026-12-08 | regenerated: COMPOSITE_COMP eye layer contrast + detail-gated environment reflection |

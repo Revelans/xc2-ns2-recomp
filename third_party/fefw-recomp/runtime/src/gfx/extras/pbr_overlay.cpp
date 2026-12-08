@@ -109,7 +109,7 @@ bool parse_json_float(const std::string& json, const char* key, float& out) {
 }
 
 PbrLightingLive clamped_pbr(PbrLightingLive s) {
-    s.debug_view = std::clamp(s.debug_view, 0, 20);
+    s.debug_view = std::clamp(s.debug_view, 0, 21);
     s.gtao_strength = std::clamp(s.gtao_strength, 0.0f, 2.0f);
     s.gtao_radius = std::clamp(s.gtao_radius, 0.2f, 4.0f);
     s.contact_shadows_strength = std::clamp(s.contact_shadows_strength, 0.0f, 1.0f);
@@ -172,6 +172,15 @@ PbrLightingLive clamped_pbr(PbrLightingLive s) {
     s.volumetric_height_falloff = std::clamp(s.volumetric_height_falloff, 0.0f, 0.15f);
     s.toon_grad_strength = std::clamp(s.toon_grad_strength, 0.0f, 1.0f);
     s.toon_grad_day_override = std::clamp(s.toon_grad_day_override, -1.0f, 1.0f);
+    s.hair_snn_strength = std::clamp(s.hair_snn_strength, 0.0f, 1.0f);
+    s.hair_snn_rows_mode = std::clamp(s.hair_snn_rows_mode, 0, 2);
+    s.eye_strength = std::clamp(s.eye_strength, 0.0f, 1.5f);
+    s.eye_ssr_strength = std::clamp(s.eye_ssr_strength, 0.0f, 2.0f);
+    s.eye_depth_strength = std::clamp(s.eye_depth_strength, 0.0f, 2.0f);
+    s.eye_lid_strength = std::clamp(s.eye_lid_strength, 0.0f, 2.0f);
+    s.eye_sky_strength = std::clamp(s.eye_sky_strength, 0.0f, 2.0f);
+    s.eye_layer_strength = std::clamp(s.eye_layer_strength, 0.0f, 2.0f);
+    s.eye_highlight_strength = std::clamp(s.eye_highlight_strength, 0.0f, 2.0f);
     return s;
 }
 
@@ -276,6 +285,17 @@ bool read_preset_file(const std::filesystem::path& path, PbrLightingLive& out) {
     any |= parse_json_bool(text, "toon_grad_dlc", tmp.toon_grad_dlc);
     any |= parse_json_bool(text, "toon_grad_albedo", tmp.toon_grad_albedo);
     any |= parse_json_float(text, "toon_grad_day_override", tmp.toon_grad_day_override);
+    any |= parse_json_bool(text, "hair_snn_enable", tmp.hair_snn_enable);
+    any |= parse_json_float(text, "hair_snn_strength", tmp.hair_snn_strength);
+    any |= parse_json_int(text, "hair_snn_rows_mode", tmp.hair_snn_rows_mode);
+    any |= parse_json_bool(text, "eye_enable", tmp.eye_enable);
+    any |= parse_json_float(text, "eye_strength", tmp.eye_strength);
+    any |= parse_json_float(text, "eye_ssr_strength", tmp.eye_ssr_strength);
+    any |= parse_json_float(text, "eye_depth_strength", tmp.eye_depth_strength);
+    any |= parse_json_float(text, "eye_lid_strength", tmp.eye_lid_strength);
+    any |= parse_json_float(text, "eye_sky_strength", tmp.eye_sky_strength);
+    any |= parse_json_float(text, "eye_layer_strength", tmp.eye_layer_strength);
+    any |= parse_json_float(text, "eye_highlight_strength", tmp.eye_highlight_strength);
     any |= parse_json_bool(text, "flags_hist", tmp.flags_hist);
     if (!any) return false;
     out = clamped_pbr(tmp);
@@ -381,6 +401,17 @@ bool write_preset_file(const std::filesystem::path& path, const PbrLightingLive&
         "  \"toon_grad_dlc\": %s,\n"
         "  \"toon_grad_albedo\": %s,\n"
         "  \"toon_grad_day_override\": %.3f,\n"
+        "  \"hair_snn_enable\": %s,\n"
+        "  \"hair_snn_strength\": %.3f,\n"
+        "  \"hair_snn_rows_mode\": %d,\n"
+        "  \"eye_enable\": %s,\n"
+        "  \"eye_strength\": %.3f,\n"
+        "  \"eye_ssr_strength\": %.3f,\n"
+        "  \"eye_depth_strength\": %.3f,\n"
+        "  \"eye_lid_strength\": %.3f,\n"
+        "  \"eye_sky_strength\": %.3f,\n"
+        "  \"eye_layer_strength\": %.3f,\n"
+        "  \"eye_highlight_strength\": %.3f,\n"
         "  \"flags_hist\": %s\n"
         "}\n",
         s.enabled ? "true" : "false", s.debug_view,
@@ -425,6 +456,10 @@ bool write_preset_file(const std::filesystem::path& path, const PbrLightingLive&
         s.volumetric_pt_boost, s.volumetric_height_falloff,
         s.toon_grad_enable ? "true" : "false", s.toon_grad_strength, s.toon_grad_dlc ? "true" : "false",
         s.toon_grad_albedo ? "true" : "false", s.toon_grad_day_override,
+        s.hair_snn_enable ? "true" : "false", s.hair_snn_strength, s.hair_snn_rows_mode,
+        s.eye_enable ? "true" : "false", s.eye_strength,
+        s.eye_ssr_strength, s.eye_depth_strength, s.eye_lid_strength, s.eye_sky_strength,
+        s.eye_layer_strength, s.eye_highlight_strength,
         s.flags_hist ? "true" : "false");
     std::fclose(f);
     std::filesystem::rename(tmp, path, ec);
@@ -872,7 +907,8 @@ void pbr_overlay_draw(bool* open, uint32_t viewport_w, uint32_t viewport_h, floa
             "17 CSM 3D 对齐 (CSM Align)",
             "18 体积光柱 (Volumetric Froxel)",
             "19 官方卡通渐变 (ToonGrad)",
-            "20 材质 flags 三合一 (Etc.a / &7 / toon 行)"
+            "20 材质 flags 三合一 (Etc.a / &7 / toon 行)",
+            "21 眼睛识别 (Eye mask)"
         };
         {
             const float orig_x = ImGui::GetCursorPosX();
@@ -925,6 +961,34 @@ void pbr_overlay_draw(bool* open, uint32_t viewport_w, uint32_t viewport_h, floa
                     if (ue_slider("tg_dayw", "日/夜表覆盖 (-1 = 跟随引擎太阳权重)", &pbr.toon_grad_day_override, -1.0f, 1.0f, -1.0f, "%.2f")) changed = true;
                     ImGui::TextDisabled("行号 = G-Buffer Etc.B 的 toon id，u = N·L 映射；强度 1.0 为官方乘算色");
                     ImGui::TextDisabled("覆盖 0 = 强制夜表、1 = 强制日表（只换表，不改周围光照；用于夜表观感 A/B）");
+                }
+            }
+
+            if (ImGui::CollapsingHeader("发丝 SNN 抗锯齿 (XC3 Hair Filter)", ImGuiTreeNodeFlags_DefaultOpen)) {
+                if (ue_toggle("hsnn_on", "启用发丝 SNN（水平对称最近邻模糊）", &pbr.hair_snn_enable)) changed = true;
+                if (pbr.hair_snn_enable) {
+                    if (ue_slider("hsnn_str", "SNN 强度（0 = 关，1 = 全模糊）", &pbr.hair_snn_strength, 0.0f, 1.0f, 0.60f, "%.2f")) changed = true;
+                    static const char* kHairRowItems[] = {
+                        "安全行：仅无材质碰撞的 9 行",
+                        "主角团：+ Pyra(4) / Rex(6) / Mythra(122)",
+                        "全部发丝行（含碰撞风险，用于对比）"};
+                    if (ImGui::Combo("##hair_rows", &pbr.hair_snn_rows_mode, kHairRowItems, IM_ARRAYSIZE(kHairRowItems))) changed = true;
+                    ImGui::TextDisabled("作用在场景底色上，4.5e 发丝天使环高光仍然锐利；关掉即恢复原样");
+                }
+            }
+
+            if (ImGui::CollapsingHeader("角色眼部着色 4.5d (XC3 Layer Stand-in)", ImGuiTreeNodeFlags_DefaultOpen)) {
+                if (ue_toggle("eye_on", "启用眼部多层近似（角膜 IBL / 双高光 / 虹膜焦散）", &pbr.eye_enable)) changed = true;
+                if (pbr.eye_enable) {
+                    if (ue_slider("eye_str", "眼部强度（0 = 关，1 = 默认，1.5 = 夸张）", &pbr.eye_strength, 0.0f, 1.5f, 1.0f, "%.2f")) changed = true;
+                    ImGui::TextDisabled("识别条件：G-Buffer toon 行 == 1 且 MatID == 2；调试视图 21 可看命中像素");
+                    ImGui::TextDisabled("XC3 对应层：eye5(PBR 虹膜) / eye2_subs2(眼白) / add_eye2(加色) / eye_hi6(高光)");
+                    if (ue_slider("eye_layer", "瞳孔 / 虹膜层次（加深 limbal + 瞳孔）", &pbr.eye_layer_strength, 0.0f, 2.0f, 0.70f, "%.2f")) changed = true;
+                    if (ue_slider("eye_hl", "高光强度（catchlight）", &pbr.eye_highlight_strength, 0.0f, 2.0f, 1.00f, "%.2f")) changed = true;
+                    if (ue_slider("eye_ssr", "环境反射（引擎环境光 + 局部 GI，低值）", &pbr.eye_ssr_strength, 0.0f, 2.0f, 0.15f, "%.2f")) changed = true;
+                    if (ue_slider("eye_sky", "天空反光（叠加在环境反射上）", &pbr.eye_sky_strength, 0.0f, 2.0f, 0.20f, "%.2f")) changed = true;
+                    if (ue_slider("eye_depth", "虹膜折射 / limbal 边缘", &pbr.eye_depth_strength, 0.0f, 2.0f, 0.60f, "%.2f")) changed = true;
+                    if (ue_slider("eye_lid", "眼睑阴影 / 眼白暖 SSS", &pbr.eye_lid_strength, 0.0f, 2.0f, 0.50f, "%.2f")) changed = true;
                 }
             }
 

@@ -178,7 +178,7 @@ void hdr_resolve_levels(const HdrSettings& s, bool display_hdr, float display_pe
 // ---- Experimental PBR & Lighting Enhancement (Phase 2) ---------------------------------------------------------------------------
 struct PbrLightingLive {
     bool enabled = true;
-    int debug_view = 0;   // 0=Final, 1=Albedo, 2=Normal, 3=Roughness, 4=Metalness, 5=MatID, 6=GTAO, 7=ContactShadows, 8=LinearDepth, 9=SSGI, 10=SSR, 11=SkyIBL, 12=Atmo, 13=Clay
+    int debug_view = 0;   // 0=Final .. 13=Clay, 14=Lights, 15=ShadowMask, 16=PtLight, 17=CSM, 18=Froxel, 19=ToonGrad, 20=EtcFlags, 21=EyeMask
     bool gtao_enable = true;
     float gtao_strength = 0.85f;
     float gtao_radius = 1.2f;
@@ -228,7 +228,7 @@ struct PbrLightingLive {
     float csm_char_dist = 25.0f;
     bool csm_true_sun_angle = true;
     float csm_min_sun_pitch = 18.0f;
-    bool sim_sun_arc = true;
+    bool sim_sun_arc = false;   // off by default: the simulated arc keeps moving the sun and makes A/B testing unstable; it is a switch on the End page
     float sim_sun_azim_offset = 0.0f;
     float sun_smooth_time = 1.2f;
     bool cloud_shadow_override = true;
@@ -273,6 +273,28 @@ struct PbrLightingLive {
     // (< 0 = follow the engine sun weight).
     bool toon_grad_albedo = false;
     float toon_grad_day_override = -1.0f;
+    // Hair SNN filter (XC3's hair post blur, see the rendering-research repo's hair page): a horizontal
+    // symmetric-nearest-neighbour blur on the scene base of hair pixels, applied before the character shading so the
+    // anisotropic 4.5e highlight stays sharp on top. The shader masks it to the hair material ids that no non-hair
+    // material shares (XC2's 10,924-material census); Pyra's row 4 is deliberately out because body materials reuse it.
+    bool hair_snn_enable = false;   // archived: XC2's low-detail hair has nothing for this filter to smooth
+    float hair_snn_strength = 0.60f;
+    int hair_snn_rows_mode = 1;   // 0 = safe rows only, 1 = + main cast (Pyra 4 / Rex 6 / Mythra 122), 2 = every hair row
+    // Character eye shading (4.5d): our analytic stand-in for XC3's layered eye stack (iris/sclera/additive/highlight).
+    // 0 = off, 1 = the current look; the debug view 21 shows which pixels are recognised as eye pixels.
+    bool eye_enable = true;
+    float eye_strength = 1.0f;
+    // XC3 eye-layer stand-ins (0 = the layer is off): cornea environment reflection from the SSR result,
+    // iris refraction/limbal depth, and lid shadow + shaded-sclera warmth.
+    float eye_ssr_strength = 0.15f;   // environment reflection: kept low, it must not flatten the pupil/iris layers
+    float eye_depth_strength = 0.60f;
+    float eye_lid_strength = 0.50f;
+    // Sky reflection on top of the environment colour; the environment layer (engine ambient + local GI) is
+    // eye_ssr_strength. Both are luma-normalised against the eye albedo, so neither can clip to white.
+    float eye_sky_strength = 0.20f;
+    // Eye layer contrast: deepen the limbal ring and the pupil so the stacked iris reads, and the highlight level.
+    float eye_layer_strength = 0.70f;
+    float eye_highlight_strength = 1.0f;
     // Diagnostics: copy the G-Buffer Etc target back from the GPU every ~2 s and publish its histogram in
     // pbr_diag.json. Read-only observation (one 8 MB copy every other second), no effect on the rendered frame.
     bool flags_hist = false;

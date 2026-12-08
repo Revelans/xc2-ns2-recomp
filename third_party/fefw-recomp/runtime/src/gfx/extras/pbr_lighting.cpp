@@ -244,8 +244,22 @@ struct CompUbo {
     float csm_dist[4];
     float csm_bias[4];
     float toon_cfg[4];      // x: official toon ramp enabled, y: strength, z: DLC table, w: unused
+    float hair_cfg[4];      // x: hair SNN enabled, y: strength, z/w: unused
+    uint32_t hair_mask[8];  // one bit per toon row: hair rows that receive the SNN filter
+    float eye_cfg2[4];      // x: environment colour, y: iris refraction/limbal depth, z: lid + sclera warmth
+    float eye_cfg3[4];      // x: sky reflection on top of the environment colour
 };
-static_assert(sizeof(CompUbo) == 864);
+static_assert(sizeof(CompUbo) == 944);
+
+// Hair SNN row sets (toon ids = XC2 material ids from the 10,924-material census). Safe: rows that no non-hair material
+// shares. Cast: Pyra (4), Rex (6) and one of Mythra's rows (122). All: every hair row except 0, which is the world's
+// default row (including it would blur the whole scene).
+static const uint32_t kHairRowsSafe[] = {13u, 71u, 123u, 164u, 180u, 201u, 206u, 212u, 216u};
+static const uint32_t kHairRowsCast[] = {4u, 6u, 122u};
+static const uint32_t kHairRowsAll[] = {
+    1u, 2u, 3u, 4u, 6u, 7u, 10u, 13u, 22u, 71u, 75u, 119u, 122u, 123u, 152u, 163u, 164u, 179u, 180u, 181u, 201u, 206u,
+    212u, 216u, 219u, 221u, 224u, 226u, 228u, 229u, 230u, 231u, 234u, 235u, 236u, 237u, 238u, 239u, 240u, 241u, 242u,
+    244u};
 
 // ---- Vulkan resource management ----------------------------------------------------------------------------------------------------
 struct TrackedTex {
@@ -1775,7 +1789,7 @@ VkImageView pbr_evaluate(void* gfx_device, VkCommandBuffer cb,
     ubo.cfg0[1] = std::clamp(cfg.contact_shadows_strength, 0.0f, 1.0f);
     ubo.cfg0[2] = std::clamp(cfg.toon_protection, 0.0f, 1.0f);
     ubo.cfg0[3] = std::clamp(cfg.split_x, 0.0f, 1.0f);
-    ubo.cfg1[0] = static_cast<float>(std::clamp(cfg.debug_view, 0, 20));
+    ubo.cfg1[0] = static_cast<float>(std::clamp(cfg.debug_view, 0, 21));
     ubo.cfg1[1] = cfg.gtao_enable ? 1.0f : 0.0f;
     ubo.cfg1[2] = cfg.contact_shadows_enable ? 1.0f : 0.0f;
     ubo.cfg1[3] = cfg.ssgi_enable ? 1.0f : 0.0f;
@@ -1803,7 +1817,7 @@ VkImageView pbr_evaluate(void* gfx_device, VkCommandBuffer cb,
     ubo.cfg7[1] = std::clamp(cfg.relink_rim_width, 0.5f, 4.0f);
     ubo.cfg7[2] = std::clamp(cfg.relink_rough_floor, 0.04f, 0.75f);
     ubo.cfg7[3] = std::clamp(cfg.relink_metal_boost, 0.5f, 2.5f);
-    ubo.cfg8[0] = 0.0f;   // was the Mat=3 foliage SSS strength; that branch is gone (handover 202)
+    ubo.cfg8[0] = cfg.eye_enable ? std::clamp(cfg.eye_strength, 0.0f, 1.5f) : 0.0f;   // 4.5d eye strength (was the Mat=3 foliage SSS slot)
     ubo.cfg8[1] = std::clamp(cfg.relink_black_lift, 0.0f, 0.01f);
     ubo.cfg8[2] = e->shadow_mask_valid ? 1.0f : 0.0f;
     ubo.cfg8[3] = cfg.point_light_pbr_enable ? std::clamp(cfg.point_light_pbr_strength, 0.0f, 2.5f) : 0.0f;
@@ -1846,6 +1860,28 @@ VkImageView pbr_evaluate(void* gfx_device, VkCommandBuffer cb,
     ubo.toon_cfg[1] = std::clamp(cfg.toon_grad_strength, 0.0f, 1.0f);
     ubo.toon_cfg[2] = cfg.toon_grad_dlc ? 1.0f : 0.0f;
     ubo.toon_cfg[3] = std::clamp(cfg.toon_grad_day_override, -1.0f, 1.0f);
+    ubo.hair_cfg[0] = cfg.hair_snn_enable ? 1.0f : 0.0f;
+    ubo.hair_cfg[1] = std::clamp(cfg.hair_snn_strength, 0.0f, 1.0f);
+    ubo.hair_cfg[2] = 0.0f;
+    ubo.hair_cfg[3] = 0.0f;
+    ubo.eye_cfg2[0] = std::clamp(cfg.eye_ssr_strength, 0.0f, 2.0f);
+    ubo.eye_cfg2[1] = std::clamp(cfg.eye_depth_strength, 0.0f, 2.0f);
+    ubo.eye_cfg2[2] = std::clamp(cfg.eye_lid_strength, 0.0f, 2.0f);
+    ubo.eye_cfg2[3] = 0.0f;
+    ubo.eye_cfg3[0] = std::clamp(cfg.eye_sky_strength, 0.0f, 2.0f);
+    ubo.eye_cfg3[1] = std::clamp(cfg.eye_layer_strength, 0.0f, 2.0f);
+    ubo.eye_cfg3[2] = std::clamp(cfg.eye_highlight_strength, 0.0f, 2.0f);
+    ubo.eye_cfg3[3] = 0.0f;
+    for (int i = 0; i < 8; ++i) ubo.hair_mask[i] = 0u;
+    {
+        const int hair_mode = std::clamp(cfg.hair_snn_rows_mode, 0, 2);
+        const auto add_rows = [&ubo](const uint32_t* rows, size_t n) {
+            for (size_t i = 0; i < n; ++i) ubo.hair_mask[rows[i] >> 5u] |= (1u << (rows[i] & 31u));
+        };
+        add_rows(kHairRowsSafe, sizeof(kHairRowsSafe) / sizeof(kHairRowsSafe[0]));
+        if (hair_mode >= 1) add_rows(kHairRowsCast, sizeof(kHairRowsCast) / sizeof(kHairRowsCast[0]));
+        if (hair_mode >= 2) add_rows(kHairRowsAll, sizeof(kHairRowsAll) / sizeof(kHairRowsAll[0]));
+    }
 
     if (cam.valid && csms.valid && ubo.inv_v_trans[3] > 0.5f) {
         static bool s_logged_csm_proj = false;

@@ -316,6 +316,12 @@ void init_pbr_live_once() {
     // The debug view is normally a slider on the End page, which a headless run does not have. This picks one for a
     // scripted capture (tools\run\play.ps1 -Env @{NXRT_PBR_DEBUG_VIEW='20'}); like the histogram it only observes.
     const char* view_env = std::getenv("NXRT_PBR_DEBUG_VIEW");
+    // The hair SNN filter is an End page switch as well; a headless A/B needs it from the environment.
+    const char* hair_env = std::getenv("NXRT_PBR_HAIR_SNN");
+    const char* hair_str_env = std::getenv("NXRT_PBR_HAIR_SNN_STR");
+    const char* hair_rows_env = std::getenv("NXRT_PBR_HAIR_SNN_ROWS");
+    const char* eye_env = std::getenv("NXRT_PBR_EYE");
+    const char* eye_str_env = std::getenv("NXRT_PBR_EYE_STR");
 
     std::lock_guard<std::mutex> lk(g_pbr_mu);
     if (pbr_env && pbr_env[0]) {
@@ -329,7 +335,24 @@ void init_pbr_live_once() {
     if (force_relink) g_pbr_live.relink_mode = true;
     if (force_hist) g_pbr_live.flags_hist = true;
     if (view_env && view_env[0]) {
-        g_pbr_live.debug_view = std::clamp(static_cast<int>(std::atoi(view_env)), 0, 20);
+        g_pbr_live.debug_view = std::clamp(static_cast<int>(std::atoi(view_env)), 0, 21);
+    }
+    if (hair_env && hair_env[0]) {
+        const std::string v = lower(hair_env);
+        g_pbr_live.hair_snn_enable = !(v == "0" || v == "false" || v == "off");
+    }
+    if (hair_str_env && hair_str_env[0]) {
+        g_pbr_live.hair_snn_strength = std::clamp(static_cast<float>(std::atof(hair_str_env)), 0.0f, 1.0f);
+    }
+    if (hair_rows_env && hair_rows_env[0]) {
+        g_pbr_live.hair_snn_rows_mode = std::clamp(static_cast<int>(std::atoi(hair_rows_env)), 0, 2);
+    }
+    if (eye_env && eye_env[0]) {
+        const std::string v = lower(eye_env);
+        g_pbr_live.eye_enable = !(v == "0" || v == "false" || v == "off");
+    }
+    if (eye_str_env && eye_str_env[0]) {
+        g_pbr_live.eye_strength = std::clamp(static_cast<float>(std::atof(eye_str_env)), 0.0f, 1.5f);
     }
 }
 }  // namespace

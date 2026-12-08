@@ -686,13 +686,12 @@ void main() {
     vec4 getc = textureLod(u_gbuf_etc, uv, 0.0);
     float metalness = getc.r;
     float roughness = clamp(1.0 - getc.g, 0.04, 0.995);
+    uint flags = uint(getc.a * 255.0 + 0.1);
+    uint mat_id = flags & 3u;
     if (roughness > pc.params0.x) {
         imageStore(u_ssr_raw, hp, vec4(0.0));
         return;
     }
-
-    uint flags = uint(getc.a * 255.0 + 0.1);
-    uint mat_id = flags & 3u;
     if (mat_id == 2u && metalness < 0.45 && pc.params0.w > 0.2) {
         imageStore(u_ssr_raw, hp, vec4(0.0));
         return;
@@ -1269,6 +1268,10 @@ layout(set = 0, binding = 15, std140) uniform CompUbo {
     vec4 csm_dist;         // x: d0, y: d1, z: d2, w: csm_valid
     vec4 csm_bias;         // x: b0, y: b1, z: b2, w: convention_flags
     vec4 toon_cfg;         // x: ramp mode (0 off, 1 finished rgb, 2 base albedo), y: strength, z: DLC table, w: day-weight override (-1 = auto)
+    vec4 hair_cfg;         // x: hair SNN enabled, y: strength, z/w: unused
+    uvec4 hair_mask[2];    // one bit per toon row: hair rows that receive the SNN filter (std140: 2 x 16 B)
+    vec4 eye_cfg2;         // x: environment colour (engine ambient + local GI), y: iris refraction/limbal, z: lid + sclera
+    vec4 eye_cfg3;         // x: sky reflection, y: limbal/pupil layer contrast, z: highlight level
 } ubo;
 
 // The official XC2 toon gradient LUTs, uploaded once by the runtime: 4 tables (day / night / DLC day / DLC night) of
@@ -1303,6 +1306,49 @@ vec3 toon_grad_color(uint row, float u, float day_w, bool dlc) {
 // negative value follows the engine's sun weight. This moves the table choice only, not the surrounding lighting.
 float toon_grad_day_w(float auto_w) {
     return (ubo.toon_cfg.w >= 0.0) ? clamp(ubo.toon_cfg.w, 0.0, 1.0) : clamp(auto_w, 0.0, 1.0);
+}
+
+// XC3's hair "SNN" (symmetric nearest neighbour) post filter: compare a pixel with a pair of opposite neighbours and
+// keep the one closer in colour, horizontally only (the game's own performance optimisation, see the research repo's
+// hair page). Here it smooths the scene base under hair pixels before the character shading, so 4.5e's anisotropic
+// highlight stays sharp on top of a calmer base. The row list is the subset of XC2 hair material ids that no non-hair
+// material shares (checked against the 10,924-material census); Pyra's 4 and Nia's 6 are out because body/other
+// materials reuse those ids, so a row test alone cannot tell them apart.
+// One bit per toon row (0..255) in the UBO: the End page switches between the safe, main-cast and all-rows sets
+// without a shader rebuild. Row 0 is in no set: it is the world's default row, not a hair row.
+bool is_hair_row(uint row) {
+    const uint w = row >> 5u;
+    const uvec4 m = ubo.hair_mask[w >> 2u];
+    const uint wi = w & 3u;
+    const uint word = (wi == 0u) ? m.x : ((wi == 1u) ? m.y : ((wi == 2u) ? m.z : m.w));
+    return ((word >> (row & 31u)) & 1u) != 0u;
+}
+
+uint toon_row_at(ivec2 q) {
+    return uint(clamp(floor(textureLod(u_gbuf_etc, (vec2(q) + 0.5) * ubo.dims.zw, 0.0).b * 255.0 + 0.5), 0.0, 255.0));
+}
+
+vec3 hair_snn(ivec2 p, vec3 c, ivec2 hi) {
+    vec3 sum = c;
+    int n = 1;
+    for (int k = 1; k <= 3; ++k) {
+        ivec2 pl = clamp(p - ivec2(k, 0), ivec2(0), hi);
+        ivec2 pr = clamp(p + ivec2(k, 0), ivec2(0), hi);
+        const bool vl = is_hair_row(toon_row_at(pl));
+        const bool vr = is_hair_row(toon_row_at(pr));
+        if (!vl && !vr) continue;   // do not pull background or body colour into the hair base
+        vec3 a = texelFetch(u_scene, pl, 0).rgb;
+        vec3 b = texelFetch(u_scene, pr, 0).rgb;
+        if (vl && vr) {
+            float da = dot(abs(a - c), vec3(0.299, 0.587, 0.114));
+            float db = dot(abs(b - c), vec3(0.299, 0.587, 0.114));
+            sum += (da <= db) ? a : b;
+        } else {
+            sum += vl ? a : b;
+        }
+        ++n;
+    }
+    return sum / float(n);
 }
 
 float hash21(vec2 p) {
@@ -1501,6 +1547,15 @@ void main() {
     vec4 getc = textureLod(u_gbuf_etc, uv, 0.0);
     vec4 gnom = textureLod(u_gbuf_nom, uv, 0.0);
     float center_z = textureLod(u_lin_depth, uv, 0.0).r;
+
+    // Hair SNN base smoothing (XC3's hair filter): soften the scene base under hair pixels only.
+    if (ubo.hair_cfg.x > 0.5) {
+        uint hair_row = uint(clamp(floor(getc.b * 255.0 + 0.5), 0.0, 255.0));
+        if (is_hair_row(hair_row)) {
+            ivec2 hi_px = ivec2(max(int(ubo.dims.x) - 1, 0), max(int(ubo.dims.y) - 1, 0));
+            scene.rgb = mix(scene.rgb, hair_snn(p, scene.rgb, hi_px), clamp(ubo.hair_cfg.y, 0.0, 1.0));
+        }
+    }
 
     vec4 gi_sample = vec4(0.0, 0.0, 0.0, 1.0);
     vec4 ssr_sample = vec4(0.0);
@@ -1756,6 +1811,22 @@ void main() {
         return;
     }
     bool is_clay = (dbg == 13);
+
+    if (dbg == 21) {
+        const uint eye_dbg_row = uint(clamp(floor(getc.b * 255.0 + 0.5), 0.0, 255.0));
+        vec3 eye_dbg = vec3(0.04, 0.04, 0.05);
+        if (eye_dbg_row == 1u) eye_dbg = vec3(0.85, 0.75, 0.10);
+        if (eye_dbg_row == 1u && mat_id == 2u) {
+            // Green: recognised eye pixel; orange tint: the local environment brightness the cornea uses
+            // (engine ambient + screen-space GI). Bright orange = bright surroundings, dark = a dim corner.
+            vec3 amb_dbg = (ubo.engine_amb_col.w > 0.5) ? max(ubo.engine_amb_col.rgb, vec3(0.0)) : gnd * 0.5;
+            vec3 env_dbg = amb_dbg + max(gi_sample.rgb, vec3(0.0)) * 0.5;
+            eye_dbg = mix(vec3(0.10, 1.0, 0.30), vec3(1.0, 0.60, 0.10),
+                          clamp(dot(env_dbg, vec3(0.299, 0.587, 0.114)) * 1.5, 0.0, 1.0));
+        }
+        imageStore(u_out, p, vec4(hdr_debug_map(eye_dbg), 1.0));
+        return;
+    }
     bool is_relink = (ubo.cfg5.w > 0.5) && !is_clay;
     float char_scale = (mat_id == 2u) ? clamp(1.0 - ubo.cfg0.z, 0.0, 1.0) : 1.0;
 
@@ -2223,8 +2294,10 @@ void main() {
         float k_vis = mix(n_vis, d_vis, day_b);
         float eye_light_floor = max(max(sun_w, pt_w_char), 0.25);
 
-        // 4.5d) Multi-Layer Translucent Eye (Cornea IBL + Dual Catchlight + Iris Caustic)
-        if (toon_row == 1u && metalness < 0.15 && center_z < 8.0 && raw_albedo_luma > 0.015) {
+        // 4.5d) Multi-Layer Translucent Eye (Cornea IBL + Dual Catchlight + Iris Caustic). cfg8.x is the strength
+        // (0 = off); this is our analytic stand-in for XC3's layered eye stack (eye5 / eye2_subs2 / add_eye2 / eye_hi6).
+        float eye_str = clamp(ubo.cfg8.x, 0.0, 1.5);
+        if (toon_row == 1u && metalness < 0.15 && center_z < 8.0 && raw_albedo_luma > 0.015 && eye_str > 0.001) {
             float iris_sat = max(max(gcol.r, gcol.g), gcol.b) - min(min(gcol.r, gcol.g), gcol.b);
             float iris_mask = smoothstep(0.10, 0.28, iris_sat);
             float gcol_min = min(gcol.r, min(gcol.g, gcol.b));
@@ -2232,10 +2305,6 @@ void main() {
 
             vec3 eye_kcol = min(k_col, vec3(1.15));
             vec3 eye_zen = min(zen, vec3(0.85));
-
-            float eye_fres = 0.06 + 0.88 * pow(1.0 - NdotV, 3.5);
-            vec3 eye_sky = max(min(hemi_sky, vec3(0.75)), vec3(0.10, 0.14, 0.22));
-            vec3 cornea_refl = eye_sky * eye_fres * eye_light_floor * 0.90;
 
             vec3 H_eye = normalize(k_dir + (-V_ray_ws));
             float catch1 = pow(max(dot(N_ws, H_eye), 0.0), 128.0) * 0.48 * mix(0.45, 1.0, k_vis) * eye_light_floor;
@@ -2250,14 +2319,72 @@ void main() {
                             * smoothstep(0.05, 0.45, NdotV);
             vec3 iris_caustic = albedo_lin * eye_kcol * caustic_w * iris_mask * 0.85 * eye_light_floor;
 
+            // XC3 layer stand-ins (Nia first): eye5 (PBR iris) -> cornea reflection + SSR env, eye2_subs2 (sclera)
+            // -> shaded warmth, add_eye2 -> iris refraction glow, eye_hi6 -> the catchlight above.
+            // 1) Cornea environment. Screen-space SSR cannot serve an eyeball (convex + camera-facing means the
+            //    reflection vector points behind the viewer, so the pass rejects R.z > 0.85 and the buffer is zero
+            //    on the whole visible eyeball). Build the reflection from the local scene instead, the way XC3's
+            //    eye2_subs2/eye5 layers read as an environment rather than a skybox:
+            //      environment colour = engine ambient + local SSGI, scaled by how much sky/light this point sees;
+            //      sky reflection     = sky probe along R_eye, gated by the same visibility;
+            //    each layer is luma-normalised against the eye albedo, so it can never clip to white -- the white
+            //    highlight stays on the small catchlights below.
+            vec3 R_eye = reflect(-V_ray_ws, N_ws);
+            float eye_up = clamp(R_eye.y, -1.0, 1.0);
+            vec3 env_eye_sky = (eye_up >= 0.0)
+                ? mix(hor, zen, smoothstep(0.0, 0.55, eye_up))
+                : mix(hor, gnd, smoothstep(0.0, 0.65, -eye_up));
+            float eye_sky_vis = clamp(N_ws.y * 0.5 + 0.5, 0.0, 1.0) * clamp(ao, 0.0, 1.0);
+            if (have_sm) eye_sky_vis *= mix(0.35, 1.0, sun_vis);
+            vec3 amb_eye = have_engine_lights ? max(ubo.engine_amb_col.rgb, vec3(0.0)) : gnd * 0.5;
+            vec3 env_local_eye = amb_eye * (0.55 + 0.45 * eye_sky_vis) * mix(0.60, 1.0, day_b)
+                               + max(gi_sample.rgb, vec3(0.0)) * 0.35;
+            // Detail gate: the eye texture already carries the pupil and iris layers, so the reflection must not
+            // lift them. Keep dark pupil pixels dark, and keep the sclera mostly clean -- a white sclera reads as an
+            // eye, a grey flat wash reads as a dead one.
+            float eye_alb_l = max(dot(albedo_lin, luma_w), 0.0);
+            float env_gate = smoothstep(0.015, 0.10, eye_alb_l) * mix(0.40, 1.0, iris_mask);
+            float eye_luma_alb = max(eye_alb_l, 0.02);
+            float env_local_l = max(dot(env_local_eye, luma_w), 1e-4);
+            env_local_eye *= min(1.0, (eye_luma_alb * 0.22) / env_local_l) * env_gate;
+            float env_sky_l = max(dot(env_eye_sky, luma_w), 1e-4);
+            vec3 env_sky_eye = env_eye_sky * (min(1.0, (eye_luma_alb * 0.40) / env_sky_l) * eye_sky_vis) * env_gate;
+            float eye_f5 = 0.08 + 0.92 * pow(1.0 - clamp(NdotV, 0.0, 1.0), 5.0);
+
+            // 2) Iris refraction: the iris sits under the cornea, so it drifts against the view when seen from the
+            //    side. Sampling the albedo G-buffer along that offset gives an edge estimate for a limbal ring and
+            //    a slight refracted tint on the iris.
+            vec2 eye_off = N_vs.xy * (1.0 - clamp(NdotV, 0.0, 1.0)) * 2.5;
+            vec2 eye_uv_r = clamp(uv + eye_off * ubo.dims.zw, vec2(0.0), vec2(1.0));
+            vec3 iris_shift = pow(max(textureLod(u_gbuf_col, eye_uv_r, 0.0).rgb, vec3(0.0)), vec3(2.2));
+            vec3 iris_edge = abs(albedo_lin - iris_shift);
+            float ring_w = clamp(dot(iris_edge, luma_w) * 6.0, 0.0, 1.0) * iris_mask;
+            float lid_w = smoothstep(0.15, 0.75, N_ws.y) * (1.0 - sclera_w);
+
+            // 3) Sclera warmth in the shade (the SSS stand-in).
+            vec3 sclera_warm = vec3(0.30, 0.14, 0.08) * sclera_w * (1.0 - day_b);
+
+            vec3 eye_layer = env_local_eye * clamp(ubo.eye_cfg2.x, 0.0, 2.0)
+                           + env_sky_eye * eye_f5 * clamp(ubo.eye_cfg3.x, 0.0, 2.0)
+                           + sclera_warm * clamp(ubo.eye_cfg2.z, 0.0, 2.0)
+                           + iris_shift * iris_mask * 0.10 * clamp(ubo.eye_cfg2.y, 0.0, 2.0);
+
             float dist_fade = 1.0 - smoothstep(4.5, 8.0, center_z);
-            vec3 eye_add = max(cornea_refl + catch_col + iris_caustic, vec3(0.0)) * dist_fade;
+            // Stacked-iris contrast: the eye texture carries the pupil/iris art, this only deepens the layers.
+            const float eye_layer_w = clamp(ubo.eye_cfg3.y, 0.0, 2.0);
+            float eye_alb_l2 = max(dot(albedo_lin, luma_w), 0.0);
+            float pupil_w = 1.0 - smoothstep(0.015, 0.075, eye_alb_l2);   // dark eye pixels: pupil and limbal core
+            catch_col *= clamp(ubo.eye_cfg3.z, 0.0, 2.0);
+            vec3 eye_add = max(catch_col + iris_caustic + eye_layer, vec3(0.0)) * dist_fade;
+            out_rgb *= mix(1.0, 0.62, clamp(ring_w * ubo.eye_cfg2.y * eye_layer_w, 0.0, 1.0));
+            out_rgb *= mix(1.0, 0.52, clamp(pupil_w * eye_layer_w, 0.0, 1.0));
+            out_rgb *= mix(1.0, 0.86, clamp(lid_w * ubo.eye_cfg2.z, 0.0, 1.0));
             // Shoulder curve: 0..knee is 100% untouched (full normal-angle upgrade), >knee smoothly caps below bloom
             float knee = mix(0.18, 0.35, max(day_b, smoothstep(0.08, 0.35, raw_scene_luma)));
             float head = mix(0.16, 0.30, max(day_b, smoothstep(0.08, 0.35, raw_scene_luma)));
             vec3 over = max(eye_add - vec3(knee), vec3(0.0));
             eye_add = min(eye_add, vec3(knee)) + over / (vec3(1.0) + over / max(head, 0.05));
-            out_rgb += eye_add;
+            out_rgb += eye_add * eye_str;
         }
 
         // 4.5e) Anisotropic Hair Specular ("Angel Ring": Mythra=123, Pyra=4)
