@@ -1268,7 +1268,7 @@ layout(set = 0, binding = 15, std140) uniform CompUbo {
     vec4 csm_m2[4];        // LightViewProj cascade 2
     vec4 csm_dist;         // x: d0, y: d1, z: d2, w: csm_valid
     vec4 csm_bias;         // x: b0, y: b1, z: b2, w: convention_flags
-    vec4 toon_cfg;         // x: official toon ramp on, y: strength, z: DLC table, w: unused
+    vec4 toon_cfg;         // x: ramp mode (0 off, 1 finished rgb, 2 base albedo), y: strength, z: DLC table, w: day-weight override (-1 = auto)
 } ubo;
 
 // The official XC2 toon gradient LUTs, uploaded once by the runtime: 4 tables (day / night / DLC day / DLC night) of
@@ -1297,6 +1297,12 @@ vec3 toon_grad_color(uint row, float u, float day_w, bool dlc) {
     vec3 g_day = toon_grad_sample(t0, row, u);
     vec3 g_night = toon_grad_sample(t0 + 1u, row, u);
     return mix(g_night, g_day, clamp(day_w, 0.0, 1.0));
+}
+
+// The runtime can force the day/night table mix (toon_cfg.w >= 0) so the night ramp can be judged in daylight; a
+// negative value follows the engine's sun weight. This moves the table choice only, not the surrounding lighting.
+float toon_grad_day_w(float auto_w) {
+    return (ubo.toon_cfg.w >= 0.0) ? clamp(ubo.toon_cfg.w, 0.0, 1.0) : clamp(auto_w, 0.0, 1.0);
 }
 
 float hash21(vec2 p) {
@@ -1732,7 +1738,7 @@ void main() {
         uint drow = uint(clamp(floor(getc.b * 255.0 + 0.5), 0.0, 255.0));
         vec3 dbg_key = normalize(mix(eng_chr_d, eng_sun_d, smoothstep(0.02, 0.25, sun_w)));
         float dtu = clamp(dot(N_ws, dbg_key) * 0.5 + 0.5, 0.0, 1.0);
-        vec3 dgrad = toon_grad_color(drow, dtu, smoothstep(0.08, 0.30, sun_w), ubo.toon_cfg.z > 0.5);
+        vec3 dgrad = toon_grad_color(drow, dtu, toon_grad_day_w(smoothstep(0.08, 0.30, sun_w)), ubo.toon_cfg.z > 0.5);
         imageStore(u_out, p, vec4(hdr_debug_map(pow(max(dgrad, vec3(0.0)), vec3(2.2)) * 1.5), 1.0));
         return;
     }
@@ -1747,6 +1753,17 @@ void main() {
     vec3 albedo_lin = is_clay ? vec3(0.5) : pow(max(gcol.rgb, vec3(0.0)), vec3(2.2));
     float metalness = getc.r;
     float roughness = clamp(1.0 - getc.g, 0.04, 0.995);
+
+    // 4.5a-2b) Official ramp placement: the game multiplies the base albedo, so only the diffuse terms are graded and
+    // specular/IBL keep their own colour. Mode 2 of toon_cfg.x selects this; mode 1 multiplies the finished rgb below.
+    if (!is_clay && mat_id == 2u && ubo.toon_cfg.x > 1.5) {
+        uint tg_row = uint(clamp(floor(getc.b * 255.0 + 0.5), 0.0, 255.0));
+        vec3 tg_key = normalize(mix(eng_chr_d, eng_sun_d, smoothstep(0.02, 0.25, sun_w)));
+        float tg_u = clamp(dot(N_ws, tg_key) * 0.5 + 0.5, 0.0, 1.0);
+        float tg_day = toon_grad_day_w(smoothstep(0.08, 0.30, sun_w));
+        vec3 tg_grad = pow(max(toon_grad_color(tg_row, tg_u, tg_day, ubo.toon_cfg.z > 0.5), vec3(0.0)), vec3(2.2));
+        albedo_lin *= mix(vec3(1.0), tg_grad, clamp(ubo.toon_cfg.y, 0.0, 1.0));
+    }
 
     float wet_mask = 0.0;
     if (!is_clay && mat_id != 2u && ubo.cfg3.z > 0.001) {
@@ -2107,11 +2124,13 @@ void main() {
 
             // 4.5a-2) Official XC2 toon gradient: row = toon id from the Etc G-Buffer, u = the engine's lighting term
             // mapped to 0..1 (day/night tables pick by sun weight). This is the game's own ramp multiply, so the
-            // character's terminator comes from Monolith's table instead of the analytic back/lit curve.
-            if (ubo.toon_cfg.x > 0.5) {
+            // character's terminator comes from Monolith's table instead of the analytic back/lit curve. Mode 2 already
+            // applied the ramp to albedo_lin (4.5a-2b), so this finished-rgb multiply runs in mode 1 only.
+            if (ubo.toon_cfg.x > 0.5 && ubo.toon_cfg.x < 1.5) {
                 uint trow = uint(clamp(floor(getc.b * 255.0 + 0.5), 0.0, 255.0));
                 float tu = clamp(dot(N_ws, char_key_dir_ws) * 0.5 + 0.5, 0.0, 1.0);
-                vec3 grad_lin = pow(max(toon_grad_color(trow, tu, day_blend, ubo.toon_cfg.z > 0.5), vec3(0.0)), vec3(2.2));
+                float tg_day = toon_grad_day_w(day_blend);
+                vec3 grad_lin = pow(max(toon_grad_color(trow, tu, tg_day, ubo.toon_cfg.z > 0.5), vec3(0.0)), vec3(2.2));
                 out_rgb *= mix(vec3(1.0), grad_lin, clamp(ubo.toon_cfg.y, 0.0, 1.0));
             }
 

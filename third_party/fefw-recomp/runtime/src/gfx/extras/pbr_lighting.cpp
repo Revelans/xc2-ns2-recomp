@@ -447,7 +447,12 @@ void maybe_write_diag_json(bool force = false) {
         "    \"atmo_strength\": %.3f,\n"
         "    \"atmo_density\": %.3f,\n"
         "    \"atmo_sun_halo\": %.3f,\n"
-        "    \"relink_mode\": %s\n"
+        "    \"relink_mode\": %s,\n"
+        "    \"toon_grad_enable\": %s,\n"
+        "    \"toon_grad_strength\": %.3f,\n"
+        "    \"toon_grad_dlc\": %s,\n"
+        "    \"toon_grad_albedo\": %s,\n"
+        "    \"toon_grad_day_override\": %.3f\n"
         "  },\n"
         "  \"diag\": {\n"
         "    \"gbuf_seen_frames\": %llu,\n"
@@ -481,6 +486,9 @@ void maybe_write_diag_json(bool force = false) {
         cfg.skylight_enable ? "true" : "false", cfg.skylight_strength, cfg.shadow_contrast,
         cfg.atmo_enable ? "true" : "false", cfg.atmo_strength, cfg.atmo_density, cfg.atmo_sun_halo,
         cfg.relink_mode ? "true" : "false",
+        cfg.toon_grad_enable ? "true" : "false", cfg.toon_grad_strength,
+        cfg.toon_grad_dlc ? "true" : "false", cfg.toon_grad_albedo ? "true" : "false",
+        cfg.toon_grad_day_override,
         static_cast<unsigned long long>(snap.gbuf_seen_frames),
         static_cast<unsigned long long>(snap.gbuf_captured_frames),
         static_cast<unsigned long long>(snap.tonemap_hits),
@@ -1520,10 +1528,11 @@ VkImageView pbr_evaluate(void* gfx_device, VkCommandBuffer cb,
     ubo.csm_bias[1] = csms.bias[1];
     ubo.csm_bias[2] = csms.bias[2];
     ubo.csm_bias[3] = 0.0f;
-    ubo.toon_cfg[0] = (s.toon_grad_valid && cfg.toon_grad_enable) ? 1.0f : 0.0f;
+    // x: 1 = multiply the finished rgb (first version), 2 = multiply the base albedo (the game's own placement)
+    ubo.toon_cfg[0] = (s.toon_grad_valid && cfg.toon_grad_enable) ? (cfg.toon_grad_albedo ? 2.0f : 1.0f) : 0.0f;
     ubo.toon_cfg[1] = std::clamp(cfg.toon_grad_strength, 0.0f, 1.0f);
     ubo.toon_cfg[2] = cfg.toon_grad_dlc ? 1.0f : 0.0f;
-    ubo.toon_cfg[3] = 0.0f;
+    ubo.toon_cfg[3] = std::clamp(cfg.toon_grad_day_override, -1.0f, 1.0f);
 
     if (cam.valid && csms.valid && ubo.inv_v_trans[3] > 0.5f) {
         static bool s_logged_csm_proj = false;

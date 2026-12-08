@@ -268,6 +268,12 @@ struct PbrLightingLive {
     bool toon_grad_enable = true;
     float toon_grad_strength = 0.60f;
     bool toon_grad_dlc = false;          // sample toon_dlc_grad.witex instead (DLC Blades; the per-pixel choice is not in the G-buffer)
+    // Official placement vs the first version: the game's shader multiplies the base albedo (diffuse only), while the
+    // first implementation multiplied the finished rgb (diffuse + specular + IBL). albedo=true reproduces the official
+    // placement; day_override forces the night/day table mix so the night ramp can be judged without in-game night
+    // (< 0 = follow the engine sun weight).
+    bool toon_grad_albedo = false;
+    float toon_grad_day_override = -1.0f;
 };
 PbrLightingLive pbr_lighting_live();
 void set_pbr_lighting_live(const PbrLightingLive& s);

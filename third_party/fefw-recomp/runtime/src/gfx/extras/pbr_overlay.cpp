@@ -172,6 +172,7 @@ PbrLightingLive clamped_pbr(PbrLightingLive s) {
     s.volumetric_pt_boost = std::clamp(s.volumetric_pt_boost, 0.0f, 2.5f);
     s.volumetric_height_falloff = std::clamp(s.volumetric_height_falloff, 0.0f, 0.15f);
     s.toon_grad_strength = std::clamp(s.toon_grad_strength, 0.0f, 1.0f);
+    s.toon_grad_day_override = std::clamp(s.toon_grad_day_override, -1.0f, 1.0f);
     return s;
 }
 
@@ -275,6 +276,8 @@ bool read_preset_file(const std::filesystem::path& path, PbrLightingLive& out) {
     any |= parse_json_bool(text, "toon_grad_enable", tmp.toon_grad_enable);
     any |= parse_json_float(text, "toon_grad_strength", tmp.toon_grad_strength);
     any |= parse_json_bool(text, "toon_grad_dlc", tmp.toon_grad_dlc);
+    any |= parse_json_bool(text, "toon_grad_albedo", tmp.toon_grad_albedo);
+    any |= parse_json_float(text, "toon_grad_day_override", tmp.toon_grad_day_override);
     if (!any) return false;
     out = clamped_pbr(tmp);
     return true;
@@ -377,7 +380,9 @@ bool write_preset_file(const std::filesystem::path& path, const PbrLightingLive&
         "  \"volumetric_height_falloff\": %.4f,\n"
         "  \"toon_grad_enable\": %s,\n"
         "  \"toon_grad_strength\": %.3f,\n"
-        "  \"toon_grad_dlc\": %s\n"
+        "  \"toon_grad_dlc\": %s,\n"
+        "  \"toon_grad_albedo\": %s,\n"
+        "  \"toon_grad_day_override\": %.3f\n"
         "}\n",
         s.enabled ? "true" : "false", s.debug_view,
         s.gtao_enable ? "true" : "false", s.gtao_strength, s.gtao_radius,
@@ -419,7 +424,8 @@ bool write_preset_file(const std::filesystem::path& path, const PbrLightingLive&
         s.volumetric_enable ? "true" : "false",
         s.volumetric_strength, s.volumetric_density, s.volumetric_anisotropy,
         s.volumetric_pt_boost, s.volumetric_height_falloff,
-        s.toon_grad_enable ? "true" : "false", s.toon_grad_strength, s.toon_grad_dlc ? "true" : "false");
+        s.toon_grad_enable ? "true" : "false", s.toon_grad_strength, s.toon_grad_dlc ? "true" : "false",
+        s.toon_grad_albedo ? "true" : "false", s.toon_grad_day_override);
     std::fclose(f);
     std::filesystem::rename(tmp, path, ec);
     if (ec) {
@@ -917,7 +923,10 @@ void pbr_overlay_draw(bool* open, uint32_t viewport_w, uint32_t viewport_h, floa
                 if (pbr.toon_grad_enable) {
                     if (ue_slider("tg_str", "渐变强度（替换手搓二分光影）", &pbr.toon_grad_strength, 0.0f, 1.0f, 0.60f, "%.2f")) changed = true;
                     if (ue_toggle("tg_dlc", "使用 DLC 渐变表 (toon_dlc_grad)", &pbr.toon_grad_dlc)) changed = true;
+                    if (ue_toggle("tg_albedo", "官方位置：只乘反照率(漫反射)（实验）", &pbr.toon_grad_albedo)) changed = true;
+                    if (ue_slider("tg_dayw", "日/夜表覆盖 (-1 = 跟随引擎太阳权重)", &pbr.toon_grad_day_override, -1.0f, 1.0f, -1.0f, "%.2f")) changed = true;
                     ImGui::TextDisabled("行号 = G-Buffer Etc.B 的 toon id，u = N·L 映射；强度 1.0 为官方乘算色");
+                    ImGui::TextDisabled("覆盖 0 = 强制夜表、1 = 强制日表（只换表，不改周围光照；用于夜表观感 A/B）");
                 }
             }
 
