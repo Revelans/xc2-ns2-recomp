@@ -1629,6 +1629,37 @@ static void apply_seam_mpf_grass_distance(uint64_t seam_all) {
                 cfg.lod_enable ? "ON" : "OFF", gs, touched, touched_auto,
                 used_b / 1024, total_b / 1024, pct, free_blks, max_free / 1024,
                 total_subtiles, max_subtiles, max_cap, total_subtile_bytes / 1024u);
+        // Handover 202: the Mpf tuning page (main+0xe8e000) is where the game keeps the streaming window's numbers -
+        // four counts at 0xcbc/0xcc4/0xccc/0xcd4 and two distances at 0xcb4/0xcd0. The window itself is the pointer at
+        // [mgr+0x3d18]; DrMdoCtlMpfAutoMgr::init points it at base+0x2e2000, and the next structure starts at
+        // base+0x2e3e00, so 7680 bytes are available while f_71008011a0 only addresses four sub-regions inside it
+        // (+0 .. +1536, +3072, +4608, +6144). Which number actually binds the window is the open question, so print
+        // them instead of guessing; the deltas also confirm the layout on the real build.
+        if (cfg.lod_enable && g_main_base && mpf_mgr) {
+            const uint64_t page = g_main_base + 0xe8e000ull;
+            if (nxrt::mem::is_mapped(page + 0x0cb4ull, 0x24)) {
+                float dist_a = 0.0f, dist_b = 0.0f;
+                uint32_t cnt1 = 0, cnt2 = 0, cnt3 = 0, cnt4 = 0;
+                std::memcpy(&dist_a, reinterpret_cast<const void*>(page + 0x0cb4ull), 4);
+                std::memcpy(&cnt1, reinterpret_cast<const void*>(page + 0x0cbcull), 4);
+                std::memcpy(&cnt2, reinterpret_cast<const void*>(page + 0x0cc4ull), 4);
+                std::memcpy(&cnt3, reinterpret_cast<const void*>(page + 0x0ccbull), 4);
+                std::memcpy(&dist_b, reinterpret_cast<const void*>(page + 0x0cd0ull), 4);
+                std::memcpy(&cnt4, reinterpret_cast<const void*>(page + 0x0cd4ull), 4);
+                uint64_t win_ptr = 0, vis_ptr = 0, alloc_base = 0;
+                // DrMdoCtlMpfAutoMgr::init stores the allocator's return value at [mgr+0x3d28] (c_00ae.cpp:10921),
+                // not at [mgr+0]; using the wrong slot made the first version of this line print garbage deltas.
+                rd_u64(mpf_mgr + 0x3d28ull, alloc_base);
+                rd_u64(mpf_mgr + 0x3d18ull, win_ptr);
+                rd_u64(mpf_mgr + 0x3d10ull, vis_ptr);
+                NXLOG_I("xc2-lod",
+                        "Mpf tuning page: dist 0xcb4=%.1f 0xcd0=%.1f | count 0xcbc=%u 0xcc4=%u 0xcd4=%u (0xccc=%u raw)"
+                        " | window-base=+0x%llx vis-base=+0x%llx",
+                        dist_a, dist_b, cnt1, cnt2, cnt4, cnt3,
+                        static_cast<unsigned long long>(win_ptr && alloc_base ? win_ptr - alloc_base : 0ull),
+                        static_cast<unsigned long long>(vis_ptr && alloc_base ? vis_ptr - alloc_base : 0ull));
+            }
+        }
     }
     if (cfg.lod_enable && !auto_samples.empty() && !s_auto_logged_once) {
         s_auto_logged_once = true;
