@@ -483,6 +483,24 @@ void maybe_write_diag_json(bool force = false) {
         etc_pairs_text += ']';
     }
     etc_pairs_text += ']';
+    std::string etc_bbox_text = "[";
+    for (uint32_t i = 0; i < snap.etc_bbox_count && i < 8u; ++i) {
+        if (i) etc_bbox_text += ',';
+        etc_bbox_text += '[';
+        etc_bbox_text += std::to_string(snap.etc_bbox_a[i]);
+        etc_bbox_text += ',';
+        etc_bbox_text += std::to_string(snap.etc_bbox_x0[i]);
+        etc_bbox_text += ',';
+        etc_bbox_text += std::to_string(snap.etc_bbox_y0[i]);
+        etc_bbox_text += ',';
+        etc_bbox_text += std::to_string(snap.etc_bbox_x1[i]);
+        etc_bbox_text += ',';
+        etc_bbox_text += std::to_string(snap.etc_bbox_y1[i]);
+        etc_bbox_text += ',';
+        etc_bbox_text += std::to_string(snap.etc_bbox_n[i]);
+        etc_bbox_text += ']';
+    }
+    etc_bbox_text += ']';
 
     std::fprintf(f,
         "{\n"
@@ -551,7 +569,8 @@ void maybe_write_diag_json(bool force = false) {
         "    \"etc_a_top\": %s,\n"
         "    \"etc_a_hist\": [%s],\n"
         "    \"etc_b_hist\": [%s],\n"
-        "    \"etc_pairs\": %s\n"
+        "    \"etc_pairs\": %s,\n"
+        "    \"etc_a_bbox\": %s\n"
         "  }\n"
         "}\n",
         cfg.enabled ? "true" : "false", cfg.debug_view,
@@ -587,7 +606,8 @@ void maybe_write_diag_json(bool force = false) {
         snap.etc_matid_hist[0], snap.etc_matid_hist[1], snap.etc_matid_hist[2], snap.etc_matid_hist[3],
         snap.etc_a7_hist[0], snap.etc_a7_hist[1], snap.etc_a7_hist[2], snap.etc_a7_hist[3],
         snap.etc_a7_hist[4], snap.etc_a7_hist[5], snap.etc_a7_hist[6], snap.etc_a7_hist[7],
-        etc_top_text.c_str(), etc_a_hist_text.c_str(), etc_b_hist_text.c_str(), etc_pairs_text.c_str());
+        etc_top_text.c_str(), etc_a_hist_text.c_str(), etc_b_hist_text.c_str(), etc_pairs_text.c_str(),
+        etc_bbox_text.c_str());
     std::fclose(f);
     std::error_code ec;
     std::filesystem::rename(tmp_path, path, ec);
@@ -1460,6 +1480,12 @@ void flags_hist_publish(gfx::Device& dev, TargetEntry* e) {
     const uint8_t* px = static_cast<const uint8_t*>(e->etc_readback.mapped);
     const size_t n = static_cast<size_t>(e->etc_readback_w) * static_cast<size_t>(e->etc_readback_h);
     uint32_t a_hist[256] = {}, b_hist[256] = {}, a7[8] = {}, mid[4] = {};
+    // Where each value lives, for the eight that will be published: a screenshot of debug view 20 is only useful if the
+    // file also says which part of the 2560x1440 frame to crop.
+    struct BBox {
+        uint32_t x0 = ~0u, y0 = ~0u, x1 = 0, y1 = 0, n = 0;
+    };
+    BBox boxes[256];
     State& s = st();
     if (s.etc_joint.size() != 256u * 256u) {
         s.etc_joint.assign(256u * 256u, 0u);
@@ -1467,6 +1493,7 @@ void flags_hist_publish(gfx::Device& dev, TargetEntry* e) {
         std::fill(s.etc_joint.begin(), s.etc_joint.end(), 0u);
     }
     std::vector<uint32_t>& joint = s.etc_joint;
+    const uint32_t w = e->etc_readback_w;
     for (size_t i = 0; i < n; ++i) {
         const uint8_t a = px[i * 4u + 3u];
         const uint8_t b = px[i * 4u + 2u];
@@ -1475,6 +1502,14 @@ void flags_hist_publish(gfx::Device& dev, TargetEntry* e) {
         ++a7[a & 7u];
         ++mid[a & 3u];
         ++joint[(static_cast<size_t>(a) << 8) | b];
+        BBox& bb = boxes[a];
+        const uint32_t x = static_cast<uint32_t>(i % w);
+        const uint32_t y = static_cast<uint32_t>(i / w);
+        if (x < bb.x0) bb.x0 = x;
+        if (y < bb.y0) bb.y0 = y;
+        if (x > bb.x1) bb.x1 = x;
+        if (y > bb.y1) bb.y1 = y;
+        ++bb.n;
     }
 
     // Only the largest pairs are kept: a frame shows a handful of distinct flags values, so the joint table is sparse.
@@ -1517,6 +1552,37 @@ void flags_hist_publish(gfx::Device& dev, TargetEntry* e) {
             } else {
                 s.diag.etc_pair_a[i] = s.diag.etc_pair_b[i] = s.diag.etc_pair_n[i] = 0;
             }
+        }
+        // Bounding boxes of the eight most frequent values, same selection order as etc_a_top so the two entries line up.
+        {
+            bool taken[256] = {};
+            uint32_t out = 0;
+            for (uint32_t k = 0; k < 8; ++k) {
+                int best_v = -1;
+                uint32_t best_c = 0;
+                for (int v = 0; v < 256; ++v) {
+                    if (taken[v] || a_hist[v] == 0) continue;
+                    if (a_hist[v] > best_c) {
+                        best_c = a_hist[v];
+                        best_v = v;
+                    }
+                }
+                if (best_v < 0) break;
+                taken[best_v] = true;
+                const BBox& bb = boxes[best_v];
+                s.diag.etc_bbox_a[out] = static_cast<uint32_t>(best_v);
+                s.diag.etc_bbox_x0[out] = bb.x0;
+                s.diag.etc_bbox_y0[out] = bb.y0;
+                s.diag.etc_bbox_x1[out] = bb.x1;
+                s.diag.etc_bbox_y1[out] = bb.y1;
+                s.diag.etc_bbox_n[out] = bb.n;
+                ++out;
+            }
+            for (uint32_t k = out; k < 8; ++k) {
+                s.diag.etc_bbox_a[k] = s.diag.etc_bbox_x0[k] = s.diag.etc_bbox_y0[k] = 0;
+                s.diag.etc_bbox_x1[k] = s.diag.etc_bbox_y1[k] = s.diag.etc_bbox_n[k] = 0;
+            }
+            s.diag.etc_bbox_count = out;
         }
     }
 

@@ -356,6 +356,11 @@ struct PbrDiagSnapshot {
     uint32_t etc_pair_a[64] = {};
     uint32_t etc_pair_b[64] = {};
     uint32_t etc_pair_n[64] = {};
+    // Bounding box, in readback pixels, of the eight most frequent Etc.a values: the joint table says which values occur,
+    // this says where. Their only use is to crop a debug-view-20 screenshot onto the handful of pixels a value owns.
+    uint32_t etc_bbox_count = 0;
+    uint32_t etc_bbox_a[8] = {};
+    uint32_t etc_bbox_x0[8] = {}, etc_bbox_y0[8] = {}, etc_bbox_x1[8] = {}, etc_bbox_y1[8] = {}, etc_bbox_n[8] = {};
 };
 PbrDiagSnapshot pbr_diag_snapshot();
 

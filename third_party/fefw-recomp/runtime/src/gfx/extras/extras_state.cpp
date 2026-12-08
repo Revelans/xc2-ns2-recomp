@@ -313,6 +313,9 @@ void init_pbr_live_once() {
     // scripted capture (tools\run\play.ps1 -Env @{NXRT_PBR_FLAGS_HIST='1'}); it only observes the G-Buffer.
     const char* hist_env = std::getenv("NXRT_PBR_FLAGS_HIST");
     const bool force_hist = hist_env && hist_env[0] && hist_env[0] != '0';
+    // The debug view is normally a slider on the End page, which a headless run does not have. This picks one for a
+    // scripted capture (tools\run\play.ps1 -Env @{NXRT_PBR_DEBUG_VIEW='20'}); like the histogram it only observes.
+    const char* view_env = std::getenv("NXRT_PBR_DEBUG_VIEW");
 
     std::lock_guard<std::mutex> lk(g_pbr_mu);
     if (pbr_env && pbr_env[0]) {
@@ -325,6 +328,9 @@ void init_pbr_live_once() {
     if (force_csm_res >= 1.0f) g_pbr_live.csm_res_scale = force_csm_res;
     if (force_relink) g_pbr_live.relink_mode = true;
     if (force_hist) g_pbr_live.flags_hist = true;
+    if (view_env && view_env[0]) {
+        g_pbr_live.debug_view = std::clamp(static_cast<int>(std::atoi(view_env)), 0, 20);
+    }
 }
 }  // namespace
 
