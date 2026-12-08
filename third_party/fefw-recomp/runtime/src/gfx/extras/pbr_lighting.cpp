@@ -24,6 +24,12 @@ namespace {
 
 constexpr const char* kTag = "pbr";
 
+// The official XC2 toon gradient LUTs the game module hands over (nxrt::extras::pbr_set_toon_grad_tables): four
+// 512x256 RGBA8 ramps stacked in one storage buffer, day/night and DLC day/night.
+constexpr uint32_t kToonGradWidth = 512;
+constexpr uint32_t kToonGradHeight = 256;
+constexpr uint32_t kToonGradTableBytes = kToonGradWidth * kToonGradHeight * 4u;
+
 #include "extras/pbr_shaders.inc"
 
 // ---- 4x4 column-major matrix helpers ----------------------------------------------------------------------------------------------
@@ -236,8 +242,9 @@ struct CompUbo {
     float csm_m2[16];
     float csm_dist[4];
     float csm_bias[4];
+    float toon_cfg[4];      // x: official toon ramp enabled, y: strength, z: DLC table, w: unused
 };
-static_assert(sizeof(CompUbo) == 848);
+static_assert(sizeof(CompUbo) == 864);
 
 // ---- Vulkan resource management ----------------------------------------------------------------------------------------------------
 struct TrackedTex {
@@ -352,6 +359,14 @@ struct State {
     VkDescriptorPool pool = VK_NULL_HANDLE;
     PipeObj p_lin, p_prep, p_sky, p_ssgi, p_cs, p_ssr, p_temp, p_shadow_filter, p_csm_copy, p_froxel_inject, p_froxel_integrate, p_comp;
     gfx::Buffer comp_ubos[PipeObj::kRing] = {};
+
+    // Official toon gradient LUTs (game module -> extras.h): the upload waits for the tables, then happens once.
+    std::mutex toon_grad_mu;
+    ToonGradTables toon_grad_in;
+    bool toon_grad_has = false;
+    gfx::Buffer toon_grad_buf;
+    bool toon_grad_uploaded = false;   // an upload was attempted (valid or refused)
+    bool toon_grad_valid = false;      // the composite may sample the tables
 
     static constexpr size_t kMaxEntries = 4;
     std::vector<TargetEntry> entries;
@@ -522,15 +537,18 @@ void transition_tex(VkCommandBuffer cb, TrackedTex& t, VkImageLayout target,
 }
 
 bool make_pipe_obj(gfx::Device& dev, VkDescriptorPool pool, uint32_t num_samplers, uint32_t num_storage,
-                   uint32_t num_ubos, uint32_t push_bytes, const uint32_t* code, size_t code_bytes, PipeObj& o) {
+                   uint32_t num_ubos, uint32_t push_bytes, const uint32_t* code, size_t code_bytes, PipeObj& o,
+                   uint32_t num_ssbos = 0) {
     VkDevice d = dev.device();
-    const uint32_t total_binds = num_samplers + num_storage + num_ubos;
+    const uint32_t total_binds = num_samplers + num_storage + num_ubos + num_ssbos;
     std::vector<VkDescriptorSetLayoutBinding> binds(total_binds);
     for (uint32_t i = 0; i < total_binds; ++i) {
         binds[i].binding = i;
         binds[i].descriptorType = (i < num_samplers)
             ? VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER
-            : (i < num_samplers + num_storage) ? VK_DESCRIPTOR_TYPE_STORAGE_IMAGE : VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+            : (i < num_samplers + num_storage) ? VK_DESCRIPTOR_TYPE_STORAGE_IMAGE
+            : (i < num_samplers + num_storage + num_ubos) ? VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER
+                                                          : VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
         binds[i].descriptorCount = 1;
         binds[i].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
     }
@@ -582,6 +600,37 @@ void destroy_pipe_obj(VkDevice d, PipeObj& o) {
     o.next = 0;
 }
 
+// Copies the tables the game module loaded into the GPU buffer. It runs on the render thread at most once (refused or
+// not); the buffer exists from ensure_init, so the composite's descriptor is valid even before the tables arrive.
+void upload_toon_grad_if_ready(gfx::Device& dev) {
+    State& s = st();
+    if (s.toon_grad_uploaded) return;
+    ToonGradTables tables;
+    {
+        std::lock_guard<std::mutex> lk(s.toon_grad_mu);
+        if (!s.toon_grad_has) return;
+        tables = s.toon_grad_in;
+    }
+    s.toon_grad_uploaded = true;
+    const size_t want = kToonGradTableBytes;
+    if (tables.width != kToonGradWidth || tables.height != kToonGradHeight || tables.day.size() != want ||
+        tables.night.size() != want || tables.dlc_day.size() != want || tables.dlc_night.size() != want) {
+        NXLOG_E(kTag, "toon gradient tables have an unexpected shape (%ux%u, %zu/%zu/%zu/%zu B); ramp sampling stays off",
+                tables.width, tables.height, tables.day.size(), tables.night.size(), tables.dlc_day.size(),
+                tables.dlc_night.size());
+        return;
+    }
+    if (!s.toon_grad_buf.mapped) return;
+    auto* dst = static_cast<uint8_t*>(s.toon_grad_buf.mapped);
+    std::memcpy(dst, tables.day.data(), want);
+    std::memcpy(dst + want, tables.night.data(), want);
+    std::memcpy(dst + 2 * want, tables.dlc_day.data(), want);
+    std::memcpy(dst + 3 * want, tables.dlc_night.data(), want);
+    dev.flush_buffer(s.toon_grad_buf);
+    s.toon_grad_valid = true;
+    NXLOG_I(kTag, "toon gradient tables uploaded to the composite (day/night/dlc, %u B each)", kToonGradTableBytes);
+}
+
 bool ensure_init(gfx::Device* dev) {
     State& s = st();
     if (!dev) return false;
@@ -609,10 +658,11 @@ bool ensure_init(gfx::Device* dev) {
         {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1600},
         {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 384},
         {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 96},
+        {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 64},
     };
     VkDescriptorPoolCreateInfo dpi = {VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
     dpi.maxSets = PipeObj::kRing * 12;
-    dpi.poolSizeCount = 3;
+    dpi.poolSizeCount = 4;
     dpi.pPoolSizes = ps;
     if (vkCreateDescriptorPool(d, &dpi, nullptr, &s.pool) != VK_SUCCESS) { pbr_shutdown(); return false; }
     vk_gauge_descriptor_pools().add(1);
@@ -628,7 +678,7 @@ bool ensure_init(gfx::Device* dev) {
         !make_pipe_obj(*dev, s.pool, 1, 1, 0, sizeof(CsmCopyPush), kPbrCsmCopyCs, sizeof(kPbrCsmCopyCs), s.p_csm_copy) ||
         !make_pipe_obj(*dev, s.pool, 5, 1, 1, sizeof(FroxelPush), kPbrFroxelInjectCs, sizeof(kPbrFroxelInjectCs), s.p_froxel_inject) ||
         !make_pipe_obj(*dev, s.pool, 1, 1, 0, sizeof(FroxelIntPush), kPbrFroxelIntegrateCs, sizeof(kPbrFroxelIntegrateCs), s.p_froxel_integrate) ||
-        !make_pipe_obj(*dev, s.pool, 14, 1, 1, 0, kPbrCompositeCs, sizeof(kPbrCompositeCs), s.p_comp)) {
+        !make_pipe_obj(*dev, s.pool, 14, 1, 1, 0, kPbrCompositeCs, sizeof(kPbrCompositeCs), s.p_comp, 1)) {
         NXLOG_E(kTag, "pipeline creation failed");
         pbr_shutdown();
         return false;
@@ -641,6 +691,17 @@ bool ensure_init(gfx::Device* dev) {
             return false;
         }
     }
+
+    if (dev->create_buffer(static_cast<VkDeviceSize>(kToonGradTableBytes) * 4u, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+                           gfx::MemoryUse::Upload, &s.toon_grad_buf, "pbr_toon_grad") != VK_SUCCESS) {
+        NXLOG_E(kTag, "failed to create the toon gradient buffer");
+        pbr_shutdown();
+        return false;
+    }
+    if (s.toon_grad_buf.mapped) {
+        std::memset(s.toon_grad_buf.mapped, 0, static_cast<size_t>(s.toon_grad_buf.size));
+    }
+    dev->flush_buffer(s.toon_grad_buf);
 
     s.init_ok = true;
     NXLOG_I(kTag, "Phase 2B PBR & screen-space lighting pipelines ready (SkyProbe + IBL + Atmo + SSGI + SSR + Temporal)");
@@ -776,10 +837,12 @@ OutEntry* get_or_create_out_entry(gfx::Device& dev, uint32_t w, uint32_t h) {
 void write_desc_compute(VkDevice d, VkDescriptorSet set,
                         const std::vector<std::pair<VkSampler, std::pair<VkImageView, VkImageLayout>>>& samplers,
                         const std::vector<VkImageView>& storage_views,
-                        VkBuffer ubo = VK_NULL_HANDLE, VkDeviceSize ubo_size = 0) {
+                        VkBuffer ubo = VK_NULL_HANDLE, VkDeviceSize ubo_size = 0,
+                        VkBuffer ssbo = VK_NULL_HANDLE, VkDeviceSize ssbo_size = 0) {
     const size_t total = samplers.size() + storage_views.size();
+    const size_t buffers = (ubo ? 1u : 0u) + (ssbo ? 1u : 0u);
     std::vector<VkDescriptorImageInfo> infos(total);
-    std::vector<VkWriteDescriptorSet> writes(total + (ubo ? 1u : 0u));
+    std::vector<VkWriteDescriptorSet> writes(total + buffers);
     for (size_t i = 0; i < samplers.size(); ++i) {
         infos[i] = {samplers[i].first, samplers[i].second.first, samplers[i].second.second};
         writes[i] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
@@ -800,14 +863,25 @@ void write_desc_compute(VkDevice d, VkDescriptorSet set,
         writes[idx].pImageInfo = &infos[idx];
     }
     VkDescriptorBufferInfo buf_info = {ubo, 0, ubo_size};
+    VkDescriptorBufferInfo ssbo_info = {ssbo, 0, ssbo_size};
+    uint32_t next_binding = static_cast<uint32_t>(total);
     if (ubo != VK_NULL_HANDLE) {
-        const size_t ui = total;
-        writes[ui] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
-        writes[ui].dstSet = set;
-        writes[ui].dstBinding = static_cast<uint32_t>(total);
-        writes[ui].descriptorCount = 1;
-        writes[ui].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
-        writes[ui].pBufferInfo = &buf_info;
+        VkWriteDescriptorSet& w = writes[next_binding];
+        w = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+        w.dstSet = set;
+        w.dstBinding = next_binding++;
+        w.descriptorCount = 1;
+        w.descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+        w.pBufferInfo = &buf_info;
+    }
+    if (ssbo != VK_NULL_HANDLE) {
+        VkWriteDescriptorSet& w = writes[next_binding];
+        w = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+        w.dstSet = set;
+        w.dstBinding = next_binding;
+        w.descriptorCount = 1;
+        w.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+        w.pBufferInfo = &ssbo_info;
     }
 
     vkUpdateDescriptorSets(d, static_cast<uint32_t>(writes.size()), writes.data(), 0, nullptr);
@@ -838,6 +912,19 @@ CameraInfo active_camera(int* out_src = nullptr) {
 
 bool pbr_lighting_wanted() {
     return pbr_lighting_live().enabled;
+}
+
+void pbr_set_toon_grad_tables(const ToonGradTables& tables) {
+    State& s = st();
+    std::lock_guard<std::mutex> lk(s.toon_grad_mu);
+    s.toon_grad_in = tables;
+    s.toon_grad_has = true;
+    s.toon_grad_uploaded = false;
+    s.toon_grad_valid = false;
+}
+
+bool pbr_toon_grad_available() {
+    return st().toon_grad_valid;
 }
 
 PbrDiagSnapshot pbr_diag_snapshot() {
@@ -1271,6 +1358,7 @@ VkImageView pbr_evaluate(void* gfx_device, VkCommandBuffer cb,
         pbr_note_diag_skip(!e ? "eval_no_gbuf" : "eval_bad_args");
         return VK_NULL_HANDLE;
     }
+    upload_toon_grad_if_ready(*dev);
 
     const PbrLightingLive cfg = pbr_lighting_live();
     if (!cfg.enabled) return VK_NULL_HANDLE;
@@ -1366,7 +1454,7 @@ VkImageView pbr_evaluate(void* gfx_device, VkCommandBuffer cb,
     ubo.cfg0[1] = std::clamp(cfg.contact_shadows_strength, 0.0f, 1.0f);
     ubo.cfg0[2] = std::clamp(cfg.toon_protection, 0.0f, 1.0f);
     ubo.cfg0[3] = std::clamp(cfg.split_x, 0.0f, 1.0f);
-    ubo.cfg1[0] = static_cast<float>(std::clamp(cfg.debug_view, 0, 18));
+    ubo.cfg1[0] = static_cast<float>(std::clamp(cfg.debug_view, 0, 19));
     ubo.cfg1[1] = cfg.gtao_enable ? 1.0f : 0.0f;
     ubo.cfg1[2] = cfg.contact_shadows_enable ? 1.0f : 0.0f;
     ubo.cfg1[3] = cfg.ssgi_enable ? 1.0f : 0.0f;
@@ -1432,6 +1520,10 @@ VkImageView pbr_evaluate(void* gfx_device, VkCommandBuffer cb,
     ubo.csm_bias[1] = csms.bias[1];
     ubo.csm_bias[2] = csms.bias[2];
     ubo.csm_bias[3] = 0.0f;
+    ubo.toon_cfg[0] = (s.toon_grad_valid && cfg.toon_grad_enable) ? 1.0f : 0.0f;
+    ubo.toon_cfg[1] = std::clamp(cfg.toon_grad_strength, 0.0f, 1.0f);
+    ubo.toon_cfg[2] = cfg.toon_grad_dlc ? 1.0f : 0.0f;
+    ubo.toon_cfg[3] = 0.0f;
 
     if (cam.valid && csms.valid && ubo.inv_v_trans[3] > 0.5f) {
         static bool s_logged_csm_proj = false;
@@ -1951,7 +2043,8 @@ VkImageView pbr_evaluate(void* gfx_device, VkCommandBuffer cb,
         {s.nearest, {e->csm_depth[1].img.view, e->csm_depth[1].layout}},
         {s.nearest, {e->csm_depth[2].img.view, e->csm_depth[2].layout}},
         {s.linear, {e->froxel_acc.img.view, e->froxel_acc.layout}},
-    }, {oe->out_color.img.view}, s.comp_ubos[cslot].buffer, sizeof ubo);
+    }, {oe->out_color.img.view}, s.comp_ubos[cslot].buffer, sizeof ubo,
+       s.toon_grad_buf.buffer, s.toon_grad_buf.size);
 
     vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, s.p_comp.pipe);
     vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, s.p_comp.pl, 0, 1, &cset, 0, nullptr);
@@ -2007,6 +2100,12 @@ void pbr_shutdown() {
     for (auto& b : s.comp_ubos) {
         if (b) { s.dev->destroy_buffer(b); b = gfx::Buffer{}; }
     }
+    if (s.toon_grad_buf) {
+        s.dev->destroy_buffer(s.toon_grad_buf);
+        s.toon_grad_buf = gfx::Buffer{};
+    }
+    s.toon_grad_uploaded = false;
+    s.toon_grad_valid = false;
     if (s.pool) { vkDestroyDescriptorPool(d, s.pool, nullptr); vk_gauge_descriptor_pools().sub(1); s.pool = VK_NULL_HANDLE; }
     if (s.nearest) { vkDestroySampler(d, s.nearest, nullptr); vk_gauge_samplers().sub(1); s.nearest = VK_NULL_HANDLE; }
     if (s.linear) { vkDestroySampler(d, s.linear, nullptr); vk_gauge_samplers().sub(1); s.linear = VK_NULL_HANDLE; }

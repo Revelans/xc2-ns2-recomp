@@ -65,6 +65,7 @@
 #include "xc2_party_overlay.h"
 #include "xc2_party_switch.h"
 #include "xc2_prompts.h"
+#include "xc2_toon_grad.h"
 #include "voice/xc2_voice_overlay.h"
 
 #include "play_types.h"
@@ -2041,6 +2042,8 @@ static void compute_sim_sun_dir_301(float tod, float azim_offset_deg, float min_
 }
 
 static void sample_xc2_light_snapshot_301(uint64_t main_base) {
+    // One-time: the official toon gradient LUTs go from the player's own bf2 archive to the PBR composite (XC2 toon_grad).
+    xc2::toon_grad::ensure_loaded();
     auto read_t = [](uint64_t addr, auto& out) -> bool {
         if (addr < 0x10000ull || addr > (UINT64_MAX - sizeof(out))) return false;
         if (!nxrt::mem::is_mapped(addr, sizeof(out))) return false;

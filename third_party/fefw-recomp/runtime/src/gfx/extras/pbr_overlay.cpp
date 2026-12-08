@@ -109,7 +109,7 @@ bool parse_json_float(const std::string& json, const char* key, float& out) {
 }
 
 PbrLightingLive clamped_pbr(PbrLightingLive s) {
-    s.debug_view = std::clamp(s.debug_view, 0, 18);
+    s.debug_view = std::clamp(s.debug_view, 0, 19);
     s.gtao_strength = std::clamp(s.gtao_strength, 0.0f, 2.0f);
     s.gtao_radius = std::clamp(s.gtao_radius, 0.2f, 4.0f);
     s.contact_shadows_strength = std::clamp(s.contact_shadows_strength, 0.0f, 1.0f);
@@ -171,6 +171,7 @@ PbrLightingLive clamped_pbr(PbrLightingLive s) {
     s.volumetric_anisotropy = std::clamp(s.volumetric_anisotropy, 0.10f, 0.92f);
     s.volumetric_pt_boost = std::clamp(s.volumetric_pt_boost, 0.0f, 2.5f);
     s.volumetric_height_falloff = std::clamp(s.volumetric_height_falloff, 0.0f, 0.15f);
+    s.toon_grad_strength = std::clamp(s.toon_grad_strength, 0.0f, 1.0f);
     return s;
 }
 
@@ -271,6 +272,9 @@ bool read_preset_file(const std::filesystem::path& path, PbrLightingLive& out) {
     any |= parse_json_float(text, "volumetric_anisotropy", tmp.volumetric_anisotropy);
     any |= parse_json_float(text, "volumetric_pt_boost", tmp.volumetric_pt_boost);
     any |= parse_json_float(text, "volumetric_height_falloff", tmp.volumetric_height_falloff);
+    any |= parse_json_bool(text, "toon_grad_enable", tmp.toon_grad_enable);
+    any |= parse_json_float(text, "toon_grad_strength", tmp.toon_grad_strength);
+    any |= parse_json_bool(text, "toon_grad_dlc", tmp.toon_grad_dlc);
     if (!any) return false;
     out = clamped_pbr(tmp);
     return true;
@@ -370,7 +374,10 @@ bool write_preset_file(const std::filesystem::path& path, const PbrLightingLive&
         "  \"volumetric_density\": %.3f,\n"
         "  \"volumetric_anisotropy\": %.3f,\n"
         "  \"volumetric_pt_boost\": %.3f,\n"
-        "  \"volumetric_height_falloff\": %.4f\n"
+        "  \"volumetric_height_falloff\": %.4f,\n"
+        "  \"toon_grad_enable\": %s,\n"
+        "  \"toon_grad_strength\": %.3f,\n"
+        "  \"toon_grad_dlc\": %s\n"
         "}\n",
         s.enabled ? "true" : "false", s.debug_view,
         s.gtao_enable ? "true" : "false", s.gtao_strength, s.gtao_radius,
@@ -411,7 +418,8 @@ bool write_preset_file(const std::filesystem::path& path, const PbrLightingLive&
         s.ssgi_emissive_boost, s.atmo_height_fog, s.crystal_refract_strength,
         s.volumetric_enable ? "true" : "false",
         s.volumetric_strength, s.volumetric_density, s.volumetric_anisotropy,
-        s.volumetric_pt_boost, s.volumetric_height_falloff);
+        s.volumetric_pt_boost, s.volumetric_height_falloff,
+        s.toon_grad_enable ? "true" : "false", s.toon_grad_strength, s.toon_grad_dlc ? "true" : "false");
     std::fclose(f);
     std::filesystem::rename(tmp, path, ec);
     if (ec) {
@@ -858,7 +866,8 @@ void pbr_overlay_draw(bool* open, uint32_t viewport_w, uint32_t viewport_h, floa
             "15 阴影遮罩 (ShadowMask)",
             "16 点光源 PBR 贡献 (PtLight PBR)",
             "17 CSM 3D 对齐 (CSM Align)",
-            "18 体积光柱 (Volumetric Froxel)"
+            "18 体积光柱 (Volumetric Froxel)",
+            "19 官方卡通渐变 (ToonGrad)"
         };
         {
             const float orig_x = ImGui::GetCursorPosX();
@@ -895,6 +904,20 @@ void pbr_overlay_draw(bool* open, uint32_t viewport_w, uint32_t viewport_h, floa
                     if (ue_slider("rl_foliage", "植被逆光透射 (Mat=3)", &pbr.relink_foliage_sss, 0.0f, 1.50f, 0.55f, "%.2f")) changed = true;
                     if (ue_slider("rl_black", "插画空气感黑位抬升", &pbr.relink_black_lift, 0.0f, 0.010f, 0.0f, "%.4f")) changed = true;
                     if (ue_slider("rl_char_cpl", "角色光影环境融入 (阴影/夜色/二分)", &pbr.relink_char_light_couple, 0.0f, 1.50f, 0.75f, "%.2f")) changed = true;
+                }
+            }
+
+            if (ImGui::CollapsingHeader("官方卡通渐变 (XC2 ToonGrad)", ImGuiTreeNodeFlags_DefaultOpen)) {
+                if (ue_toggle("tg_on", "启用官方卡通渐变表", &pbr.toon_grad_enable)) changed = true;
+                if (pbr_toon_grad_available()) {
+                    ImGui::TextDisabled("已加载官方 toon_grad 512x256（日/夜/DLC 四表，来自本机 romfs 的 bf2 归档）");
+                } else {
+                    ImGui::TextDisabled("未加载：romfs 里没有可解析的 bf2 归档（见日志 xc2.toon_grad）");
+                }
+                if (pbr.toon_grad_enable) {
+                    if (ue_slider("tg_str", "渐变强度（替换手搓二分光影）", &pbr.toon_grad_strength, 0.0f, 1.0f, 0.60f, "%.2f")) changed = true;
+                    if (ue_toggle("tg_dlc", "使用 DLC 渐变表 (toon_dlc_grad)", &pbr.toon_grad_dlc)) changed = true;
+                    ImGui::TextDisabled("行号 = G-Buffer Etc.B 的 toon id，u = N·L 映射；强度 1.0 为官方乘算色");
                 }
             }
 

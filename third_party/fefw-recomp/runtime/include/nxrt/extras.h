@@ -15,6 +15,7 @@
 #pragma once
 #include <cstdint>
 #include <string>
+#include <vector>
 
 namespace nxrt::extras {
 
@@ -263,6 +264,10 @@ struct PbrLightingLive {
     float volumetric_anisotropy = 0.72f;
     float volumetric_pt_boost = 0.45f;
     float volumetric_height_falloff = 0.035f;
+    // Official XC2 toon gradient ramp (toon_grad.witex): multiplies character (Mat=2) shading with the game's own table.
+    bool toon_grad_enable = true;
+    float toon_grad_strength = 0.60f;
+    bool toon_grad_dlc = false;          // sample toon_dlc_grad.witex instead (DLC Blades; the per-pixel choice is not in the G-buffer)
 };
 PbrLightingLive pbr_lighting_live();
 void set_pbr_lighting_live(const PbrLightingLive& s);
@@ -330,6 +335,18 @@ struct PbrDiagSnapshot {
     char last_skip[64] = {};
 };
 PbrDiagSnapshot pbr_diag_snapshot();
+
+// ---- XC2 official toon gradient LUTs ---------------------------------------------------------------------------------------------
+// Four 512x256 RGBA8 ramps (toon_grad / toon_grad_night / toon_dlc_grad / toon_dlc_grad_night) deswizzled to row-major.
+// The game module reads them from the player's own romfs archive at start-up (src/xc2_toon_grad.cpp) and hands them over
+// here; the PBR composite uploads them on its next frame. Nothing derived from the game is shipped in this runtime.
+struct ToonGradTables {
+    uint32_t width = 0, height = 0;
+    std::vector<uint8_t> day, night, dlc_day, dlc_night;
+};
+void pbr_set_toon_grad_tables(const ToonGradTables& tables);
+// True once the four tables are uploaded and the composite may sample them (the End page shows this).
+bool pbr_toon_grad_available();
 
 void pbr_request_diag_pack();
 bool pbr_diag_pack_active();

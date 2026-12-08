@@ -1268,7 +1268,36 @@ layout(set = 0, binding = 15, std140) uniform CompUbo {
     vec4 csm_m2[4];        // LightViewProj cascade 2
     vec4 csm_dist;         // x: d0, y: d1, z: d2, w: csm_valid
     vec4 csm_bias;         // x: b0, y: b1, z: b2, w: convention_flags
+    vec4 toon_cfg;         // x: official toon ramp on, y: strength, z: DLC table, w: unused
 } ubo;
+
+// The official XC2 toon gradient LUTs, uploaded once by the runtime: 4 tables (day / night / DLC day / DLC night) of
+// 512 columns (lighting u) x 256 rows (toon id) RGBA8, each texel one uint with R in the low byte.
+layout(set = 0, binding = 16, std430) readonly buffer ToonGradBuf {
+    uint toon_grad_words[];
+} tgrad;
+
+const uint kToonGradW = 512u;
+const uint kToonGradH = 256u;
+
+vec3 toon_grad_sample(uint table, uint row, float u) {
+    float xf = clamp(u, 0.0, 1.0) * float(kToonGradW - 1u);
+    uint x0 = uint(xf);
+    uint x1 = min(x0 + 1u, kToonGradW - 1u);
+    float fx = xf - float(x0);
+    uint base = (table * kToonGradH + min(row, kToonGradH - 1u)) * kToonGradW;
+    vec3 c0 = unpackUnorm4x8(tgrad.toon_grad_words[base + x0]).rgb;
+    vec3 c1 = unpackUnorm4x8(tgrad.toon_grad_words[base + x1]).rgb;
+    return mix(c0, c1, fx);
+}
+
+// day_w in [0,1] mixes the night table (0) with the day table (1); dlc picks the toon_dlc_grad pair.
+vec3 toon_grad_color(uint row, float u, float day_w, bool dlc) {
+    uint t0 = dlc ? 2u : 0u;
+    vec3 g_day = toon_grad_sample(t0, row, u);
+    vec3 g_night = toon_grad_sample(t0 + 1u, row, u);
+    return mix(g_night, g_day, clamp(day_w, 0.0, 1.0));
+}
 
 float hash21(vec2 p) {
     vec3 p3 = fract(vec3(p.xyx) * 0.1031);
@@ -1556,7 +1585,7 @@ void main() {
             imageStore(u_out, p, vec4(0.0, 0.0, 0.0, 1.0));
             return;
         }
-        if (dbg == 12 || dbg == 16) {
+        if (dbg == 12 || dbg == 16 || dbg == 19) {
             imageStore(u_out, p, vec4(0.0, 0.0, 0.0, 1.0));
             return;
         }
@@ -1677,7 +1706,7 @@ void main() {
 
     uint flags = uint(getc.a * 255.0 + 0.1);
     uint mat_id = flags & 3u;
-    if (mat_id == 0u && center_z > 120.0 && dbg != 11 && dbg != 12) {
+    if (mat_id == 0u && center_z > 120.0 && dbg != 11 && dbg != 12 && dbg != 19) {
         imageStore(u_out, p, (dbg == 16) ? vec4(0.0, 0.0, 0.0, 1.0) : scene);
         return;
     }
@@ -1694,6 +1723,19 @@ void main() {
     vec3 V_ray_ws = vs_to_ws(normalize(view_pos));
     bool have_world_pos = (ubo.inv_v_trans.w > 0.5 && ubo.inv_v_row0.w > 0.5);
     vec3 world_pos = have_world_pos ? (ubo.inv_v_trans.xyz + vs_to_ws_vec(view_pos)) : vec3(0.0);
+
+    if (dbg == 19) {
+        if (mat_id != 2u) {
+            imageStore(u_out, p, vec4(0.0, 0.0, 0.0, 1.0));
+            return;
+        }
+        uint drow = uint(clamp(floor(getc.b * 255.0 + 0.5), 0.0, 255.0));
+        vec3 dbg_key = normalize(mix(eng_chr_d, eng_sun_d, smoothstep(0.02, 0.25, sun_w)));
+        float dtu = clamp(dot(N_ws, dbg_key) * 0.5 + 0.5, 0.0, 1.0);
+        vec3 dgrad = toon_grad_color(drow, dtu, smoothstep(0.08, 0.30, sun_w), ubo.toon_cfg.z > 0.5);
+        imageStore(u_out, p, vec4(hdr_debug_map(pow(max(dgrad, vec3(0.0)), vec3(2.2)) * 1.5), 1.0));
+        return;
+    }
 
     const vec3 luma_w = vec3(0.2126, 0.7152, 0.0722);
     vec3 sun_tint = vec3(1.0);
@@ -2055,9 +2097,22 @@ void main() {
                 float key_nl = dot(N_ws, char_key_dir_ws);
                 float lit_side = smoothstep(-0.18, 0.42, key_nl) * char_key_vis;
                 float back_side = 1.0 - lit_side;
-                out_rgb *= mix(1.0, 0.78, clamp(back_side * 0.65 * couple * skin_gentle, 0.0, 0.45));
-                out_rgb *= mix(vec3(1.0), cool_hue, clamp(back_side * 0.25 * couple * skin_gentle, 0.0, 0.30));
-                out_rgb *= mix(vec3(1.0), mix(vec3(1.0), char_key_col, 0.35) * 1.12, clamp(lit_side * 0.55 * couple * skin_gentle, 0.0, 0.65));
+                // The analytic back/lit ramp yields to the official gradient below when that is enabled.
+                if (ubo.toon_cfg.x < 0.5) {
+                    out_rgb *= mix(1.0, 0.78, clamp(back_side * 0.65 * couple * skin_gentle, 0.0, 0.45));
+                    out_rgb *= mix(vec3(1.0), cool_hue, clamp(back_side * 0.25 * couple * skin_gentle, 0.0, 0.30));
+                    out_rgb *= mix(vec3(1.0), mix(vec3(1.0), char_key_col, 0.35) * 1.12, clamp(lit_side * 0.55 * couple * skin_gentle, 0.0, 0.65));
+                }
+            }
+
+            // 4.5a-2) Official XC2 toon gradient: row = toon id from the Etc G-Buffer, u = the engine's lighting term
+            // mapped to 0..1 (day/night tables pick by sun weight). This is the game's own ramp multiply, so the
+            // character's terminator comes from Monolith's table instead of the analytic back/lit curve.
+            if (ubo.toon_cfg.x > 0.5) {
+                uint trow = uint(clamp(floor(getc.b * 255.0 + 0.5), 0.0, 255.0));
+                float tu = clamp(dot(N_ws, char_key_dir_ws) * 0.5 + 0.5, 0.0, 1.0);
+                vec3 grad_lin = pow(max(toon_grad_color(trow, tu, day_blend, ubo.toon_cfg.z > 0.5), vec3(0.0)), vec3(2.2));
+                out_rgb *= mix(vec3(1.0), grad_lin, clamp(ubo.toon_cfg.y, 0.0, 1.0));
             }
 
             // 4.5b) Light-Color-Gated Terminator SSS
@@ -2362,7 +2417,8 @@ SHADERS = [
 ]
 
 HEADER = """// GENERATED by scripts/gen_pbr_shaders.py: do not edit
-// SPIR-V compute shaders for Phase 2B PBR & lighting (Sky Probe + IBL + Skylighting + Atmosphere + SSGI + SSR + Temporal + CS).
+// SPIR-V compute shaders for Phase 2B PBR & lighting (Sky Probe + IBL + Skylighting + Atmosphere + SSGI + SSR + Temporal + CS
+// + the official XC2 toon gradient ramp, debug view 19).
 """
 
 
