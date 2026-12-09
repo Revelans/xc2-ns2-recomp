@@ -261,6 +261,7 @@ float render_scale();                                   // [gfx] render_scale (1
 float render_scale_live();                              // active scene-side scale (1 until known)
 float output_scale_live();                              // active output-side scale (1 until known)
 uint32_t quality_output_height_live();                  // [upscale] render_quality output height (0 if unset/console)
+bool render_quality_bypass_live();                      // true while live render_quality is in 1.0x in-engine bypass
 bool has_scaled_textures();                             // true while any live TexGpu has scale != 1.0f
 bool render_quality_live_supported_impl();
 bool set_render_quality_live_impl(int out_h, const char* quality_key);

@@ -1089,7 +1089,8 @@ float attach_targets(bool fix) {
     if (lo != hi && fix) {
         for (uint32_t i = 0; i < n; ++i)
             if (tex_gpu(ts[i]) && tex_scale(ts[i]) != lo)
-                tex_rescale(ts[i], *F, lo, "a render target of the same pass cannot be scaled", lo == 1.0f);
+                tex_rescale(ts[i], *F, lo, "a render target of the same pass cannot be scaled",
+                            lo == 1.0f && tex_scale_wanted(ts[i]) != 1.0f);
     }
     return lo;
 }
@@ -2422,7 +2423,8 @@ void prepare_textures(const ProgLayout& pl) {
             end_pass(true);
             for (uint32_t i = 0; i < n; ++i)
                 if (tex_gpu(ts[i]) && tex_scale(ts[i]) != 1.0f)
-                    tex_rescale(ts[i], *F, 1.0f, "a render target of a draw that writes an unscaled storage image", true);
+                    tex_rescale(ts[i], *F, 1.0f, "a render target of a draw that writes an unscaled storage image",
+                                tex_scale_wanted(ts[i]) != 1.0f);
         }
     }
     if (need.empty() && need_storage.empty()) return;
@@ -2483,7 +2485,7 @@ void prepare_textures(const ProgLayout& pl) {
             }
         }
         if (!rescaled_match && tex_scale(t) != 1.0f && std::find(g_storage_unscale.begin(), g_storage_unscale.end(), t) != g_storage_unscale.end())
-            tex_rescale(t, *F, 1.0f, "bound as a storage image", true);   // imageStore coordinates are not scaled (Ryujinx: ResScaleUnsupported)
+            tex_rescale(t, *F, 1.0f, "bound as a storage image", tex_scale_wanted(t) != 1.0f);   // imageStore coordinates are not scaled (Ryujinx: ResScaleUnsupported)
         if (t->is_display && extras::hdr_highlights_kept()) tex_promote_float(t, *F, "the window");
         tex_ensure_current(t, *F);
         tex_transition(t, *F, VK_IMAGE_LAYOUT_GENERAL);
@@ -6544,13 +6546,17 @@ bool try_bypass_upscaled_output_compute(const ShaderInfo& cs, const ProgLayout& 
     const float src_sc = tex_scale(src);
     const float out_sc = output_scale_live();
     const uint32_t q_out_h = quality_output_height_live();
-    if (src_sc == 1.0f && out_sc == 1.0f && q_out_h == 0) return false;
+    const bool live_bypass = render_quality_bypass_live();
+    if (!live_bypass && src_sc == 1.0f && out_sc == 1.0f && q_out_h == 0) return false;
     const VkExtent3D se = tex_image_extent(src, 0);
-    const float dst_want_est = (q_out_h > 0) ? (static_cast<float>(q_out_h) / static_cast<float>(dst->b.height))
-                                             : (out_sc > 1.0f ? std::max(1.0f, std::min(out_sc, std::round(out_sc * 1080.0f) / static_cast<float>(dst->b.height))) : 1.0f);
-    if (src_sc == 1.0f && std::fabs(dst_want_est - 1.0f) < 0.01f) return false;
-    const uint32_t est_w = static_cast<uint32_t>(std::lround(static_cast<double>(dst->b.width) * dst_want_est));
-    if (se.width == 0 || se.height == 0 || (se.width != est_w && src_sc < 1.99f)) return false;
+    if (se.width == 0 || se.height == 0) return false;
+    if (!live_bypass) {
+        const float dst_want_est = (q_out_h > 0) ? (static_cast<float>(q_out_h) / static_cast<float>(dst->b.height))
+                                                 : (out_sc > 1.0f ? std::max(1.0f, std::min(out_sc, std::round(out_sc * 1080.0f) / static_cast<float>(dst->b.height))) : 1.0f);
+        if (src_sc == 1.0f && std::fabs(dst_want_est - 1.0f) < 0.01f) return false;
+        const uint32_t est_w = static_cast<uint32_t>(std::lround(static_cast<double>(dst->b.width) * dst_want_est));
+        if (se.width != est_w && src_sc < 1.99f) return false;
+    }
     out_texture_read(src);
     end_pass(true);
     tex_ensure_current(src, *F);
