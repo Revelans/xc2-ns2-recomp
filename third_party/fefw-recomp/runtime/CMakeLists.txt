@@ -14,8 +14,11 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 set(CMAKE_C_STANDARD 11)
 
-if(NOT WIN32)
-    message(FATAL_ERROR "nxrt targets native Windows x64 only")
+if(NOT WIN32 AND NOT UNIX)
+    message(FATAL_ERROR "nxrt targets native Windows or Linux x64 only")
+endif()
+if(UNIX)
+    set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 endif()
 
 option(NXRT_BUILD_TESTS "Build the nxrt_tests executable and register its CTest entries" ON)
@@ -28,11 +31,18 @@ if(NOT EXISTS "${NXRT_RECOMP_INCLUDE}/nxrecomp/ctx.h" AND EXISTS "${CMAKE_CURREN
     set(NXRT_RECOMP_INCLUDE "${_nxrt_ri}" CACHE PATH "Directory that holds nxrecomp/" FORCE)
 endif()
 
-if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
-    add_compile_options(/W3 -Wno-unused-parameter -Wno-missing-field-initializers -Wno-cast-function-type-mismatch
-                        -Wno-cast-function-type-strict -Wno-language-extension-token)
+if(WIN32)
+    if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+        add_compile_options(/W3 -Wno-unused-parameter -Wno-missing-field-initializers -Wno-cast-function-type-mismatch
+                            -Wno-cast-function-type-strict -Wno-language-extension-token)
+    endif()
+    add_compile_definitions(NOMINMAX WIN32_LEAN_AND_MEAN _CRT_SECURE_NO_WARNINGS _WIN32_WINNT=0x0A00)
+elseif(UNIX)
+    if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+        add_compile_options(-Wall -Wno-unused-parameter -Wno-missing-field-initializers -Wno-cast-function-type-mismatch
+                            -Wno-cast-function-type-strict -Wno-language-extension-token -Wno-unknown-pragmas)
+    endif()
 endif()
-add_compile_definitions(NOMINMAX WIN32_LEAN_AND_MEAN _CRT_SECURE_NO_WARNINGS _WIN32_WINNT=0x0A00)
 
 option(NXRT_BUILD_GFX "Build the graphics shell (SDL3 + Vulkan + NVN front end, src/gfx, cmake/gfx.cmake)" ON)
 # Game modules (games/<id>/, docs/GAME_BOUNDARY.md): the title-specific code a game exe links. The test executables register one of them, so
@@ -48,10 +58,17 @@ file(GLOB_RECURSE NXRT_SOURCES CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/sr
 list(FILTER NXRT_SOURCES EXCLUDE REGEX "/src/gfx/")   # the graphics shell is its own library (cmake/gfx.cmake)
 add_library(nxrt STATIC ${NXRT_SOURCES})
 target_include_directories(nxrt PUBLIC include)
+if(UNIX)
+    target_include_directories(nxrt PUBLIC include/compat_linux)
+endif()
 if(EXISTS "${NXRT_RECOMP_INCLUDE}")
     target_include_directories(nxrt PUBLIC "${NXRT_RECOMP_INCLUDE}")
 endif()
-target_link_libraries(nxrt PUBLIC psapi)
+if(WIN32)
+    target_link_libraries(nxrt PUBLIC psapi)
+elseif(UNIX)
+    target_link_libraries(nxrt PUBLIC pthread dl)
+endif()
 # FFmpeg as the hardware movie decoder (src/media/video_ffmpeg.cpp): the emulators do it this way - libavcodec with
 # D3D11VA on NVIDIA and Vulkan elsewhere. Off unless a build of FFmpeg is pointed at.
 set(NXRT_FFMPEG_DIR "" CACHE PATH "FFmpeg shared build (include/, lib/avcodec.lib) for the hardware movie decoder")
@@ -78,7 +95,11 @@ if(NXRT_BUILD_TESTS)
     target_compile_definitions(nxrt_tests PRIVATE NXRT_TEST_DATA_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/data")
     # A linker map next to the exe: the crash handler and the watchdog name host code from it. Keep host allocations low
     # (HIGHENTROPYVA:NO) so the guest ranges at 0x71_0000_0000 and up are free; a 64 MiB main stack.
-    target_link_options(nxrt_tests PRIVATE /MAP /STACK:67108864 /HIGHENTROPYVA:NO /DEBUG)
+    if(WIN32)
+        target_link_options(nxrt_tests PRIVATE /MAP /STACK:67108864 /HIGHENTROPYVA:NO /DEBUG)
+    elseif(UNIX)
+        target_link_options(nxrt_tests PRIVATE -fuse-ld=lld -no-pie -Wl,-z,noexecstack)
+    endif()
 
     # One CTest entry per test group; the group names are listed by `nxrt_tests --list`. The list is read at configure
     # time from the NXTEST_GROUP lines of the test sources so that CMake needs no edit when a group is added.

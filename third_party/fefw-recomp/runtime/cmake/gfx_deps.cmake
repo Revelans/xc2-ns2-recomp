@@ -3,7 +3,12 @@
 # SHA256. The archives are cached in NXRT_DEPS_DIR (shared by checkouts and worktrees, survives a clean build); the
 # extracted sources and the SDL build live in the build directory. Licences and pins are listed in THIRD_PARTY_NOTICES.md and README.md.
 include(FetchContent)
-set(NXRT_DEPS_DIR "$ENV{LOCALAPPDATA}/nxrt/deps" CACHE PATH "Where the pinned third-party sources are downloaded to")
+if(WIN32)
+    set(_nxrt_default_deps_dir "$ENV{LOCALAPPDATA}/nxrt/deps")
+else()
+    set(_nxrt_default_deps_dir "$ENV{HOME}/.cache/nxrt/deps")
+endif()
+set(NXRT_DEPS_DIR "${_nxrt_default_deps_dir}" CACHE PATH "Where the pinned third-party sources are downloaded to")
 set(FETCHCONTENT_QUIET OFF)
 set(CMAKE_POLICY_DEFAULT_CMP0135 NEW)   # extracted files take the time of extraction
 
@@ -54,7 +59,15 @@ set(SDL_INSTALL OFF CACHE BOOL "" FORCE)
 set(SDL_DISABLE_INSTALL ON CACHE BOOL "" FORCE)
 set(SDL_DISABLE_INSTALL_DOCS ON CACHE BOOL "" FORCE)
 set(SDL_VENDOR_INFO "nxrt" CACHE STRING "" FORCE)
-FetchContent_MakeAvailable(sdl3 vulkan_headers volk vma imgui zstd)
+if(UNIX)
+    find_package(SDL3 CONFIG QUIET)
+endif()
+if(TARGET SDL3::SDL3)
+    message(STATUS "nxrt: using system SDL3")
+    FetchContent_MakeAvailable(vulkan_headers volk vma imgui zstd)
+else()
+    FetchContent_MakeAvailable(sdl3 vulkan_headers volk vma imgui zstd)
+endif()
 
 file(GLOB NXRT_ZSTD_SOURCES "${zstd_SOURCE_DIR}/lib/common/*.c" "${zstd_SOURCE_DIR}/lib/compress/*.c" "${zstd_SOURCE_DIR}/lib/decompress/*.c")
 add_library(nxrt_zstd STATIC ${NXRT_ZSTD_SOURCES})
@@ -65,7 +78,10 @@ set_target_properties(nxrt_zstd PROPERTIES C_STANDARD 11)
 # volk (loader) next to the Vulkan headers; the Vulkan headers come from the pin, not from the installed SDK.
 add_library(nxrt_volk STATIC "${volk_SOURCE_DIR}/volk.c")
 target_include_directories(nxrt_volk SYSTEM PUBLIC "${volk_SOURCE_DIR}" "${vulkan_headers_SOURCE_DIR}/include")
-target_compile_definitions(nxrt_volk PUBLIC VK_NO_PROTOTYPES VK_USE_PLATFORM_WIN32_KHR)
+target_compile_definitions(nxrt_volk PUBLIC VK_NO_PROTOTYPES)
+if(WIN32)
+    target_compile_definitions(nxrt_volk PUBLIC VK_USE_PLATFORM_WIN32_KHR)
+endif()
 set_target_properties(nxrt_volk PROPERTIES C_STANDARD 11)
 
 # VMA is header only; one translation unit in src/gfx defines VMA_IMPLEMENTATION.

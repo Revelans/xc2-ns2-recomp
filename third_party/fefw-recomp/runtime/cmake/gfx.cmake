@@ -62,7 +62,12 @@ if(GIT_FOUND)
     endif()
 endif()
 target_include_directories(nxrt_gfx PUBLIC include src/gfx/nvn/third_party PRIVATE src/gfx src/gfx/nvn)
-target_link_libraries(nxrt_gfx PUBLIC nxrt nxrt_volk nxrt_vma nxrt_imgui nxrt_tiling nxrt_astc2bc7 nxrt_zstd SDL3::SDL3-static)
+if(TARGET SDL3::SDL3-static)
+    set(_nxrt_sdl3_target SDL3::SDL3-static)
+else()
+    set(_nxrt_sdl3_target SDL3::SDL3)
+endif()
+target_link_libraries(nxrt_gfx PUBLIC nxrt nxrt_volk nxrt_vma nxrt_imgui nxrt_tiling nxrt_astc2bc7 nxrt_zstd ${_nxrt_sdl3_target})
 # The core calls into the graphics shell (src/core/switch2.cpp: the HDR layer luminance; src/testtools: the screenshot wait), so whatever
 # links nxrt (nxrt_tests, the liftrun_* tests) links nxrt_gfx too, as the game exe does. Static libraries may depend on each other.
 target_link_libraries(nxrt INTERFACE nxrt_gfx)
@@ -70,7 +75,11 @@ target_compile_definitions(nxrt_gfx PUBLIC VMA_STATIC_VULKAN_FUNCTIONS=0 VMA_DYN
 
 add_executable(nxrt_gfx_demo apps/gfx_demo.cpp)
 target_link_libraries(nxrt_gfx_demo PRIVATE nxrt_gfx)
-target_link_options(nxrt_gfx_demo PRIVATE /MAP /DEBUG /STACK:8388608)
+if(WIN32)
+    target_link_options(nxrt_gfx_demo PRIVATE /MAP /DEBUG /STACK:8388608)
+elseif(UNIX)
+    target_link_options(nxrt_gfx_demo PRIVATE -fuse-ld=lld -Wl,-z,noexecstack)
+endif()
 foreach(dll ${NXRT_A2B_DLLS})
     add_custom_command(TARGET nxrt_gfx_demo POST_BUILD COMMAND ${CMAKE_COMMAND} -E copy_if_different "${dll}" "$<TARGET_FILE_DIR:nxrt_gfx_demo>")
 endforeach()
@@ -127,5 +136,7 @@ if(NXRT_BUILD_TESTS)
     message(STATUS "nxrt gfx test groups: ${NXRT_GFX_GROUPS}")
 endif()
 
-# The launcher (apps/launcher).
-include(${CMAKE_CURRENT_LIST_DIR}/launcher.cmake)
+# The launcher (apps/launcher): Win32-only GUI.
+if(WIN32)
+    include(${CMAKE_CURRENT_LIST_DIR}/launcher.cmake)
+endif()

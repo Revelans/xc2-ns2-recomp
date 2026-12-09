@@ -72,8 +72,10 @@ add_library(xc2_rt SHARED
     "${XC2_ROOT}/xc2/src/voice/xc2_voice_director.cpp"
     "${XC2_ROOT}/xc2/src/voice/xc2_voice_renderer.cpp"
     "${XC2_ROOT}/xc2/src/voice/xc2_voice_hooks.cpp"
-    "${XC2_ROOT}/xc2/src/voice/xc2_voice_overlay.cpp"
-    src/xc2_rt.def)
+    "${XC2_ROOT}/xc2/src/voice/xc2_voice_overlay.cpp")
+if(WIN32)
+    target_sources(xc2_rt PRIVATE src/xc2_rt.def)
+endif()
 target_include_directories(xc2_rt PRIVATE
     "${NXRT_RECOMP_INCLUDE}"
     "${FEFW}/runtime/include"
@@ -88,15 +90,20 @@ target_include_directories(xc2_rt PRIVATE
 target_compile_definitions(xc2_rt PRIVATE XC2_RT_DLL=1 XC2_MODULES_7=1 XC2_BUILD_STAMP="${XC2_BUILD_STAMP}")
 # libvorbis reaches the DLL through nxrt: runtime/cmake/media_deps.cmake links it PUBLIC, and nxrt is linked below.
 
-target_link_libraries(xc2_rt PRIVATE
-    nxrt_game_xc2ns2_core nxrt_gfx nxrt
-    kernel32 user32 gdi32 winmm imm32 ole32 oleaut32 version uuid advapi32 setupapi shell32 dinput8 psapi)
-# No /DEBUG: a release DLL should not carry a PDB path. /HIGHENTROPYVA:NO keeps the guest ranges at 0x71_0000_0000
-# free, which is what the runtime needs to map the game's address space.
-target_link_options(xc2_rt PRIVATE /HIGHENTROPYVA:NO /DEBUG "/PDB:${CMAKE_CURRENT_BINARY_DIR}/xc2_rt.pdb" "/MAP:${CMAKE_CURRENT_BINARY_DIR}/xc2_rt.map")
-# A local diagnostic build (not shipped): keep a PDB so a freeze dump's xc2_rt.dll+0x... frames can be named with llvm-pdbutil.
-# A freeze report alone says which host function a stuck thread is in, which is otherwise guesswork.
-option(NXRT_DLL_SYMBOLS "Link xc2_rt.dll with a PDB for the crash dump's offsets" OFF)
-if(NXRT_DLL_SYMBOLS)
-    target_link_options(xc2_rt PRIVATE /DEBUG "/PDB:${CMAKE_CURRENT_BINARY_DIR}/xc2_rt.pdb")
+if(WIN32)
+    target_link_libraries(xc2_rt PRIVATE
+        nxrt_game_xc2ns2_core nxrt_gfx nxrt
+        kernel32 user32 gdi32 winmm imm32 ole32 oleaut32 version uuid advapi32 setupapi shell32 dinput8 psapi)
+    # No /DEBUG: a release DLL should not carry a PDB path. /HIGHENTROPYVA:NO keeps the guest ranges at 0x71_0000_0000
+    # free, which is what the runtime needs to map the game's address space.
+    target_link_options(xc2_rt PRIVATE /HIGHENTROPYVA:NO /DEBUG "/PDB:${CMAKE_CURRENT_BINARY_DIR}/xc2_rt.pdb" "/MAP:${CMAKE_CURRENT_BINARY_DIR}/xc2_rt.map")
+    # A local diagnostic build (not shipped): keep a PDB so a freeze dump's xc2_rt.dll+0x... frames can be named with llvm-pdbutil.
+    # A freeze report alone says which host function a stuck thread is in, which is otherwise guesswork.
+    option(NXRT_DLL_SYMBOLS "Link xc2_rt.dll with a PDB for the crash dump's offsets" OFF)
+    if(NXRT_DLL_SYMBOLS)
+        target_link_options(xc2_rt PRIVATE /DEBUG "/PDB:${CMAKE_CURRENT_BINARY_DIR}/xc2_rt.pdb")
+    endif()
+elseif(UNIX)
+    target_link_libraries(xc2_rt PRIVATE nxrt_game_xc2ns2_core nxrt_gfx nxrt pthread dl)
+    target_link_options(xc2_rt PRIVATE -fuse-ld=lld "-Wl,-Map=${CMAKE_CURRENT_BINARY_DIR}/libxc2_rt.map")
 endif()
