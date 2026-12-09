@@ -248,6 +248,12 @@ using RenderQuality = nxrt::RenderQualityMode;
 inline constexpr const RenderQuality* kRenderQuality = nxrt::kRenderQualityModes;
 inline constexpr int kRenderQualityCount = nxrt::kRenderQualityModeCount;
 int render_output_height();   // [am] resolution's height (the output the share is of), else 1080
+// True when `out_res` ("1920x1080", "2560x1440", "3840x2160", or "" auto on a 16:9 window) can switch live via NVN scaling alone.
+bool resolve_live_output_height(const std::string& out_res, int* out_h = nullptr);
+// True when (out_res, res_preset, ultrawide) can switch live (via game-module callback when registered, else 16:9 NVN scaling).
+bool can_apply_resolution_live(const std::string& out_res, int res_preset, const std::string& ultrawide);
+// Effective output width/height for the F1 Graphics preview line (reflects 16:10 / 21:9 / 24:10 / 32:9 when ultrawide != "off").
+void resolve_preview_output_size(const std::string& out_res, const std::string& ultrawide, int* out_w, int* out_h);
 
 struct Game3dSettings {
     // Index into kRenderQuality: 0 native (100% / DLAA) .. 4 Ultra Performance, 5 console. Saved as [upscale] render_quality; restart.

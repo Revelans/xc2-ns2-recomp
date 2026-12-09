@@ -282,6 +282,7 @@ void present_on_render_thread(Window* w, int index, bool again) {
     { NXFT("present.end"); nxrt::HitchTimer ht(nxrt::kHpRenderPresentEnd); rend->end_frame(&pre); }
     extras::framegen_present_end();
     present_batch_done(pre, merged);
+    apply_pending_render_quality();
     if (!again) frame_csv_line(static_cast<int64_t>(counters().presents.load()), frame_start, FrameLimiter::now_ns(), frame_wait, frame_rate);
 }
 

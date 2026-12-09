@@ -828,13 +828,13 @@ bool card_choice(const char* id, const char* lzh, const char* len, const char* d
 }
 
 bool card_choice_vec(const char* id, const char* lzh, const char* len, const char* dzh, const char* den,
-                     int* idx, const std::vector<std::string>& items, bool restart = false) {
+                     int* idx, const std::vector<std::string>& items, bool restart = false, bool live = false) {
     const int count = static_cast<int>(items.size());
     if (count <= 0) return false;
     *idx = std::clamp(*idx, 0, count - 1);
     std::string disp = items[static_cast<std::size_t>(*idx)];
     if (disp.size() > 26) disp = disp.substr(0, 23) + "...";
-    const int s = draw_card_raw(id, tr(lzh, len), disp.c_str(), tr(dzh, den), count > 1, restart, false, false, false);
+    const int s = draw_card_raw(id, tr(lzh, len), disp.c_str(), tr(dzh, den), count > 1, restart, live, false, false);
     if (count > 1 && s == -1) {
         *idx = (*idx + count - 1) % count;
         return true;
@@ -922,12 +922,12 @@ void tab_display(const LiveStatus& live, Page& p, float bottom_h) {
             "2560x1080", "3440x1440", "3840x1600", "5120x1440",
         };
         static constexpr const char* kOutZh[] = {
-            "自动 (跟随显示器 / 窗口)", "1920x1080 (16:9)", "2560x1440 (16:9)", "3840x2160 (4K 16:9)",
+            "自动 (跟随窗口/显示尺寸)", "1920x1080 (16:9)", "2560x1440 (16:9)", "3840x2160 (4K 16:9)",
             "1920x1200 (16:10)",          "2560x1600 (16:10)",
             "2560x1080 (21:9)",           "3440x1440 (21:9)",  "3840x1600 (24:10)", "5120x1440 (32:9)",
         };
         static constexpr const char* kOutEn[] = {
-            "Auto (Display / Window)", "1920x1080 (16:9)", "2560x1440 (16:9)", "3840x2160 (4K 16:9)",
+            "Auto (follow the window)", "1920x1080 (16:9)", "2560x1440 (16:9)", "3840x2160 (4K 16:9)",
             "1920x1200 (16:10)",       "2560x1600 (16:10)",
             "2560x1080 (21:9)",        "3440x1440 (21:9)",  "3840x1600 (24:10)", "5120x1440 (32:9)",
         };
@@ -944,10 +944,11 @@ void tab_display(const LiveStatus& live, Page& p, float bottom_h) {
             keys.push_back(p.edit.game3d.out_res);
             labels.push_back(p.edit.game3d.out_res);
         }
+        const bool out_live = can_apply_resolution_live(p.edit.game3d.out_res, p.edit.game3d.res_preset, p.edit.game3d.ultrawide);
         if (card_choice_vec("out_res", "输出分辨率", "Output resolution",
-                            "游戏最终画面的分辨率（支持 16:9、16:10、21:9、24:10 与 32:9；选「自动」则按当前显示器/窗口比例自适应）。「画质」页的超分模式按它的百分比渲染 3D 场景。重启后生效。",
-                            "The resolution the game renders its final picture at (supports 16:9, 16:10, 21:9, 24:10 and 32:9; Auto follows the display/window size). The upscaler renders 3D scenes as a share of it. Takes effect after a restart.",
-                            &oi, labels, true)) {
+                            "游戏最终画面的分辨率（支持 16:9、16:10、21:9、24:10 与 32:9）。「自动」跟随窗口/显示尺寸（窗口改大小后实时跟随）；固定档位只固定画面尺寸、不改变窗口：窗口更大时整体放大（例如 4K 窗口配 1080p 输出，2D 界面会略糊，想保持界面锐利请用「画质」页的渲染档位），窗口更小时缩小显示。「画质」页的超分模式按它的百分比渲染 3D 场景。各固定超分档位下点「应用并保存」后实时生效；主机原版动态分辨率或手动覆盖配置需重启生效。",
+                            "The resolution the game renders its final picture at (supports 16:9, 16:10, 21:9, 24:10 and 32:9). Auto follows the window/display size live when the window is resized; a fixed preset only fixes the picture size and leaves the window alone: a larger window scales the picture up (e.g. a 4K window with a 1080p output makes the 2D UI softer - use the Graphics render tier to keep the UI sharp), a smaller window scales it down. The upscaler renders 3D scenes as a share of it. Fixed upscaler tiers apply live; Console dynamic resolution or manual scale overrides require a restart.",
+                            &oi, labels, !out_live, out_live)) {
             p.edit.game3d.out_res = keys[static_cast<size_t>(oi)];
             mark(p);
         }
@@ -957,10 +958,12 @@ void tab_display(const LiveStatus& live, Page& p, float bottom_h) {
         static constexpr const char* kUwZh[] = {"自动 (超宽 / 16:10 自适应)", "关闭 (锁定 16:9)"};
         static constexpr const char* kUwEn[] = {"Auto (Ultrawide / 16:10 adaptive)", "Off (Lock 16:9)"};
         int uwi = (p.edit.game3d.ultrawide == "off") ? 1 : 0;
+        const bool uw_live = has_live_resolution_callback() &&
+                             can_apply_resolution_live(p.edit.game3d.out_res, p.edit.game3d.res_preset, p.edit.game3d.ultrawide);
         if (card_choice("uw_mode", "超宽屏 / 非 16:9 自适应", "Ultrawide / non-16:9 adaptive",
-                        "当屏幕或窗口宽于/窄于 16:9（如 21:9、32:9 或 16:10）时，3D 场景按实际视野比例铺满，2D 界面、HUD、菜单与 CG 影片保持居中 16:9 并在两侧或上下留黑边。关闭则始终按 16:9 渲染。重启后生效。",
-                        "When the display or window is wider or taller than 16:9 (e.g. 21:9, 32:9 or 16:10), 3D scenes fill the active aspect ratio while 2D UI, HUD, menus and CG movies stay centered at 16:9 with black bars. Off forces 16:9. Takes effect after a restart.",
-                        &uwi, kUwZh, kUwEn, 2, true)) {
+                        "当屏幕或窗口宽于/窄于 16:9（如 21:9、32:9 或 16:10）时，3D 场景按实际视野比例铺满，2D 界面、HUD、菜单与 CG 影片保持居中 16:9 并在两侧或上下留黑边。关闭则始终按 16:9 渲染。固定超分档位下点「应用并保存」后实时生效。",
+                        "When the display or window is wider or taller than 16:9 (e.g. 21:9, 32:9 or 16:10), 3D scenes fill the active aspect ratio while 2D UI, HUD, menus and CG movies stay centered at 16:9 with black bars. Off forces 16:9. Applies live under fixed upscaler tiers.",
+                        &uwi, kUwZh, kUwEn, 2, !uw_live, uw_live)) {
             p.edit.game3d.ultrawide = (uwi == 1) ? "off" : "auto";
             mark(p);
         }
@@ -994,8 +997,8 @@ void tab_display(const LiveStatus& live, Page& p, float bottom_h) {
     for (int i = 0; i < kSizePresetCount; ++i)
         if (kSizePresets[i][0] == d.width && kSizePresets[i][1] == d.height) preset = i;
     if (card_choice("wsize", "窗口大小 (仅窗口模式)", "Window size (windowed mode only)",
-                    "窗口模式下窗口在桌面上的大小（重启后会记住）；自动模式跟随显示器分辨率（上限 1440p）。全屏时不起作用；不改变游戏的输出分辨率，只改变画面显示的大小。",
-                    "How large the window is on the desktop in windowed mode (remembered on restart); Auto follows display (capped at 1440p). No effect in fullscreen; it does not change the game's output resolution, only how large the picture is shown.",
+                    "窗口模式下窗口在桌面上的大小（重启后会记住）；自动模式跟随显示器分辨率（上限 1440p）。全屏时不起作用。不改变游戏的输出分辨率；「输出分辨率：自动」会跟随本设置实时变化，固定档位下本设置只缩放画面（「保持画面比例」加黑边）。",
+                    "How large the window is on the desktop in windowed mode (remembered on restart); Auto follows display (capped at 1440p). No effect in fullscreen. It does not change the game's output resolution: Auto output follows it live, a fixed output is only scaled to this window (Keep aspect ratio adds the bars).",
                     &preset, kSizeLabelsZh, kSizeLabelsEn, kSizePresetCount)) {
         d.width = kSizePresets[preset][0];
         d.height = kSizePresets[preset][1];
@@ -1104,21 +1107,27 @@ void tab_graphics(const LiveStatus& live, Page& p, float bottom_h) {
         const bool is_dlss = g3d.upscaler == "dlss", is_off = g3d.upscaler == "bilinear";
         const char* const* mzh = is_dlss ? kModeDlssZh : is_off ? kModeOffZh : kModeTemporalZh;
         const char* const* men = is_dlss ? kModeDlssEn : is_off ? kModeOffEn : kModeTemporalEn;
+        const double cur_share = kRenderQuality[std::clamp(g3d.res_preset, 0, kRenderQualityCount - 1)].share;
+        const bool rq_live = cur_share > 0.0 && (has_live_resolution_callback()
+                                                     ? can_apply_resolution_live(g3d.out_res, g3d.res_preset, g3d.ultrawide)
+                                                     : nvn::render_quality_live_supported());
         if (card_choice("game_res", is_dlss ? "DLSS 模式" : is_off ? "渲染分辨率" : "超分模式",
                         is_dlss ? "DLSS mode" : is_off ? "Render resolution" : "Upscaler mode",
-                        "3D 场景按输出分辨率的百分比渲染，再放大到输出；百分比越低越快、越模糊。分辨率固定，不会动态下降。「主机原版」= 游戏自己的动态 720p。重启后生效。",
+                        "3D 场景按输出分辨率的百分比渲染，再放大到输出；百分比越低越快、越模糊。分辨率固定，不会动态下降。各固定档位点「应用并保存」后实时生效；「主机原版」= 游戏自己的动态 720p（需重启生效）。",
                         "The 3D scene renders at this share of the output and is brought up to it: lower is faster and softer. The resolution "
-                        "stays fixed (no dynamic drops). Console = the game's own dynamic 720p. Takes effect after a restart.",
-                        &g3d.res_preset, mzh, men, kGameResCount, true)) {
+                        "stays fixed (no dynamic drops). Fixed presets apply live; Console = the game's own dynamic 720p (restart).",
+                        &g3d.res_preset, mzh, men, kGameResCount, !rq_live, rq_live)) {
             mark(p);
         }
+        int prev_out_w = 1920, prev_out_h = 1080;
+        resolve_preview_output_size(g3d.out_res, g3d.ultrawide, &prev_out_w, &prev_out_h);
         {   // the size this mode renders at, so the percentages mean something
-            const int out_h = render_output_height(), out_w = out_h * 16 / 9;
-            const double share = kRenderQuality[std::clamp(g3d.res_preset, 0, kRenderQualityCount - 1)].share;
+            const double share = cur_share;
             char line[160];
             if (share > 0.0) {
-                const int in_h = static_cast<int>(std::lround(out_h * share)), in_w = static_cast<int>(std::lround(out_w * share));
-                std::snprintf(line, sizeof line, tr("渲染 %dx%d -> 输出 %dx%d（输出分辨率见「显示」页）", "Renders %dx%d -> output %dx%d (output resolution: Display page)"), in_w, in_h, out_w, out_h);
+                const int in_w = static_cast<int>(std::llround(prev_out_w * share * 0.5) * 2);
+                const int in_h = static_cast<int>(std::llround(prev_out_h * share * 0.5) * 2);
+                std::snprintf(line, sizeof line, tr("渲染 %dx%d -> 输出 %dx%d（输出分辨率见「显示」页）", "Renders %dx%d -> output %dx%d (output resolution: Display page)"), in_w, in_h, prev_out_w, prev_out_h);
             } else {
                 std::snprintf(line, sizeof line, "%s", tr("渲染 最高 1280x720（游戏动态分辨率）-> 1920x1080 -> 窗口",
                                                          "Renders up to 1280x720 (the game's dynamic resolution) -> 1920x1080 -> the window"));
@@ -1126,7 +1135,7 @@ void tab_graphics(const LiveStatus& live, Page& p, float bottom_h) {
             ImGui::TextDisabled("%s", line);
         }
         // A hint, not a gate: native 4K plus the capture's copies is what runs out of video memory first on small cards.
-        if (g3d.res_preset == 0 && render_output_height() >= 2160 && nvn::mirror_device_vram() < (10ull << 30)) {
+        if (g3d.res_preset == 0 && (prev_out_w >= 3840 || prev_out_h >= 2160) && nvn::mirror_device_vram() < (10ull << 30)) {
             ImGui::PushStyleColor(ImGuiCol_Text, kGold);
             ImGui::TextWrapped("%s", tr("注意：这台显卡的显存不到 10 GB，4K 会与 mirror capture 的拷贝（约 2–3.5 GiB）叠加，"
                                         "附加内容场景最容易撑不住；较低的档位更稳。",

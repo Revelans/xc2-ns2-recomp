@@ -58,20 +58,55 @@ std::wstring widen(const std::string& s) {
 }
 bool exists(const std::wstring& p) { return GetFileAttributesW(p.c_str()) != INVALID_FILE_ATTRIBUTES; }
 
-// The candidates, in order: [upscale] fsr_dll, then the release package's upscalers\fsr3\ folder next to the executable, then the executable's own
-// folder; in each the v2.4.0 loader, the v2.4.0 standalone upscaler, then the v1.1.4 single DLL.
+// The candidates, in order: [upscale] fsr_dll (a DLL or the folder that holds it), then the release package's
+// upscalers\fsr3\ folder next to the executable, then the executable's own folder; in each the v2.4.0 loader, the
+// v2.4.0 standalone upscaler, then the v1.1.4 single DLL.
+//
+// The launcher's FSR field names a folder ("FSR 3 (AMD) folder"), so a directory is resolved to the first known DLL
+// inside it instead of being handed to LoadLibrary, which fails on a directory with error 126 (issue #214, 2026-12-09).
+// A path that names no DLL at all falls through to the default places with a log line, so a typo no longer leaves the
+// upscaler off with only "no FidelityFX DLL" to go on.
 //
 // The upscaler exports the same five ffx* entry points as the loader (measured 2026-11-19 with llvm-readobj), so it can serve as
 // the entry point when the 39 KB loader is absent and the player only dropped the one file they had (issue #10 follow-up).
 // Preferring it before amd_fidelityfx_vk.dll avoids loading an incomplete v1/FG API wrapper when both sit next to each other
 // without the loader (issue #18). The loader still wins when present: it is the documented front door.
+const wchar_t* const kFsrDllNames[] = {L"amd_fidelityfx_loader_vk.dll", L"amd_fidelityfx_upscaler_vk.dll", L"amd_fidelityfx_vk.dll"};
+
+bool is_directory(const std::wstring& p) {
+    const DWORD attr = GetFileAttributesW(p.c_str());
+    return attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY) != 0;
+}
+
+std::wstring find_dll_in_folder(const std::wstring& folder) {
+    const std::wstring dir = (folder.empty() || folder.back() == L'\\' || folder.back() == L'/') ? folder : folder + L"\\";
+    for (const wchar_t* n : kFsrDllNames) {
+        const std::wstring p = dir + n;
+        if (exists(p) && !is_directory(p)) return p;
+    }
+    return {};
+}
+
 std::wstring find_dll() {
     const std::string cfg = settings().upscale.fsr_dll;
-    if (!cfg.empty()) return exists(widen(cfg)) ? widen(cfg) : std::wstring();
+    if (!cfg.empty()) {
+        const std::wstring path = widen(cfg);
+        if (is_directory(path)) {
+            const std::wstring hit = find_dll_in_folder(path);
+            if (!hit.empty()) return hit;
+            NXLOG_W(kTag, "[upscale] fsr_dll = %s is a folder without a FidelityFX DLL (%s, %s, %s); searching the default places instead",
+                    cfg.c_str(), "amd_fidelityfx_loader_vk.dll", "amd_fidelityfx_upscaler_vk.dll", "amd_fidelityfx_vk.dll");
+        } else if (exists(path)) {
+            return path;
+        } else {
+            NXLOG_W(kTag, "[upscale] fsr_dll = %s does not exist; searching the default places instead", cfg.c_str());
+        }
+    }
     const std::wstring exe = exe_dir();
-    for (const std::wstring& dir : {exe + L"upscalers\\fsr3\\", exe})
-        for (const wchar_t* n : {L"amd_fidelityfx_loader_vk.dll", L"amd_fidelityfx_upscaler_vk.dll", L"amd_fidelityfx_vk.dll"})
-            if (exists(dir + n)) return dir + n;
+    for (const std::wstring& dir : {exe + L"upscalers\\fsr3\\", exe}) {
+        const std::wstring hit = find_dll_in_folder(dir);
+        if (!hit.empty()) return hit;
+    }
     return {};
 }
 
@@ -627,6 +662,7 @@ private:
             size_t victim = 0;
             for (size_t i = 1; i < slots_.size(); ++i)
                 if (slots_[i].used < slots_[victim].used) victim = i;
+            if (dev_) dev_->wait_idle();
             if (slots_[victim].ctx) destroy_(&slots_[victim].ctx, nullptr);
             slots_.erase(slots_.begin() + static_cast<long>(victim));
         }

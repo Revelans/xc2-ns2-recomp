@@ -1799,27 +1799,259 @@ static bool obj_is_main_view(uint64_t main_base, uint64_t obj) {
     return true;
 }
 
-// ---- native resolution override (3.0.1) -------------------------------------------------------------------------------------
-// [xc2] native_res = 0 (off) | 1 (native 100%, DLSS off) | 2 (DLSS/FSR 1:1 Native AA at [xc2] native_w x native_h)
+// ---- native resolution & live aspect-ratio switching (3.0.1) ----------------------------------------------------------------
+// [xc2] native_res = 0 (off) | 1 (native 100%, DLSS off) | 2 (DLSS/FSR at [xc2] native_w x native_h, used for ultrawide/non-16:9)
 // [xc2] native_w / native_h: target 3D render size for native_res=2 (defaults to [am] resolution, fallback 2560x1440)
 // [xc2] res_class  = 0 (auto) | 2 (force mode 5: 2560x1440) | 1 (force mode 1: 3840x2160)
+// Supports live switching across 16:9 (Path A: NVN attachment scaling) and non-16:9 (Path B: 16:10/21:9/24:10/32:9 via
+// engine docked mode 5 rodata patch + ScnObjCam aspect + 1-frame handshake with the NVN render thread to prevent double-scaling).
+struct Xc2LiveResState {
+    uint64_t main_base = 0;
+    bool armed = false;
+    bool explicit_native_res_at_boot = false;
+    bool explicit_scale_at_boot = false;
+    bool mode5_dim_writable = false;
+
+    std::atomic<int64_t> nat_mode{0};
+    std::atomic<int64_t> rcls{0};
+    std::atomic<int64_t> effective_rcls{0};
+    std::atomic<int32_t> nat_w{2560};
+    std::atomic<int32_t> nat_h{1440};
+    std::atomic<bool> lock_720{false};
+    std::atomic<bool> uw_active{false};
+    std::atomic<bool> uw_ever_active{false};
+    std::atomic<float> uw_aspect{16.0f / 9.0f};
+    std::atomic<uint32_t> nat_scale_gen{0};
+
+    std::mutex cam_mu;
+    float cam_known_aspects[16] = {};
+    int cam_known_count = 0;
+
+    enum class Phase { Idle, WaitNvnBypassForPathB, ApplyPathB, ApplyPathA, WaitGuestRebuildForPathA };
+    std::mutex req_mu;
+    std::atomic<bool> has_pending{false};
+    Phase phase = Phase::Idle;
+    std::chrono::steady_clock::time_point patha_started{};   // when the Path B -> Path A return began (handshake settle)
+    uint64_t wait_nvn_epoch = 0;
+    int32_t req_uw_w = 0, req_uw_h = 0;
+    int32_t req_nat_w = 0, req_nat_h = 0;
+    int req_pathA_h = 1080;
+    std::string req_quality_key;
+};
+static Xc2LiveResState g_xc2_live_res;
+
+static void xc2_note_cam_aspect(float asp) {
+    std::lock_guard<std::mutex> lk(g_xc2_live_res.cam_mu);
+    for (int i = 0; i < g_xc2_live_res.cam_known_count; ++i) {
+        if (std::fabs(g_xc2_live_res.cam_known_aspects[i] - asp) < 0.01f) return;
+    }
+    if (g_xc2_live_res.cam_known_count < 16) {
+        g_xc2_live_res.cam_known_aspects[g_xc2_live_res.cam_known_count++] = asp;
+    }
+}
+
+static bool xc2_is_known_cam_aspect(float asp) {
+    if (asp >= 1.70f && asp <= 1.85f) return true;
+    std::lock_guard<std::mutex> lk(g_xc2_live_res.cam_mu);
+    for (int i = 0; i < g_xc2_live_res.cam_known_count; ++i) {
+        if (std::fabs(g_xc2_live_res.cam_known_aspects[i] - asp) < 0.02f) return true;
+    }
+    return false;
+}
+
+static void xc2_compute_uw_base(int out_w, int out_h, int32_t* uw_w, int32_t* uw_h) {
+    double tw = static_cast<double>(out_w);
+    double th = static_cast<double>(out_h);
+    if (tw > 3840.0) { th *= 3840.0 / tw; tw = 3840.0; }
+    if (th > 2160.0) { tw *= 2160.0 / th; th = 2160.0; }
+    *uw_w = std::clamp<int32_t>((static_cast<int32_t>(std::llround(tw)) + 8) & ~15, 640, 3840);
+    *uw_h = std::clamp<int32_t>((static_cast<int32_t>(std::llround(th)) + 4) & ~7, 360, 2160);
+}
+
+static bool xc2_live_res_query(int out_w, int out_h, const char* quality_key, bool /*ultrawide_auto*/) {
+    if (!g_xc2_live_res.armed || g_xc2_live_res.explicit_native_res_at_boot || g_xc2_live_res.explicit_scale_at_boot ||
+        !g_xc2_live_res.mode5_dim_writable)
+        return false;
+    if (!nxrt::nvn::render_quality_live_supported()) return false;
+    const nxrt::RenderQualityMode* rq = nxrt::render_quality_mode(quality_key);
+    if (!rq || rq->share <= 0.0) return false;
+    if (out_w < 1280 || out_h < 720 || out_w > 7680 || out_h > 4320) return false;
+    return true;
+}
+
+static bool xc2_live_res_apply(int out_w, int out_h, const char* quality_key, bool ultrawide_auto) {
+    if (!xc2_live_res_query(out_w, out_h, quality_key, ultrawide_auto)) return false;
+    const nxrt::RenderQualityMode* rq = nxrt::render_quality_mode(quality_key);
+    const double asp = static_cast<double>(out_w) / static_cast<double>(out_h);
+    const bool want_uw = ultrawide_auto && (asp > 1.85 || asp < 1.72);
+    if (want_uw) {
+        int32_t uw_w = 0, uw_h = 0;
+        xc2_compute_uw_base(out_w, out_h, &uw_w, &uw_h);
+        const int32_t tw = std::clamp<int32_t>(static_cast<int32_t>(std::llround(static_cast<double>(uw_w) * rq->share * 0.5) * 2), 640, uw_w);
+        const int32_t th = std::clamp<int32_t>(static_cast<int32_t>(std::llround(static_cast<double>(uw_h) * rq->share * 0.5) * 2), 360, uw_h);
+        std::lock_guard<std::mutex> lk(g_xc2_live_res.req_mu);
+        g_xc2_live_res.req_uw_w = uw_w;
+        g_xc2_live_res.req_uw_h = uw_h;
+        g_xc2_live_res.req_nat_w = tw;
+        g_xc2_live_res.req_nat_h = th;
+        g_xc2_live_res.req_quality_key = rq->key;
+        const bool currently_path_b = (g_xc2_live_res.nat_mode.load(std::memory_order_acquire) == 2 &&
+                                       g_xc2_live_res.phase != Xc2LiveResState::Phase::ApplyPathA &&
+                                       g_xc2_live_res.phase != Xc2LiveResState::Phase::WaitGuestRebuildForPathA);
+        if (currently_path_b) {
+            g_xc2_live_res.phase = Xc2LiveResState::Phase::ApplyPathB;
+        } else {
+            g_xc2_live_res.wait_nvn_epoch = nxrt::nvn::render_quality_applied_epoch() + 1;
+            if (!nxrt::nvn::set_render_quality_bypass_live()) return false;
+            g_xc2_live_res.phase = Xc2LiveResState::Phase::WaitNvnBypassForPathB;
+        }
+        g_xc2_live_res.has_pending.store(true, std::memory_order_release);
+        return true;
+    }
+
+    // 16:9 Path A (NVN attachment scaling): when ultrawide is turned off on a taller display (e.g. 2560x1600),
+    // fit 16:9 height to width (2560 -> 1440p, 1920 -> 1080p); on wider displays (e.g. 3440x1440), keep height.
+    int target_h = out_h;
+    if (asp < 1.72) target_h = static_cast<int>(std::llround(static_cast<double>(out_w) * 9.0 / 16.0));
+    target_h = std::clamp(target_h, 720, 2160);
+    std::lock_guard<std::mutex> lk(g_xc2_live_res.req_mu);
+    const bool guest_on_path_a = (g_xc2_live_res.nat_mode.load(std::memory_order_acquire) == 0);
+    if (guest_on_path_a && g_xc2_live_res.phase != Xc2LiveResState::Phase::WaitGuestRebuildForPathA) {
+        g_xc2_live_res.phase = Xc2LiveResState::Phase::Idle;
+        g_xc2_live_res.has_pending.store(false, std::memory_order_release);
+        g_xc2_live_res.lock_720.store(true, std::memory_order_release);
+        return nxrt::nvn::set_render_quality_live(target_h, rq->key);
+    }
+    g_xc2_live_res.req_pathA_h = target_h;
+    g_xc2_live_res.req_quality_key = rq->key;
+    if (g_xc2_live_res.phase != Xc2LiveResState::Phase::WaitGuestRebuildForPathA) {
+        g_xc2_live_res.phase = Xc2LiveResState::Phase::ApplyPathA;
+    }
+    g_xc2_live_res.has_pending.store(true, std::memory_order_release);
+    return true;
+}
+
+static void xc2_tick_live_res_on_guest() {
+    if (!g_xc2_live_res.has_pending.load(std::memory_order_acquire)) return;
+    std::lock_guard<std::mutex> lk(g_xc2_live_res.req_mu);
+    if (g_xc2_live_res.phase == Xc2LiveResState::Phase::WaitNvnBypassForPathB) {
+        if (nxrt::nvn::render_quality_applied_epoch() < g_xc2_live_res.wait_nvn_epoch) return;
+        g_xc2_live_res.phase = Xc2LiveResState::Phase::ApplyPathB;
+    }
+    if (g_xc2_live_res.phase == Xc2LiveResState::Phase::ApplyPathB) {
+        const uint64_t dim_addr = g_xc2_live_res.main_base + 0xc346ccULL;
+        bool wrote_dims = false;
+        if (nxrt::mem::is_mapped(dim_addr, 8)) {
+            MEMORY_BASIC_INFORMATION mbi{};
+            bool writable = false;
+            if (VirtualQuery(reinterpret_cast<const void*>(dim_addr), &mbi, sizeof mbi) == sizeof mbi &&
+                mbi.State == MEM_COMMIT) {
+                const DWORD prot = mbi.Protect & 0xFF;
+                writable = (prot == PAGE_READWRITE || prot == PAGE_EXECUTE_READWRITE) ||
+                           nxrt::mem::protect(dim_addr, 8, nxrt::mem::Prot::RW);
+            }
+            if (writable) {
+                const uint32_t target_dims[2] = {
+                    static_cast<uint32_t>(g_xc2_live_res.req_uw_w),
+                    static_cast<uint32_t>(g_xc2_live_res.req_uw_h),
+                };
+                std::memcpy(reinterpret_cast<void*>(dim_addr), target_dims, 8);
+                wrote_dims = true;
+            }
+        }
+        if (!wrote_dims) {
+            NXLOG_W("xc2", "live_res: cannot make docked mode 5 rodata writable at 0x%llx; aborting Path B switch",
+                    static_cast<unsigned long long>(dim_addr));
+            g_xc2_live_res.phase = Xc2LiveResState::Phase::Idle;
+            g_xc2_live_res.has_pending.store(false, std::memory_order_release);
+            return;
+        }
+        const float new_asp = static_cast<float>(g_xc2_live_res.req_uw_w) / static_cast<float>(g_xc2_live_res.req_uw_h);
+        xc2_note_cam_aspect(new_asp);
+        g_xc2_live_res.uw_aspect.store(new_asp, std::memory_order_relaxed);
+        g_xc2_live_res.uw_active.store(true, std::memory_order_relaxed);
+        g_xc2_live_res.uw_ever_active.store(true, std::memory_order_relaxed);
+        g_xc2_live_res.nat_w.store(g_xc2_live_res.req_nat_w, std::memory_order_relaxed);
+        g_xc2_live_res.nat_h.store(g_xc2_live_res.req_nat_h, std::memory_order_relaxed);
+        g_xc2_live_res.rcls.store(4, std::memory_order_relaxed);
+        g_xc2_live_res.effective_rcls.store(2, std::memory_order_relaxed);
+        g_xc2_live_res.nat_mode.store(2, std::memory_order_release);
+        g_xc2_live_res.nat_scale_gen.fetch_add(1, std::memory_order_release);
+        g_xc2_live_res.phase = Xc2LiveResState::Phase::Idle;
+        g_xc2_live_res.has_pending.store(false, std::memory_order_release);
+        NXLOG_I("xc2", "live_res: switched to engine non-16:9 %dx%d (render %dx%d, aspect %.4f, quality=%s)",
+                g_xc2_live_res.req_uw_w, g_xc2_live_res.req_uw_h,
+                g_xc2_live_res.req_nat_w, g_xc2_live_res.req_nat_h,
+                static_cast<double>(new_asp), g_xc2_live_res.req_quality_key.c_str());
+    } else if (g_xc2_live_res.phase == Xc2LiveResState::Phase::ApplyPathA) {
+        g_xc2_live_res.uw_aspect.store(16.0f / 9.0f, std::memory_order_relaxed);
+        g_xc2_live_res.uw_active.store(false, std::memory_order_relaxed);
+        g_xc2_live_res.lock_720.store(true, std::memory_order_relaxed);
+        // Explicitly force docked mode 1 (3840x2160 base, 1920x1080 DLSS output, 1280x720 render) via
+        // rcls = 1 / effective_rcls = 0 so returning to 16:9 works even when the game booted at 1440p/ultrawide.
+        g_xc2_live_res.rcls.store(1, std::memory_order_relaxed);
+        g_xc2_live_res.effective_rcls.store(0, std::memory_order_relaxed);
+        g_xc2_live_res.nat_mode.store(0, std::memory_order_release);
+        g_xc2_live_res.patha_started = std::chrono::steady_clock::now();
+        g_xc2_live_res.phase = Xc2LiveResState::Phase::WaitGuestRebuildForPathA;
+        NXLOG_I("xc2", "live_res: returning to 16:9 Path A (%dp, quality=%s), waiting for guest rt_rebuild",
+                g_xc2_live_res.req_pathA_h, g_xc2_live_res.req_quality_key.c_str());
+    }
+}
+
 static void arm_native_res(uint64_t main_base) {
     const Xc2RenderIntent ri = resolve_xc2_render_intent();
-    static uint64_t g_nat_main_base = 0;
-    g_nat_main_base = main_base;
-    static int64_t g_nat_mode = 0;
-    static int64_t g_rcls = 0;
-    g_nat_mode = ri.mode;
-    const int64_t mode = g_nat_mode;
-    g_rcls = ri.rcls;
-    const int64_t rcls = g_rcls;
-    static int32_t g_nat_w = 2560;
-    static int32_t g_nat_h = 1440;
-    g_nat_w = ri.w;
-    g_nat_h = ri.h;
+    g_xc2_live_res.main_base = main_base;
+    g_xc2_live_res.armed = true;
+    g_xc2_live_res.explicit_native_res_at_boot = (nxrt::config_get_int("xc2", "native_res", 0) > 0);
+    g_xc2_live_res.explicit_scale_at_boot = !nxrt::config_get_str("gfx", "render_scale", "").empty() ||
+                                            !nxrt::config_get_str("gfx", "output_scale", "").empty();
+    g_xc2_live_res.nat_mode.store(ri.mode, std::memory_order_relaxed);
+    g_xc2_live_res.rcls.store(ri.rcls, std::memory_order_relaxed);
+    g_xc2_live_res.nat_w.store(ri.w, std::memory_order_relaxed);
+    g_xc2_live_res.nat_h.store(ri.h, std::memory_order_relaxed);
+    g_xc2_live_res.lock_720.store(xc2_lock_render_size(), std::memory_order_relaxed);
+    if (ri.ultrawide) {
+        const float init_asp = static_cast<float>(ri.uw_base_w) / static_cast<float>(ri.uw_base_h);
+        xc2_note_cam_aspect(init_asp);
+        g_xc2_live_res.uw_aspect.store(init_asp, std::memory_order_relaxed);
+        g_xc2_live_res.uw_active.store(true, std::memory_order_relaxed);
+        g_xc2_live_res.uw_ever_active.store(true, std::memory_order_relaxed);
+    }
+
+    // Unlock docked mode 5 rodata dimension pair at main+0xc346cc (default 2560x1440) so both start-up and live
+    // non-16:9 transitions can update it cleanly.
+    const uint64_t dim_addr = main_base + 0xc346ccULL;
+    if (nxrt::mem::is_mapped(dim_addr, 8)) {
+        uint32_t cur[2] = {};
+        std::memcpy(cur, reinterpret_cast<const void*>(dim_addr), 8);
+        if (cur[0] == 2560 && cur[1] == 1440) {
+            nxrt::mem::protect(dim_addr, 8, nxrt::mem::Prot::RW);
+            g_xc2_live_res.mode5_dim_writable = true;
+        }
+    }
+    int64_t effective_rcls = ri.rcls;
+    if (ri.rcls == 1) {
+        effective_rcls = 0;
+    } else if (ri.rcls == 3 || ri.rcls == 4) {
+        effective_rcls = 2;
+        if (g_xc2_live_res.mode5_dim_writable) {
+            const uint32_t target_w = (ri.rcls == 4) ? static_cast<uint32_t>(ri.uw_base_w) : 1920u;
+            const uint32_t target_h = (ri.rcls == 4) ? static_cast<uint32_t>(ri.uw_base_h) : 1080u;
+            const uint32_t target_dims[2] = {target_w, target_h};
+            std::memcpy(reinterpret_cast<void*>(dim_addr), target_dims, 8);
+            NXLOG_I("xc2", "native_res: %spatched docked mode 5 base dimensions 2560x1440 -> %ux%u",
+                    (ri.rcls == 4) ? "ultrawide " : "", target_w, target_h);
+        }
+    }
+    g_xc2_live_res.effective_rcls.store(effective_rcls, std::memory_order_relaxed);
+
     // Always attach lightweight RT rebuild logger (logs first 8 calls or size changes) so logs confirm actual 3D resolution.
     nxrt::hook_add_entry(main_base + 0x844120, [](::Ctx* c, uint64_t, void*) -> int {
         static int last_rw = -1, last_rh = -1, last_bw = -1, last_bh = -1, count = 0;
+        const int64_t cur_mode = g_xc2_live_res.nat_mode.load(std::memory_order_acquire);
+        const int64_t cur_rcls = g_xc2_live_res.rcls.load(std::memory_order_relaxed);
+        const int32_t cur_nat_w = g_xc2_live_res.nat_w.load(std::memory_order_relaxed);
         const uint64_t rtmgr = c->x[0];
         int32_t d[4] = {};
         bool have_dims = false;
@@ -1840,27 +2072,46 @@ static void arm_native_res(uint64_t main_base) {
                     main_rt = have_dims && main_view;
                     // Clamp dynamic-resolution drops BEFORE updating viewport info or logging rt_rebuild (#55),
                     // so locked 1280x720 runs never report or publish transient 1216x684 / 960x540 rungs.
-                    static uint32_t g_pin_w = 0, g_pin_h = 0;
-                    static bool g_pin_init = false;
-                    if (!g_pin_init) {
-                        g_pin_init = true;
+                    static uint32_t g_env_pin_w = 0, g_env_pin_h = 0;
+                    static bool g_env_pin_init = false;
+                    if (!g_env_pin_init) {
+                        g_env_pin_init = true;
                         if (const char* s = std::getenv("XC2_RENDER_SIZE_PIN")) {
                             unsigned a = 0, b = 0;
-                            if (std::sscanf(s, "%ux%u", &a, &b) == 2 && a && b) { g_pin_w = a; g_pin_h = b; }
+                            if (std::sscanf(s, "%ux%u", &a, &b) == 2 && a && b) { g_env_pin_w = a; g_env_pin_h = b; }
                         }
-                        if (!g_pin_w && xc2_lock_render_size()) { g_pin_w = 1280; g_pin_h = 720; }
                     }
-                    if (main_rt && g_nat_mode == 0 && g_pin_w && d[0] > 0 && d[1] > 0 && d[0] <= 1920 && d[1] <= 1080 &&
-                        (d[0] < static_cast<int32_t>(g_pin_w) || d[1] < static_cast<int32_t>(g_pin_h))) {
-                        const uint32_t pinned[2] = {g_pin_w, g_pin_h};
+                    const uint32_t pin_w = g_env_pin_w ? g_env_pin_w : (g_xc2_live_res.lock_720.load(std::memory_order_relaxed) ? 1280u : 0u);
+                    const uint32_t pin_h = g_env_pin_h ? g_env_pin_h : (g_xc2_live_res.lock_720.load(std::memory_order_relaxed) ? 720u : 0u);
+                    if (main_rt && cur_mode == 0 && pin_w && d[0] > 0 && d[1] > 0 && d[0] <= 1920 && d[1] <= 1080 &&
+                        (d[0] < static_cast<int32_t>(pin_w) || d[1] < static_cast<int32_t>(pin_h))) {
+                        const uint32_t pinned[2] = {pin_w, pin_h};
                         std::memcpy(reinterpret_cast<void*>(view + 0x18), pinned, 8);
-                        d[0] = static_cast<int32_t>(g_pin_w);
-                        d[1] = static_cast<int32_t>(g_pin_h);
+                        d[0] = static_cast<int32_t>(pin_w);
+                        d[1] = static_cast<int32_t>(pin_h);
                     }
                     if (main_rt && d[0] > 0 && d[1] > 0) {
                         nxrt::nvn::set_game_viewport_info(static_cast<uint32_t>(d[0]), static_cast<uint32_t>(d[1]),
                                                           static_cast<uint32_t>(d[2]), static_cast<uint32_t>(d[3]),
-                                                          g_rcls > 0, g_nat_mode == 1);
+                                                          cur_rcls >= 2, cur_mode == 1);
+                    }
+                    // Complete Path B -> Path A handshake once the guest has rebuilt back to 1280x720 render / 3840x2160 base.
+                    if (main_rt && cur_mode == 0 && d[0] <= 1288 && d[1] <= 728 && d[2] == 3840 && d[3] == 2160 &&
+                        g_xc2_live_res.has_pending.load(std::memory_order_acquire)) {
+                        std::lock_guard<std::mutex> lk(g_xc2_live_res.req_mu);
+                        if (g_xc2_live_res.phase == Xc2LiveResState::Phase::WaitGuestRebuildForPathA) {
+                            // The dims seen here can be the pre-switch values for one frame (the old ones satisfy the same
+                            // test), so give the guest a moment to really finish its rebuild before arming the live
+                            // scaling. Measured 2026-12-09: arming 30 us after the request black-screened the 3D layer.
+                            const auto settle = std::chrono::steady_clock::now() - g_xc2_live_res.patha_started;
+                            if (settle < std::chrono::milliseconds(50)) return 0;
+                            nxrt::nvn::set_render_quality_live(g_xc2_live_res.req_pathA_h, g_xc2_live_res.req_quality_key.c_str());
+                            g_xc2_live_res.phase = Xc2LiveResState::Phase::Idle;
+                            g_xc2_live_res.has_pending.store(false, std::memory_order_release);
+                            NXLOG_I("xc2", "live_res: guest 16:9 rt_rebuild complete after %lld ms, armed NVN %dp (%s)",
+                                    static_cast<long long>(std::chrono::duration_cast<std::chrono::milliseconds>(settle).count()),
+                                    g_xc2_live_res.req_pathA_h, g_xc2_live_res.req_quality_key.c_str());
+                        }
                     }
                     if (d[0] != last_rw || d[1] != last_rh || d[2] != last_bw || d[3] != last_bh || count < 3) {
                         last_rw = d[0]; last_rh = d[1]; last_bw = d[2]; last_bh = d[3];
@@ -1873,9 +2124,9 @@ static void arm_native_res(uint64_t main_base) {
                 }
             }
         }
-        if (main_rt && g_nat_mode == 2 && rtmgr && nxrt::mem::is_mapped(rtmgr + 0x928, 4)) {
+        if (main_rt && cur_mode == 2 && rtmgr && nxrt::mem::is_mapped(rtmgr + 0x928, 4)) {
             const float denom = (have_dims && d[2] > 0) ? static_cast<float>(d[2]) : 3840.0f;
-            const float s = (std::min)(1.0f, static_cast<float>(g_nat_w) / denom);
+            const float s = (std::min)(1.0f, static_cast<float>(cur_nat_w) / denom);
             std::memcpy(reinterpret_cast<void*>(rtmgr + 0x928), &s, 4);
             // Switch dlss_rt+28 to XC2's direct-to-swapchain DLSS/FSR mode (0) with output = base (d[2] x d[3]),
             // so both 1:1 true native (4K/1440p/1080p) AND locked temporal upscaling (e.g. 1440p -> 4K) feed
@@ -1898,47 +2149,27 @@ static void arm_native_res(uint64_t main_base) {
         }
         return 0;
     });
-    if (rcls > 0) {
-        // XC2 3.0.1 docked mode table (c_00a6.cpp:5208-5223): 0x8d9ce0 returning 0 selects mode 1 (3840x2160),
-        // returning 1 selects mode 4 (3072x1728), and returning 2 selects mode 5 (2560x1440).
-        // For res_class=1 we return 0 (mode 1: 3840x2160); for res_class=3 (Native 1080p with full docked quality)
-        // we select mode 5 (return 2) and patch its rodata dimensions at main+0xc346cc from 2560x1440 to 1920x1080.
-        int64_t effective_rcls = rcls;
-        if (rcls == 1) {
-            effective_rcls = 0;
-        } else if (rcls == 3 || rcls == 4) {
-            effective_rcls = 2;
-            const uint32_t target_w = (rcls == 4) ? static_cast<uint32_t>(ri.uw_base_w) : 1920u;
-            const uint32_t target_h = (rcls == 4) ? static_cast<uint32_t>(ri.uw_base_h) : 1080u;
-            const uint64_t dim_addr = main_base + 0xc346ccULL;
-            if (nxrt::mem::is_mapped(dim_addr, 8)) {
-                uint32_t cur[2] = {};
-                std::memcpy(cur, reinterpret_cast<const void*>(dim_addr), 8);
-                if (cur[0] == 2560 && cur[1] == 1440) {
-                    nxrt::mem::protect(dim_addr, 8, nxrt::mem::Prot::RW);
-                    const uint32_t target_dims[2] = {target_w, target_h};
-                    std::memcpy(reinterpret_cast<void*>(dim_addr), target_dims, 8);
-                    NXLOG_I("xc2", "native_res: %spatched docked mode 5 base dimensions 2560x1440 -> %ux%u",
-                            (rcls == 4) ? "ultrawide " : "", target_w, target_h);
-                }
-            }
-        }
-        nxrt::hook_add_entry(main_base + 0x8d9ce0, [](::Ctx* c, uint64_t, void* u) -> int {
-            c->x[0] = static_cast<uint64_t>(reinterpret_cast<intptr_t>(u));
-            return 1;
-        }, reinterpret_cast<void*>(static_cast<intptr_t>(effective_rcls)));
+
+    // Always hook display resolution class (0x8d9ce0) so live 16:9 <-> non-16:9 switches tick cleanly once per frame.
+    // XC2 3.0.1 docked mode table (c_00a6.cpp:5208-5223): returning 0 selects mode 1 (3840x2160),
+    // returning 1 selects mode 4 (3072x1728), returning 2 selects mode 5 (rodata at main+0xc346cc).
+    nxrt::hook_add_entry(main_base + 0x8d9ce0, [](::Ctx* c, uint64_t, void*) -> int {
+        xc2_tick_live_res_on_guest();
+        if (g_xc2_live_res.rcls.load(std::memory_order_acquire) <= 0) return 0;
+        c->x[0] = static_cast<uint64_t>(g_xc2_live_res.effective_rcls.load(std::memory_order_relaxed));
+        return 1;
+    });
+    if (ri.rcls > 0) {
         NXLOG_I("xc2", "native_res: display res_class forced to %lld (effective %lld)",
-                static_cast<long long>(rcls), static_cast<long long>(effective_rcls));
+                static_cast<long long>(ri.rcls), static_cast<long long>(effective_rcls));
     }
-    // Per-frame hook on getHaltonJitter (0x83f660, x0 = dlss_rt). Installed for every native_res mode: the jitter
-    // the game adds is the same whether or not we are driving the render size, and #94 measured it on the
-    // default native_res = 0 path, where nothing used to be hooked at all.
-    // 1) mode 2 only: when target == base (e.g. true native 4K), keep dlss_rt+28 = 0 (direct-to-swapchain
-    //    output) even if f_710084d250 re-sets mode 1/3 on a scene or display transition.
-    // 2) always: zero the Halton(2,3) sub-pixel projection jitter when the upscaler that is actually running is
-    //    spatial, and leave it alone for TAAU / FSR / DLSS, which need it.
+
+    // Per-frame hook on getHaltonJitter (0x83f660, x0 = dlss_rt). Installed for every native_res mode:
+    // 1) mode 2 only: keep dlss_rt+28 = 0 (direct-to-swapchain output = base) even if f_710084d250 re-sets mode 1/3
+    //    on a scene or display transition.
+    // 2) always: zero Halton(2,3) sub-pixel projection jitter for spatial upscalers.
     nxrt::hook_add_entry(main_base + 0x83f660, [](::Ctx* c, uint64_t, void*) -> int {
-        if (g_nat_mode == 2) {
+        if (g_xc2_live_res.nat_mode.load(std::memory_order_acquire) == 2) {
             const uint64_t dlss_rt = c->x[0];
             if (dlss_rt && nxrt::mem::is_mapped(dlss_rt, 88)) {
                 uint64_t ctx = 0;
@@ -1950,14 +2181,16 @@ static void arm_native_res(uint64_t main_base) {
                         int32_t bw = 0, bh = 0;
                         std::memcpy(&bw, reinterpret_cast<const void*>(view + 40), 4);
                         std::memcpy(&bh, reinterpret_cast<const void*>(view + 44), 4);
-                        if (bw > 0 && bh > 0 && g_nat_w >= bw && g_nat_h >= bh) {
-                            uint32_t cur_mode = 0;
+                        if (bw > 0 && bh > 0) {
+                            uint32_t cur_mode = 0, cur_ow = 0, cur_oh = 0;
                             std::memcpy(&cur_mode, reinterpret_cast<const void*>(dlss_rt + 28), 4);
-                            if (cur_mode != 0) {
+                            std::memcpy(&cur_ow, reinterpret_cast<const void*>(dlss_rt + 48), 4);
+                            std::memcpy(&cur_oh, reinterpret_cast<const void*>(dlss_rt + 52), 4);
+                            const uint32_t ubw = static_cast<uint32_t>(bw);
+                            const uint32_t ubh = static_cast<uint32_t>(bh);
+                            if (cur_mode != 0 || cur_ow != ubw || cur_oh != ubh) {
                                 const uint32_t zero32 = 0;
                                 const uint8_t one8 = 1;
-                                const uint32_t ubw = static_cast<uint32_t>(bw);
-                                const uint32_t ubh = static_cast<uint32_t>(bh);
                                 std::memcpy(reinterpret_cast<void*>(dlss_rt + 28), &zero32, 4);
                                 std::memcpy(reinterpret_cast<void*>(dlss_rt + 48), &ubw, 4);
                                 std::memcpy(reinterpret_cast<void*>(dlss_rt + 52), &ubh, 4);
@@ -1983,142 +2216,169 @@ static void arm_native_res(uint64_t main_base) {
         }
         return 0;
     });
-    if (mode <= 0) return;
-    if (mode == 1) {
-        nxrt::hook_add_entry(main_base + 0x84d230, [](::Ctx* c, uint64_t, void*) -> int {
-            if (!rtmgr_is_main_view(c->x[0])) return 0;
-            c->x[0] = 0;
-            return 1;
-        });
-        nxrt::hook_add_entry(main_base + 0x85f090, [](::Ctx* c, uint64_t, void*) -> int {
-            if (!obj_is_main_view(g_nat_main_base, c->x[0])) return 0;
+
+    // Mode 1 / Mode 2 hooks are always registered and gate cheaply on g_xc2_live_res.nat_mode so Path A <-> Path B
+    // live transitions work without restarting.
+    nxrt::hook_add_entry(main_base + 0x84d230, [](::Ctx* c, uint64_t, void*) -> int {
+        const int64_t m = g_xc2_live_res.nat_mode.load(std::memory_order_acquire);
+        if (m <= 0 || !rtmgr_is_main_view(c->x[0])) return 0;
+        c->x[0] = (m == 1) ? 0ULL : 1ULL;
+        return 1;
+    });
+    nxrt::hook_add_entry(main_base + 0x85f090, [](::Ctx* c, uint64_t, void*) -> int {
+        const int64_t m = g_xc2_live_res.nat_mode.load(std::memory_order_acquire);
+        const uint64_t obj = c->x[0];
+        if (m <= 0) {
+            // Returning from Path B -> Path A: clear the 2-frame debounce and restore 1280/3840 (0.333334f)
+            // scale immediately so Frame N rebuilds straight to 1280x720 / 3840x2160 with zero glitch frames.
+            if (g_xc2_live_res.has_pending.load(std::memory_order_acquire) && obj &&
+                obj_is_main_view(g_xc2_live_res.main_base, obj)) {
+                bool waiting_path_a = false;
+                {
+                    std::lock_guard<std::mutex> lk(g_xc2_live_res.req_mu);
+                    waiting_path_a = (g_xc2_live_res.phase == Xc2LiveResState::Phase::WaitGuestRebuildForPathA);
+                }
+                if (waiting_path_a) {
+                    if (nxrt::mem::is_mapped(obj + 1460, 2)) {
+                        const uint16_t zero16 = 0;
+                        std::memcpy(reinterpret_cast<void*>(obj + 1460), &zero16, 2);
+                    }
+                    const float third = 1280.0f / 3840.0f;
+                    if (nxrt::mem::is_mapped(obj + 0x584, 8)) {
+                        std::memcpy(reinterpret_cast<void*>(obj + 0x584), &third, 4);
+                        std::memcpy(reinterpret_cast<void*>(obj + 0x588), &third, 4);
+                    }
+                    const uint64_t dynres = c->x[1];
+                    if (dynres && nxrt::mem::is_mapped(dynres + 0x24, 8)) {
+                        std::memcpy(reinterpret_cast<void*>(dynres + 0x24), &third, 4);
+                        std::memcpy(reinterpret_cast<void*>(dynres + 0x28), &third, 4);
+                    }
+                }
+            }
+            return 0;
+        }
+        if (!obj_is_main_view(g_xc2_live_res.main_base, obj)) return 0;
+        if (m == 1) {
             c->x[2] = 0;
             return 0;
-        });
-        nxrt::hook_add_entry(main_base + 0x85f3c0, [](::Ctx* c, uint64_t, void*) -> int {
-            if (!obj_is_main_view(g_nat_main_base, c->x[0])) return 0;
-            const uint64_t obj = c->x[0];
+        }
+        const uint64_t dynres = c->x[1];
+        const int32_t bw = static_cast<int32_t>(c->x[3]);
+        const int32_t bh = static_cast<int32_t>(c->x[4]);
+        if (!obj || bw <= 0 || bh <= 0 || !nxrt::mem::is_mapped(obj + 0x57c, 0x40)) return 0;
+        // Clear the 2-frame debounce counter [obj+1460] whenever live Path B target size changed so rt_rebuild runs immediately.
+        static uint32_t s_last_gen = 0;
+        const uint32_t cur_gen = g_xc2_live_res.nat_scale_gen.load(std::memory_order_acquire);
+        if (cur_gen != s_last_gen) {
+            s_last_gen = cur_gen;
+            if (nxrt::mem::is_mapped(obj + 1460, 2)) {
+                const uint16_t zero16 = 0;
+                std::memcpy(reinterpret_cast<void*>(obj + 1460), &zero16, 2);
+            }
+        }
+        const int32_t tw = (std::min)(bw, g_xc2_live_res.nat_w.load(std::memory_order_relaxed)) & ~1;
+        const int32_t th = (std::min)(bh, g_xc2_live_res.nat_h.load(std::memory_order_relaxed)) & ~1;
+        const float sx = static_cast<float>(tw) / static_cast<float>(bw);
+        const float sy = static_cast<float>(th) / static_cast<float>(bh);
+        const uint8_t one_b = 1;
+        const float one_f = 1.0f;
+        std::memcpy(reinterpret_cast<void*>(obj + 0x57e), &one_b, 1);
+        std::memcpy(reinterpret_cast<void*>(obj + 0x584), &sx, 4);
+        std::memcpy(reinterpret_cast<void*>(obj + 0x588), &sy, 4);
+        std::memcpy(reinterpret_cast<void*>(obj + 0x598), &one_f, 4);
+        std::memcpy(reinterpret_cast<void*>(obj + 0x59c), &one_f, 4);
+        c->x[2] = 1;
+        if (dynres && nxrt::mem::is_mapped(dynres, 0x44)) {
+            const uint32_t zero_w = 0;
+            const uint32_t preset3 = 3;
+            std::memcpy(reinterpret_cast<void*>(dynres + 0x00), &one_b, 1);
+            std::memcpy(reinterpret_cast<void*>(dynres + 0x24), &sx, 4);
+            std::memcpy(reinterpret_cast<void*>(dynres + 0x28), &sy, 4);
+            std::memcpy(reinterpret_cast<void*>(dynres + 0x38), &zero_w, 4);
+            std::memcpy(reinterpret_cast<void*>(dynres + 0x3c), &zero_w, 4);
+            std::memcpy(reinterpret_cast<void*>(dynres + 0x40), &preset3, 4);
+        }
+        return 0;
+    });
+    // Lock dynres::update (0x7b8b30) in mode 2 so heavy scenes never step [dynres+0x38] (0..4).
+    nxrt::hook_add_entry(main_base + 0x7b8b30, [](::Ctx* c, uint64_t, void*) -> int {
+        if (g_xc2_live_res.nat_mode.load(std::memory_order_acquire) != 2) return 0;
+        const uint64_t dynres = c->x[0];
+        if (dynres && nxrt::mem::is_mapped(dynres, 0x44)) {
+            const uint8_t one_b = 1;
+            const uint32_t zero_w = 0;
+            const uint32_t preset3 = 3;
+            std::memcpy(reinterpret_cast<void*>(dynres + 0x00), &one_b, 1);
+            std::memcpy(reinterpret_cast<void*>(dynres + 0x38), &zero_w, 4);
+            std::memcpy(reinterpret_cast<void*>(dynres + 0x3c), &zero_w, 4);
+            std::memcpy(reinterpret_cast<void*>(dynres + 0x40), &preset3, 4);
+        }
+        return 1;
+    });
+    // Ensure nvn_dlss::getPresetInputSize (0x8eab90) returns native_w x native_h in mode 2.
+    nxrt::hook_add_entry(main_base + 0x8eab90, [](::Ctx* c, uint64_t, void*) -> int {
+        if (g_xc2_live_res.nat_mode.load(std::memory_order_acquire) != 2) return 0;
+        const uint64_t out = c->x[1];
+        const int32_t bw = static_cast<int32_t>(c->x[3]);
+        const int32_t bh = static_cast<int32_t>(c->x[4]);
+        if (out && bw > 0 && bh > 0 && ctx_is_main_view(xc2_render_ctx(g_xc2_live_res.main_base)) && nxrt::mem::is_mapped(out, 8)) {
+            const int32_t tw = (std::min)(bw, g_xc2_live_res.nat_w.load(std::memory_order_relaxed)) & ~1;
+            const int32_t th = (std::min)(bh, g_xc2_live_res.nat_h.load(std::memory_order_relaxed)) & ~1;
+            std::memcpy(reinterpret_cast<void*>(out), &tw, 4);
+            std::memcpy(reinterpret_cast<void*>(out + 4), &th, 4);
+            return 1;
+        }
+        return 0;
+    });
+    nxrt::hook_add_entry(main_base + 0x85f3c0, [](::Ctx* c, uint64_t, void*) -> int {
+        const int64_t m = g_xc2_live_res.nat_mode.load(std::memory_order_acquire);
+        if (m <= 0) return 0;
+        const uint64_t obj = c->x[0], pw = c->x[1], ph = c->x[2];
+        if (!obj_is_main_view(g_xc2_live_res.main_base, obj)) return 0;
+        if (m == 1) {
             if (obj && nxrt::mem::is_mapped(obj + 0x58c, 8)) {
                 const float one = 1.0f;
                 std::memcpy(reinterpret_cast<void*>(obj + 0x58c), &one, 4);
                 std::memcpy(reinterpret_cast<void*>(obj + 0x590), &one, 4);
             }
             return 1;
-        });
-    } else if (mode == 2) {
-        // When native_w x native_h == base (3840x2160), f_71008442e0 sets [fb+440]=0 (render==base),
-        // causing f_710084d230 to return 0 and the tonemapper to write into t10 instead of the DLSS
-        // input RT (t54), leaving DLSS reading a black t54. Keep f_710084d230 returning 1 so the
-        // tonemapper always feeds DLSS cleanly, including at true native 4K (3840x2160).
-        nxrt::hook_add_entry(main_base + 0x84d230, [](::Ctx* c, uint64_t, void*) -> int {
-            if (!rtmgr_is_main_view(c->x[0])) return 0;
-            c->x[0] = 1;
-            return 1;
-        });
-        // Keep DLSS/FSR slot active and let 0x85f090 execute normally (including 0x85ee70 state sync and
-        // half-res scale copies at +0x5a0/+0x5a8), feeding it our locked target scale via dynres (+0x24/+0x28).
-        nxrt::hook_add_entry(main_base + 0x85f090, [](::Ctx* c, uint64_t, void*) -> int {
-            const uint64_t obj = c->x[0];
-            const uint64_t dynres = c->x[1];
-            const int32_t bw = static_cast<int32_t>(c->x[3]);
-            const int32_t bh = static_cast<int32_t>(c->x[4]);
-            if (!obj || bw <= 0 || bh <= 0 || !obj_is_main_view(g_nat_main_base, obj) || !nxrt::mem::is_mapped(obj + 0x57c, 0x40)) return 0;
-            const int32_t tw = (std::min)(bw, g_nat_w) & ~1;
-            const int32_t th = (std::min)(bh, g_nat_h) & ~1;
-            const float sx = static_cast<float>(tw) / static_cast<float>(bw);
-            const float sy = static_cast<float>(th) / static_cast<float>(bh);
-            const uint8_t one_b = 1;
-            const float one_f = 1.0f;
-            std::memcpy(reinterpret_cast<void*>(obj + 0x57e), &one_b, 1);
-            std::memcpy(reinterpret_cast<void*>(obj + 0x584), &sx, 4);
-            std::memcpy(reinterpret_cast<void*>(obj + 0x588), &sy, 4);
-            std::memcpy(reinterpret_cast<void*>(obj + 0x598), &one_f, 4);
-            std::memcpy(reinterpret_cast<void*>(obj + 0x59c), &one_f, 4);
-            c->x[2] = 1;
-            if (dynres && nxrt::mem::is_mapped(dynres, 0x44)) {
-                const uint32_t zero_w = 0;
-                const uint32_t preset3 = 3;
-                std::memcpy(reinterpret_cast<void*>(dynres + 0x00), &one_b, 1);
-                std::memcpy(reinterpret_cast<void*>(dynres + 0x24), &sx, 4);
-                std::memcpy(reinterpret_cast<void*>(dynres + 0x28), &sy, 4);
-                std::memcpy(reinterpret_cast<void*>(dynres + 0x38), &zero_w, 4);
-                std::memcpy(reinterpret_cast<void*>(dynres + 0x3c), &zero_w, 4);
-                std::memcpy(reinterpret_cast<void*>(dynres + 0x40), &preset3, 4);
+        }
+        if (pw && ph && nxrt::mem::is_mapped(pw, 4) && nxrt::mem::is_mapped(ph, 4)) {
+            int32_t bw = 0, bh = 0;
+            std::memcpy(&bw, reinterpret_cast<const void*>(pw), 4);
+            std::memcpy(&bh, reinterpret_cast<const void*>(ph), 4);
+            if (bw <= 0 || bh <= 0) return 0;
+            const int32_t tw = (std::min)(bw, g_xc2_live_res.nat_w.load(std::memory_order_relaxed)) & ~1;
+            const int32_t th = (std::min)(bh, g_xc2_live_res.nat_h.load(std::memory_order_relaxed)) & ~1;
+            std::memcpy(reinterpret_cast<void*>(pw), &tw, 4);
+            std::memcpy(reinterpret_cast<void*>(ph), &th, 4);
+            if (obj && nxrt::mem::is_mapped(obj + 0x58c, 8)) {
+                const float sx = static_cast<float>(tw) / static_cast<float>(bw);
+                const float sy = static_cast<float>(th) / static_cast<float>(bh);
+                std::memcpy(reinterpret_cast<void*>(obj + 0x58c), &sx, 4);
+                std::memcpy(reinterpret_cast<void*>(obj + 0x590), &sy, 4);
             }
-            return 0;
-        });
-        // Lock dynres::update (0x7b8b30) so heavy scenes (e.g. Gormott) never step [dynres+0x38] (0..4)
-        // or toggle U_POST ENABLE_SHARPEN/ENABLE_SAMPLE_BLOOM shader permutations mid-frame.
-        nxrt::hook_add_entry(main_base + 0x7b8b30, [](::Ctx* c, uint64_t, void*) -> int {
-            const uint64_t dynres = c->x[0];
-            if (dynres && nxrt::mem::is_mapped(dynres, 0x44)) {
-                const uint8_t one_b = 1;
-                const uint32_t zero_w = 0;
-                const uint32_t preset3 = 3;
-                std::memcpy(reinterpret_cast<void*>(dynres + 0x00), &one_b, 1);
-                std::memcpy(reinterpret_cast<void*>(dynres + 0x38), &zero_w, 4);
-                std::memcpy(reinterpret_cast<void*>(dynres + 0x3c), &zero_w, 4);
-                std::memcpy(reinterpret_cast<void*>(dynres + 0x40), &preset3, 4);
+        }
+        return 1;
+    });
+    nxrt::hook_add_inline(main_base + 0x7cfc2c, [](::Ctx* c, uint64_t, void*) {
+        if (g_xc2_live_res.nat_mode.load(std::memory_order_acquire) != 2) return;
+        // s0 was 0.5f; override to native_w / base_w (e.g. 2560/3840 = 0.6667f, or 1.0f at 1:1 native).
+        if (!ctx_is_main_view(c->x[19])) return;
+        float denom = 3840.0f;
+        if (c->x[19] && nxrt::mem::is_mapped(c->x[19] + 1504, 8)) {
+            uint64_t view = 0;
+            std::memcpy(&view, reinterpret_cast<const void*>(c->x[19] + 1504), 8);
+            if (view && nxrt::mem::is_mapped(view + 40, 8)) {
+                int32_t bdims[2] = {};
+                std::memcpy(bdims, reinterpret_cast<const void*>(view + 40), 8);
+                if (bdims[0] > 0) denom = static_cast<float>(bdims[0]);
             }
-            return 1;
-        });
-        // Ensure nvn_dlss::getPresetInputSize (0x8eab90) returns native_w x native_h even on Frame 1
-        // (when 0x844ad0 queries mode_idx=7 -> 1920x1080), so secondary RTs [x27+0x190..0x1b0] match
-        // the 2560x1440 primary RTs and preserve NVN memory-pool VkImage aliasing.
-        nxrt::hook_add_entry(main_base + 0x8eab90, [](::Ctx* c, uint64_t, void*) -> int {
-            const uint64_t out = c->x[1];
-            const int32_t bw = static_cast<int32_t>(c->x[3]);
-            const int32_t bh = static_cast<int32_t>(c->x[4]);
-            if (out && bw > 0 && bh > 0 && ctx_is_main_view(xc2_render_ctx(g_nat_main_base)) && nxrt::mem::is_mapped(out, 8)) {
-                const int32_t tw = (std::min)(bw, g_nat_w) & ~1;
-                const int32_t th = (std::min)(bh, g_nat_h) & ~1;
-                std::memcpy(reinterpret_cast<void*>(out), &tw, 4);
-                std::memcpy(reinterpret_cast<void*>(out + 4), &th, 4);
-                return 1;
-            }
-            return 0;
-        });
-        nxrt::hook_add_entry(main_base + 0x85f3c0, [](::Ctx* c, uint64_t, void*) -> int {
-            const uint64_t obj = c->x[0], pw = c->x[1], ph = c->x[2];
-            if (!obj_is_main_view(g_nat_main_base, obj)) return 0;
-            if (pw && ph && nxrt::mem::is_mapped(pw, 4) && nxrt::mem::is_mapped(ph, 4)) {
-                int32_t bw = 0, bh = 0;
-                std::memcpy(&bw, reinterpret_cast<const void*>(pw), 4);
-                std::memcpy(&bh, reinterpret_cast<const void*>(ph), 4);
-                if (bw <= 0 || bh <= 0) return 0;
-                const int32_t tw = (std::min)(bw, g_nat_w) & ~1;
-                const int32_t th = (std::min)(bh, g_nat_h) & ~1;
-                std::memcpy(reinterpret_cast<void*>(pw), &tw, 4);
-                std::memcpy(reinterpret_cast<void*>(ph), &th, 4);
-                if (obj && nxrt::mem::is_mapped(obj + 0x58c, 8)) {
-                    const float sx = static_cast<float>(tw) / static_cast<float>(bw);
-                    const float sy = static_cast<float>(th) / static_cast<float>(bh);
-                    std::memcpy(reinterpret_cast<void*>(obj + 0x58c), &sx, 4);
-                    std::memcpy(reinterpret_cast<void*>(obj + 0x590), &sy, 4);
-                }
-            }
-            return 1;
-        });
-        nxrt::hook_add_inline(main_base + 0x7cfc2c, [](::Ctx* c, uint64_t, void*) {
-            // s0 was 0.5f; override to native_w / base_w (e.g. 2560/3840 = 0.6667f, or 1.0f at 1:1 native).
-            if (!ctx_is_main_view(c->x[19])) return;
-            float denom = 3840.0f;
-            if (c->x[19] && nxrt::mem::is_mapped(c->x[19] + 1504, 8)) {
-                uint64_t view = 0;
-                std::memcpy(&view, reinterpret_cast<const void*>(c->x[19] + 1504), 8);
-                if (view && nxrt::mem::is_mapped(view + 40, 8)) {
-                    int32_t bdims[2] = {};
-                    std::memcpy(bdims, reinterpret_cast<const void*>(view + 40), 8);
-                    if (bdims[0] > 0) denom = static_cast<float>(bdims[0]);
-                }
-            }
-            c->v[0].f[0] = (std::min)(1.0f, static_cast<float>(g_nat_w) / denom);
-        });
-    }
-    // Scale & sharpen separable hexagonal DoF bokeh above 720p (#195). At rt_w > 640 (e.g. 1280x720 half-res at
-    // 1440p), XC2's default 6-tap mode leaves sparse grid gaps and native_res=2's [x8+2344] scale inflates diameter.
-    // Activating XC2's built-in 12-tap path ([x21+538]=1) halves tap step, and in mode=2 scaling DofPixel ([x21+544])
-    // by 640/rt_w restores the 720p physical bokeh size.
+        }
+        c->v[0].f[0] = (std::min)(1.0f, static_cast<float>(g_xc2_live_res.nat_w.load(std::memory_order_relaxed)) / denom);
+    });
+
+    // Scale & sharpen separable hexagonal DoF bokeh above 720p (#195). Always armed; no-op when rt_w <= 640 (Path A 720p).
     struct DofBokehSaved {
         uint64_t param_addr = 0;
         uint8_t orig_hlv = 0;
@@ -2153,7 +2413,7 @@ static void arm_native_res(uint64_t main_base) {
         const uint8_t one = 1;
         std::memcpy(reinterpret_cast<void*>(x21 + 538), &one, 1);
         float new_pixel = orig_pixel;
-        if (g_nat_mode == 2) {
+        if (g_xc2_live_res.nat_mode.load(std::memory_order_acquire) == 2) {
             new_pixel = orig_pixel * (640.0f / static_cast<float>(rt_w));
             std::memcpy(reinterpret_cast<void*>(x21 + 544), &new_pixel, 4);
         }
@@ -2171,36 +2431,42 @@ static void arm_native_res(uint64_t main_base) {
         }
         return 0;
     });
-    if (ri.from_quality) {
-        NXLOG_I("xc2", "native_res: armed mode %lld from [upscale] render_quality=%s (target %dx%d, res_class %lld)",
-                static_cast<long long>(mode), ri.quality_key, g_nat_w, g_nat_h, static_cast<long long>(rcls));
-    } else {
-        NXLOG_I("xc2", "native_res: armed mode %lld (target %dx%d)", static_cast<long long>(mode), g_nat_w, g_nat_h);
-    }
-    if (ri.ultrawide) {
-        static float g_uw_aspect = 16.0f / 9.0f;
-        g_uw_aspect = static_cast<float>(ri.uw_base_w) / static_cast<float>(ri.uw_base_h);
-        nxrt::hook_add_entry(main_base + 0xbbb0c0, [](::Ctx* c, uint64_t, void*) -> int {
-            static std::atomic<bool> logged{false};
-            const uint64_t cam = c->x[0];
-            if (cam) {
-                for (const uint64_t off : {0x80ULL, 0x78ULL}) {
-                    if (!nxrt::mem::is_mapped(cam + off, 8)) continue;
-                    uint64_t info = 0;
-                    std::memcpy(&info, reinterpret_cast<const void*>(cam + off), 8);
-                    if (!info || !nxrt::mem::is_mapped(info + 0x200, 4)) continue;
-                    float asp = 0.0f;
-                    std::memcpy(&asp, reinterpret_cast<const void*>(info + 0x200), 4);
-                    if (asp >= 1.70f && asp <= 1.85f) {
-                        std::memcpy(reinterpret_cast<void*>(info + 0x200), &g_uw_aspect, 4);
-                        if (!logged.exchange(true, std::memory_order_relaxed)) {
-                            NXLOG_I("xc2", "ultrawide: patched ScnObjCam aspect %.4f -> %.4f", asp, g_uw_aspect);
-                        }
+
+    // Always hook ScnObjCam::updateViewMatrix (0xbbb0c0) so non-16:9 camera Hor+ aspect can activate and restore to 16:9 live.
+    nxrt::hook_add_entry(main_base + 0xbbb0c0, [](::Ctx* c, uint64_t, void*) -> int {
+        if (!g_xc2_live_res.uw_ever_active.load(std::memory_order_acquire)) return 0;
+        const float want_asp = g_xc2_live_res.uw_active.load(std::memory_order_acquire)
+                                   ? g_xc2_live_res.uw_aspect.load(std::memory_order_relaxed)
+                                   : (16.0f / 9.0f);
+        static float s_last_logged_asp = 16.0f / 9.0f;
+        const uint64_t cam = c->x[0];
+        if (cam) {
+            for (const uint64_t off : {0x80ULL, 0x78ULL}) {
+                if (!nxrt::mem::is_mapped(cam + off, 8)) continue;
+                uint64_t info = 0;
+                std::memcpy(&info, reinterpret_cast<const void*>(cam + off), 8);
+                if (!info || !nxrt::mem::is_mapped(info + 0x200, 4)) continue;
+                float asp = 0.0f;
+                std::memcpy(&asp, reinterpret_cast<const void*>(info + 0x200), 4);
+                if (xc2_is_known_cam_aspect(asp) && std::fabs(asp - want_asp) > 1e-4f) {
+                    std::memcpy(reinterpret_cast<void*>(info + 0x200), &want_asp, 4);
+                    if (std::fabs(want_asp - s_last_logged_asp) > 0.005f) {
+                        s_last_logged_asp = want_asp;
+                        NXLOG_I("xc2", "ultrawide: patched ScnObjCam aspect %.4f -> %.4f", asp, want_asp);
                     }
                 }
             }
-            return 0;
-        });
+        }
+        return 0;
+    });
+
+    if (ri.mode > 0) {
+        if (ri.from_quality) {
+            NXLOG_I("xc2", "native_res: armed mode %lld from [upscale] render_quality=%s (target %dx%d, res_class %lld)",
+                    static_cast<long long>(ri.mode), ri.quality_key, ri.w, ri.h, static_cast<long long>(ri.rcls));
+        } else {
+            NXLOG_I("xc2", "native_res: armed mode %lld (target %dx%d)", static_cast<long long>(ri.mode), ri.w, ri.h);
+        }
     }
 }
 
@@ -3680,6 +3946,8 @@ int main(int argc, char **argv) {
                 xc2::prompts::tick();
             });
             nxrt::play::set_picker(xc2::nav::make_picker_callbacks());
+            nxrt::play::set_live_resolution_query(xc2_live_res_query);
+            nxrt::play::set_live_resolution_callback(xc2_live_res_apply);
         }
     }
     // Input: the hid service reads this source every 5 ms. It is live (keyboard + first gamepad, see LiveInput above)

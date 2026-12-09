@@ -690,7 +690,13 @@ void dlss_replay(gpu::Frame& f, Obj* o) {
     // is often its first use, which made it unscaled: the upscaler then wrote 1080p into a 4K post chain. Make it at the attachment
     // scale (and bring an unscaled one up), so the upscaler writes the full output size.
     if (gpu::tex_gpu_attachment(out) && gpu::tex_scale_wanted(out) != gpu::tex_scale(out))
-        gpu::tex_rescale(out, f, gpu::tex_scale_wanted(out), "the upscaler's output");
+        gpu::tex_rescale(out, f, gpu::tex_scale_wanted(out), "the upscaler's output", false);
+    // Keep scene inputs in lockstep on the first frame after a live resolution/quality switch even if an auxiliary
+    // target was not bound as a render target yet on that frame.
+    for (Texture* inp : {color, e->depth.get(), e->motion.get(), e->mask.get()}) {
+        if (inp && gpu::tex_gpu(inp) && std::fabs(gpu::tex_scale_wanted(inp) - gpu::tex_scale(inp)) >= 1e-4f)
+            gpu::tex_rescale(inp, f, gpu::tex_scale_wanted(inp), "the upscaler's input", false);
+    }
     if (extras::hdr_highlights_kept()) gpu::tex_promote_float(out, f, "the upscaler's output");   // the tone map's highlights above 1
     if (!gpu::tex_gpu(color) || !gpu::tex_gpu(out) || gpu::tex_is_depth(out)) {
         static bool told = false;

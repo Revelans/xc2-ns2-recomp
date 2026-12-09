@@ -2292,9 +2292,7 @@ void Overlay::toggle_picker() {
         s.picker_last_refresh_s = -1e9;
         s.picker_restore_relative = platform::has_window() && platform::relative_mouse();
         if (s.picker_restore_relative) platform::set_relative_mouse(false);
-        if (platform::has_window()) platform::set_text_input(true);
     } else {
-        if (platform::has_window()) platform::set_text_input(false);
         if (s.picker_restore_relative && platform::has_window()) platform::set_relative_mouse(true);
         s.picker_restore_relative = false;
         std::lock_guard<std::mutex> lk(s.mu);

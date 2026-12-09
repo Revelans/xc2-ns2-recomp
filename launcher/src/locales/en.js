@@ -395,7 +395,7 @@ export const en = {
 
     // game language
     'settings.gameLang.label': 'Game language',
-    'settings.gameLang.hint': "The language of the game's text and voices. Automatic uses your Windows display language when the game has it, else English. Applies at the next start of the game.",
+    'settings.gameLang.hint': "The language of the game's text. Automatic uses your Windows display language when the game has it, else English. Applies at the next start of the game.",
     'settings.gameLang.auto': 'Automatic (Windows language)',
     'settings.gameLang.americanEnglish': 'English (US)',
     'settings.gameLang.britishEnglish': 'English (UK)',

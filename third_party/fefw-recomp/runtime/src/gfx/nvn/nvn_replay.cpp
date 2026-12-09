@@ -1078,7 +1078,7 @@ float attach_targets(bool fix) {
         if (!tex_gpu_attachment(ts[i])) continue;
         if (fix) {
             const float want = tex_scale_wanted(ts[i]);
-            if (want != tex_scale(ts[i])) tex_rescale(ts[i], *F, want, "used as a render target");
+            if (want != tex_scale(ts[i])) tex_rescale(ts[i], *F, want, "used as a render target", false);
             if (ts[i]->is_display && extras::hdr_highlights_kept()) tex_promote_float(ts[i], *F, "the window");   // the game's highlights above 1
         }
         const float sc = tex_scale(ts[i]);
@@ -1088,7 +1088,8 @@ float attach_targets(bool fix) {
     if (lo == 0.0f) return 1.0f;
     if (lo != hi && fix) {
         for (uint32_t i = 0; i < n; ++i)
-            if (tex_gpu(ts[i]) && tex_scale(ts[i]) != lo) tex_rescale(ts[i], *F, lo, "a render target of the same pass cannot be scaled");
+            if (tex_gpu(ts[i]) && tex_scale(ts[i]) != lo)
+                tex_rescale(ts[i], *F, lo, "a render target of the same pass cannot be scaled", lo == 1.0f);
     }
     return lo;
 }
@@ -1400,9 +1401,10 @@ void set_viewports_and_scissors() {
     const float uw_pad_y = is_tall ? ((uw_base_h - uw_ui_h) * 0.5f) : 0.0f;
     const float uw_sx = uw_base_w > 0.0f ? (uw_ui_w / uw_base_w) : 1.0f;
     const float uw_sy = uw_base_h > 0.0f ? (uw_ui_h / uw_base_h) : 1.0f;
-    static bool s_logged_uw_ui = false;
-    if (center_ui && !s_logged_uw_ui) {
-        s_logged_uw_ui = true;
+    static uint32_t s_logged_uw_w = 0, s_logged_uw_h = 0;
+    if (center_ui && (gvi.base_w != s_logged_uw_w || gvi.base_h != s_logged_uw_h)) {
+        s_logged_uw_w = gvi.base_w;
+        s_logged_uw_h = gvi.base_h;
         NXLOG_I(kTag, "ultrawide: centering window-target 2D UI to 16:9 (x=%.0f y=%.0f w=%.0f h=%.0f inside %ux%u)",
                 uw_pad_x, uw_pad_y, uw_ui_w, uw_ui_h, gvi.base_w, gvi.base_h);
     }
@@ -2290,8 +2292,10 @@ void prepare_textures(const ProgLayout& pl) {
     vol3d_prepare(pl);
     // kept from call to call (render thread; never re-entered): three heap allocations a draw otherwise
     static std::vector<Texture*> need, need_storage;
+    static std::vector<std::pair<Texture*, float>> need_storage_rescale;
     need.clear();
     need_storage.clear();
+    need_storage_rescale.clear();
     g_storage_bound.clear();
     g_storage_unscale.clear();
     bool written_gfx = false;   // a draw (not a dispatch) writes a storage image, which stays unscaled
@@ -2311,19 +2315,28 @@ void prepare_textures(const ProgLayout& pl) {
             // (spirv_scale_frag_image_atomic, issue #94) also keep their scale when matched 1:1 with the pass's render target.
             // Other written images and compute bindings still go back to 1.
             bool keep = d.nvn_stage == kFragment && !d.shader->refl.bindings[d.index].written;
-            if (!keep && d.nvn_stage == kFragment && render_scale() != 1.0f) {
+            bool want_match_rescale = false;
+            if (!keep && d.nvn_stage == kFragment && (render_scale() != 1.0f || has_scaled_textures())) {
                 static std::unordered_map<const ShaderInfo*, bool> s_atomic_scaled;
                 auto it = s_atomic_scaled.find(d.shader);
                 if (it == s_atomic_scaled.end())
                     it = s_atomic_scaled.emplace(d.shader, spirv_can_scale_frag_image_atomic(d.shader->spirv)).first;
                 if (it->second) {
                     Texture* rt = S.ncolor && S.color_tex[0] ? S.color_tex[0].get() : S.depth_tex.get();
-                    if (rt && r.tex->b.width == rt->b.width && r.tex->b.height == rt->b.height && tex_scale(r.tex) == tex_scale(rt)) {
-                        keep = true;
+                    if (rt && r.tex->b.width == rt->b.width && r.tex->b.height == rt->b.height) {
+                        const float rt_sc = tex_scale(rt);
+                        if (std::fabs(tex_scale(r.tex) - rt_sc) < 1e-4f) {
+                            keep = true;
+                        } else if (std::fabs(tex_scale_wanted(r.tex) - rt_sc) < 1e-4f) {
+                            keep = true;
+                            want_match_rescale = true;
+                            need_storage_rescale.emplace_back(r.tex, rt_sc);
+                        }
                     }
                 }
             }
-            if (r.tex->cpu_dirty.load() || tex_layout(r.tex) != VK_IMAGE_LAYOUT_GENERAL || (tex_scale(r.tex) != 1.0f && !keep)) need_storage.push_back(r.tex);
+            if (r.tex->cpu_dirty.load() || tex_layout(r.tex) != VK_IMAGE_LAYOUT_GENERAL || (tex_scale(r.tex) != 1.0f && !keep) || want_match_rescale)
+                need_storage.push_back(r.tex);
             if (!keep) g_storage_unscale.push_back(r.tex);
             if (!keep && d.nvn_stage != kCompute) written_gfx = true;
             continue;
@@ -2398,7 +2411,7 @@ void prepare_textures(const ProgLayout& pl) {
     // so its render targets go back to 1 as well and the two stay texel for texel. XC2 NS2's light list: the list (RG32UI, a colour
     // target) and the registration mask (R32UI, a storage image) are rebuilt into each other (earlyz_mask) and read together; a list at
     // 2x beside a mask at 1x put every other tile's lights in the wrong place (a dot grid over the shadows).
-    if (written_gfx && render_scale() != 1.0f) {
+    if (written_gfx && (render_scale() != 1.0f || has_scaled_textures())) {
         Texture* ts[9];
         uint32_t n = 0;
         for (uint32_t i = 0; i < S.ncolor && i < 8; ++i) if (S.color_tex[i]) ts[n++] = S.color_tex[i].get();
@@ -2408,7 +2421,8 @@ void prepare_textures(const ProgLayout& pl) {
         if (any) {
             end_pass(true);
             for (uint32_t i = 0; i < n; ++i)
-                if (tex_gpu(ts[i]) && tex_scale(ts[i]) != 1.0f) tex_rescale(ts[i], *F, 1.0f, "a render target of a draw that writes an unscaled storage image");
+                if (tex_gpu(ts[i]) && tex_scale(ts[i]) != 1.0f)
+                    tex_rescale(ts[i], *F, 1.0f, "a render target of a draw that writes an unscaled storage image", true);
         }
     }
     if (need.empty() && need_storage.empty()) return;
@@ -2460,8 +2474,16 @@ void prepare_textures(const ProgLayout& pl) {
         tex_transition(t, *F, tex_sampled_layout(t));
     }
     for (Texture* t : need_storage) {
-        if (tex_scale(t) != 1.0f && std::find(g_storage_unscale.begin(), g_storage_unscale.end(), t) != g_storage_unscale.end())
-            tex_rescale(t, *F, 1.0f, "bound as a storage image");   // imageStore coordinates are not scaled (Ryujinx: ResScaleUnsupported)
+        bool rescaled_match = false;
+        for (const auto& mr : need_storage_rescale) {
+            if (mr.first == t) {
+                tex_rescale(t, *F, mr.second, "matched scaled storage image", false);
+                rescaled_match = true;
+                break;
+            }
+        }
+        if (!rescaled_match && tex_scale(t) != 1.0f && std::find(g_storage_unscale.begin(), g_storage_unscale.end(), t) != g_storage_unscale.end())
+            tex_rescale(t, *F, 1.0f, "bound as a storage image", true);   // imageStore coordinates are not scaled (Ryujinx: ResScaleUnsupported)
         if (t->is_display && extras::hdr_highlights_kept()) tex_promote_float(t, *F, "the window");
         tex_ensure_current(t, *F);
         tex_transition(t, *F, VK_IMAGE_LAYOUT_GENERAL);
@@ -3641,7 +3663,7 @@ VkDescriptorSet build_set(const ProgLayout& pl, uint32_t set, PushSet0* out_push
 // read their scales after the fragment shader's (frag_scale_count). Storage images are never scaled (tex_rescale), so images read 1.
 void support_for_draw(const ProgLayout& pl, bool compute) {
     g_draw_support = UploadAlloc();
-    if (!pl.uses_support_buffer || render_scale() == 1.0f) return;
+    if (!pl.uses_support_buffer || (render_scale() == 1.0f && !has_scaled_textures())) return;
     float sc[73];
     uint64_t dirty_lo = 0;
     uint32_t dirty_hi = 0;
@@ -6534,7 +6556,7 @@ bool try_bypass_upscaled_output_compute(const ShaderInfo& cs, const ProgLayout& 
     tex_ensure_current(src, *F);
     if (!tex_gpu_attachment(dst)) return false;
     const float dst_want = tex_scale_wanted(dst);
-    if (tex_scale(dst) != dst_want) tex_rescale(dst, *F, dst_want, "upscaler already at output size");
+    if (tex_scale(dst) != dst_want) tex_rescale(dst, *F, dst_want, "upscaler already at output size", false);
     tex_transition(src, *F, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
     tex_transition(dst, *F, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
     tex_mark_gpu_written(dst);

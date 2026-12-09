@@ -355,7 +355,7 @@ export const zh = {
 
     // 游戏语言
     'settings.gameLang.label': '游戏语言',
-    'settings.gameLang.hint': '游戏文字与语音的语言。自动会使用你的 Windows 显示语言（若游戏支持），否则英文。下次启动游戏生效。',
+    'settings.gameLang.hint': '游戏文字的语言。自动会使用你的 Windows 显示语言（若游戏支持），否则英文。下次启动游戏生效。',
     'settings.gameLang.auto': '自动（Windows 语言）',
     'settings.gameLang.americanEnglish': 'English (US)',
     'settings.gameLang.britishEnglish': 'English (UK)',

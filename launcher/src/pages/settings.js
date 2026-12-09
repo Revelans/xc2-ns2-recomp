@@ -148,7 +148,6 @@ const SECTIONS = [
         placeholder: 'settings.controls.placeholder', hint: 'settings.controls.hint' },
       { id: 'log_path', type: 'path', label: 'settings.logPath.label', sec: 'log', key: 'path', def: 'nxrt.log',
         placeholder: 'settings.logPath.placeholder', hint: 'settings.logPath.hint' },
-      // The game's own language: it follows the console's, so the value is a Switch code (zh-CN is a Windows locale
       // The game's own text language (AmericanEnglish runs as BritishEnglish). Voice is Japanese and English whatever is chosen.
       { id: 'game_lang', type: 'select', label: 'settings.gameLang.label', sec: 'system', key: 'language', def: 'auto',
         // Order is a statement, not alphabetical: Simplified first, Traditional next, then the two English entries,

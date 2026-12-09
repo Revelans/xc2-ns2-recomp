@@ -77,6 +77,20 @@ struct DlssLiveInfo {
 };
 DlssLiveInfo dlss_live_info();
 
+// Live 16:9 output resolution and render-quality override for the F1 settings menu (NVN attachment-scaling path).
+// Only supported when no explicit [gfx] render_scale / output_scale override is set.
+// Applied atomically on the render thread at the next frame boundary (after present).
+// out_h: target 16:9 output height in [720..2160] (<= 0 keeps current).
+// quality_key: [upscale] render_quality key ("native", "quality", "balanced", "performance", "ultra_performance";
+// empty/null keeps current). Returns true if accepted for live application.
+bool set_render_quality_live(int out_h, const char* quality_key);
+// Requests the NVN attachment scaler to bypass scaling (1.0x) at the next frame boundary so the game module can
+// drive native/ultrawide render targets without double-scaling. Returns true if accepted.
+bool set_render_quality_bypass_live();
+// Monotonic counter incremented on the render thread each time a live render-quality or bypass request is applied.
+uint64_t render_quality_applied_epoch();
+bool render_quality_live_supported();
+
 // Live device VRAM & pool-copy/capture allocation info (nvn_gpu_pool.cpp) for F1 status UI and periodic logging.
 struct VramLiveInfo {
     uint64_t vram_used_mb = 0;

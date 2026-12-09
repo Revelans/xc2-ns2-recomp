@@ -130,6 +130,18 @@ uint64_t note_external_pad(uint64_t buttons, int lx, int ly, int rx, int ry);
 void publish_raw_left_stick(float x, float y);
 void publish_raw_right_stick(float x, float y);
 
+// Optional game-module callback for live output resolution / ultrawide / render-quality transitions.
+// out_w, out_h: target output resolution in pixels (for "Auto", the current window pixel size);
+// quality_key: [upscale] render_quality key ("native", "quality", "balanced", "performance", "ultra_performance", "console");
+// ultrawide_auto: true when [xc2] ultrawide != "off".
+// Returns true when accepted for live application (no restart needed).
+using LiveResolutionCallback = std::function<bool(int out_w, int out_h, const char* quality_key, bool ultrawide_auto)>;
+void set_live_resolution_callback(LiveResolutionCallback cb);
+bool has_live_resolution_callback();
+// Returns true when the given (out_w, out_h, quality_key, ultrawide_auto) tuple can be applied live by the game module.
+using LiveResolutionQuery = std::function<bool(int out_w, int out_h, const char* quality_key, bool ultrawide_auto)>;
+void set_live_resolution_query(LiveResolutionQuery q);
+
 // Counters for the tests and the log.
 struct Stats {
     uint64_t frames = 0;                    // Update hook calls

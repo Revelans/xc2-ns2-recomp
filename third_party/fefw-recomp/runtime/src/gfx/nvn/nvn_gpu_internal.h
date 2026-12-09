@@ -261,6 +261,12 @@ float render_scale();                                   // [gfx] render_scale (1
 float render_scale_live();                              // active scene-side scale (1 until known)
 float output_scale_live();                              // active output-side scale (1 until known)
 uint32_t quality_output_height_live();                  // [upscale] render_quality output height (0 if unset/console)
+bool has_scaled_textures();                             // true while any live TexGpu has scale != 1.0f
+bool render_quality_live_supported_impl();
+bool set_render_quality_live_impl(int out_h, const char* quality_key);
+bool set_render_quality_bypass_live_impl();
+uint64_t render_quality_applied_epoch_impl();
+void apply_pending_render_quality();                    // render thread, at frame boundary (after present)
 // Pure helper shared by attachment_scale() and unit tests to decide the resolution scale of a target texture.
 float compute_attachment_scale(int width, int height, int target, int flags, bool compressed, int block_w, int block_h,
                                float scene, float out, int out_min, int min_w, bool quality_set, int quality_out_h);
@@ -268,9 +274,10 @@ float tex_scale(Texture* t);                            // the image size over t
 VkExtent3D tex_image_extent(Texture* t, uint32_t level = 0);   // the image's own size (tex_extent times tex_scale)
 // The scale a render target should have: its own when it was brought back to 1 for good, else the render scale when it qualifies.
 float tex_scale_wanted(Texture* t);
-// Remakes the image at scale `to`, content blitted over (a render target made unscaled, storage use, a pass mixing scales). Going to 1 is
-// for good. No render pass open.
-bool tex_rescale(Texture* t, Frame& f, float to, const char* why);
+// Remakes the image at scale `to`, content blitted over (a render target made unscaled, storage use, a pass mixing scales, or live
+// resolution changes). When `block_future` is true and `to == 1.0f`, going to 1 is for good (storage image / incompatible pass).
+// No render pass open.
+bool tex_rescale(Texture* t, Frame& f, float to, const char* why, bool block_future = false);
 // Remakes an 8-bit RGBA UNORM render target as float16 (content blitted over), so it keeps HDR highlights above 1. No render pass open.
 bool tex_promote_float(Texture* t, Frame& f, const char* why);
 // Records an upload when the texture's memory was not yet uploaded or the CPU wrote it since (and the GPU did not render it).
