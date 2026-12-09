@@ -225,6 +225,18 @@ inline bool morag_alt_model(uint32_t driver_id, bool alt_flag, std::string_view 
     return driver_id == kMoragDriverId && alt_flag && model == "pc/pc110601";
 }
 
+// PartyChangeRequest::fillFromCurrentParty always stores Pyra's equipped-blade id (1001) on Rex for both Aegis forms;
+// Mythra (1002) only exists at model-build time (when isMythraActive && getBladeSlot(1002) == 3). Resolve the visible
+// blade id for in-party matching without mutating the request's equipped-blade slots (leaving 1001 intact matches the
+// game's own outfit-change reload f_7100327570 and prevents enqueuePartyChange from dropping the Aegis slot).
+constexpr uint32_t kRexDriverId = 1;
+constexpr uint16_t kPyraBladeId = 1001;
+constexpr uint16_t kMythraBladeId = 1002;
+inline uint16_t resolve_display_blade_id(uint32_t driver_id, uint16_t blade_id, bool mythra_active) {
+    if (driver_id == kRexDriverId && blade_id == kPyraBladeId && mythra_active) return kMythraBladeId;
+    return blade_id;
+}
+
 // ---- dynamic wardrobe rows (any Blade or Driver without stock costumes) ---------------------------------------------
 // Shown in F1 > Gameplay > Wardrobe ONLY when a mod for that character is dropped into wardrobe/.
 // Each row has options: 0 = "game" (Unchanged), 1 + j = mods[j] (no Classic option since there are no stock outfits).

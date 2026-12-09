@@ -165,6 +165,15 @@ void test_morag_alt_model() {
     EXPECT_EQ(hair_up.outfit->item_id, 684);
 }
 
+void test_aegis_display_blade_id() {
+    // PartyChangeRequest always holds Pyra's equipped-blade id (1001) on Rex; resolve to Mythra (1002) only when active.
+    EXPECT_EQ(resolve_display_blade_id(kRexDriverId, kPyraBladeId, true), kMythraBladeId);
+    EXPECT_EQ(resolve_display_blade_id(kRexDriverId, kPyraBladeId, false), kPyraBladeId);
+    // Other blades on Rex and other drivers are unaffected.
+    EXPECT_EQ(resolve_display_blade_id(kRexDriverId, 1011, true), 1011);
+    EXPECT_EQ(resolve_display_blade_id(2, kPyraBladeId, true), kPyraBladeId);
+}
+
 void test_dynamic_characters_and_source_models() {
     // Stock story costumes (group 00..14, variant 01..04) resolve directly to kCharacters.
     EXPECT_EQ(stock_character_index_for_source_model("bl/bl000201"), find_character(Kind::Blade, 1002));
@@ -225,6 +234,7 @@ int main() {
     test_needs_refresh();
     test_mod_slots();
     test_morag_alt_model();
+    test_aegis_display_blade_id();
 
     if (g_failures != 0) {
         std::fprintf(stderr, "wardrobe_logic tests: %d failure(s)\n", g_failures);

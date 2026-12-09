@@ -578,6 +578,7 @@ void apply_dirty(::Ctx* c) {
         uint32_t driver = 0;
         read_guest(slot, driver);
         if (driver == 0) break;
+        const bool mythra_active = (driver == kRexDriverId) && game::is_mythra_active_on_rex(c);
         if (const int i = find_character(Kind::Driver, driver); i >= 0) {
             in_party |= 1ull << i;
         } else if (mods_ready) {
@@ -587,10 +588,11 @@ void apply_dirty(::Ctx* c) {
         for (int b = 0; b < 3; ++b) {
             uint16_t blade = 0;
             read_guest(slot + 8ull + static_cast<uint64_t>(b) * 2ull, blade);
-            if (const int i = find_character(Kind::Blade, blade); i >= 0) {
+            const uint16_t display_blade = resolve_display_blade_id(driver, blade, mythra_active);
+            if (const int i = find_character(Kind::Blade, display_blade); i >= 0) {
                 in_party |= 1ull << i;
             } else if (mods_ready) {
-                if (const int d = find_dynamic_character(Kind::Blade, blade); d >= 0)
+                if (const int d = find_dynamic_character(Kind::Blade, display_blade); d >= 0)
                     in_party |= 1ull << (kCharacterCount + static_cast<size_t>(d));
             }
         }

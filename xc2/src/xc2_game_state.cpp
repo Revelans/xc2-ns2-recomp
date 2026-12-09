@@ -108,4 +108,14 @@ GameMode query_game_mode(::Ctx* c) {
     return m;
 }
 
+bool is_mythra_active_on_rex(::Ctx* c) {
+    const uint64_t mb = main_base();
+    if (!c || !mb) return false;
+    nxrt::dispatch_call(c, mb + 0x27cb70ull);  // isMythraActive (save_data + 0x10ae7d)
+    if ((c->x[0] & 1ull) == 0) return false;
+    c->x[0] = 1002u;
+    nxrt::dispatch_call(c, mb + 0x283e90ull);  // getBladeSlot(1002) -> 3 when Mythra is equipped on Rex
+    return static_cast<int32_t>(c->x[0]) == 3;
+}
+
 }  // namespace xc2::game

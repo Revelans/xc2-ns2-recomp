@@ -71,4 +71,7 @@ struct GameMode {
 };
 GameMode query_game_mode(::Ctx* c);
 
+// True when Mythra (CHR_Bl 1002) is the currently active Aegis form on Rex (isMythraActive && getBladeSlot(1002) == 3).
+bool is_mythra_active_on_rex(::Ctx* c);
+
 }  // namespace xc2::game

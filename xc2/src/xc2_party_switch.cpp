@@ -630,15 +630,6 @@ void dismount_nia_dromarch(::Ctx* c, uint64_t scratch_drv_handle, uint32_t drive
     nxrt::dispatch_call(c, g_main_base + 0x263170ull);  // close Driver handle
 }
 
-bool is_mythra_active_on_rex(::Ctx* c) {
-    if (!c || !g_main_base) return false;
-    nxrt::dispatch_call(c, g_main_base + 0x27cb70ull);  // isMythraActive (save_data + 0x10ae7d)
-    if ((c->x[0] & 1ull) == 0) return false;
-    c->x[0] = kBladeMythraId;
-    nxrt::dispatch_call(c, g_main_base + 0x283e90ull);  // getBladeSlot(1002) -> 3 when Mythra is equipped on Rex
-    return static_cast<int32_t>(c->x[0]) == static_cast<int32_t>(kMythraBladeSlot);
-}
-
 BladeCycleInput read_blade_cycle_input(::Ctx* c, uint64_t req, bool next) {
     auto* slots = reinterpret_cast<const uint8_t*>(req);
     BladeCycleInput in{};
@@ -649,7 +640,7 @@ BladeCycleInput read_blade_cycle_input(::Ctx* c, uint64_t req, bool next) {
     read_guest(req + 264ull, in.cur_leader_id);
     in.next = next;
     if (in.driver_id == kDriverRexId) {
-        in.mythra_active = is_mythra_active_on_rex(c);
+        in.mythra_active = game::is_mythra_active_on_rex(c);
     }
     return in;
 }
@@ -666,7 +657,7 @@ LeaderSafetyInput read_leader_safety_input(::Ctx* c, uint64_t req, int active) {
     std::memcpy(in.raw_blades, slots + 8, sizeof(in.raw_blades));
     read_guest(req + 260ull, in.cur_leader_type);
     read_guest(req + 264ull, in.cur_leader_id);
-    if (find_driver_slot(in.drivers, active, kDriverRexId) >= 0 && is_mythra_active_on_rex(c)) {
+    if (find_driver_slot(in.drivers, active, kDriverRexId) >= 0 && game::is_mythra_active_on_rex(c)) {
         in.mythra_active = true;
         for (int s = 0; s < active && s < 3; ++s) {
             if (in.drivers[s] != kDriverRexId) continue;
