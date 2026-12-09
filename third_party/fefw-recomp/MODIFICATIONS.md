@@ -486,3 +486,6 @@ git log --oneline 6f1d964..HEAD -- third_party/fefw-recomp
   - `runtime/src/gfx/play/play.cpp`: `set_text_input` stays on while the navigator picker is open (`keyboard_open() || picker_open()`), in both the frame loop and `keyboard_service`; `runtime/src/gfx/overlay.cpp`: `Overlay::toggle_picker` no longer toggles SDL text input from the render thread. Without this the picker's search box showed a caret but received no `SDL_EVENT_TEXT_INPUT` (issue #211).
   - `config/keys.tsv`, `runtime/docs/CONFIG.md`: `[upscale] fsr_dll` documents the folder form.
   - `runtime/src/gfx/platform.cpp`: `set_text_input` logs each change ("text input on/off"), so a future report of a caret that types nothing names the stop and the start around it instead of needing a rebuilt diagnostic build (issue #211).
+
+- **2026-12-09 (prefer unclaimed stock shaders in `wismt_patch` best-match alignment):**
+  - `runtime/src/services/wismt_patch.cpp`: `align_spch_best_match()` now prefers an unclaimed stock shader over an already-claimed one when two stock shaders tie on extra declared symbols, keeping 1-to-1 bijection when a Switch 1 mod swaps adjacent shaders that share an identical uniform/attribute/sampler signature (e.g. morph-target face shaders).

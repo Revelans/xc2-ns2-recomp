@@ -441,13 +441,15 @@ bool align_spch_subsequence(const std::vector<std::set<std::string>>& mn, const 
 }
 
 // Fallback when a modder re-exported shaders in a different order than 3.0.1: match each mod program j to the
-// stock program k whose declared names are the tightest superset of mn[j] (fewest extra names, tie-break by
-// closest index). Refuses if any mod program has no superset in stock.
+// stock program k whose declared names are the tightest superset of mn[j] (fewest extra names, preferring an
+// unclaimed stock program so swapped shaders with identical signatures stay 1-to-1, then closest index). Refuses
+// if any mod program has no superset in stock.
 bool align_spch_best_match(const std::vector<std::set<std::string>>& mod_names,
                            const std::vector<std::set<std::string>>& stock_names,
                            std::vector<uint32_t>& slot_map, uint32_t& bad_slot, std::string& reason) {
     slot_map.clear();
     slot_map.reserve(mod_names.size());
+    std::vector<bool> used(stock_names.size(), false);
     for (size_t mod_idx = 0; mod_idx < mod_names.size(); ++mod_idx) {
         if (mod_names[mod_idx].empty()) {
             bad_slot = static_cast<uint32_t>(mod_idx);
@@ -456,7 +458,13 @@ bool align_spch_best_match(const std::vector<std::set<std::string>>& mod_names,
         }
         size_t best_stock_idx = stock_names.size();
         size_t best_extra_count = ~size_t{0};
+        bool best_used = true;
         size_t best_index_dist = ~size_t{0};
+        auto better = [&](size_t extra_count, bool is_used, size_t index_dist) {
+            if (extra_count != best_extra_count) return extra_count < best_extra_count;
+            if (is_used != best_used) return !is_used;
+            return index_dist < best_index_dist;
+        };
         for (size_t stock_idx = 0; stock_idx < stock_names.size(); ++stock_idx) {
             if (!std::includes(stock_names[stock_idx].begin(), stock_names[stock_idx].end(),
                                mod_names[mod_idx].begin(), mod_names[mod_idx].end())) {
@@ -464,10 +472,10 @@ bool align_spch_best_match(const std::vector<std::set<std::string>>& mod_names,
             }
             const size_t extra_count = stock_names[stock_idx].size() - mod_names[mod_idx].size();
             const size_t index_dist = (stock_idx >= mod_idx) ? (stock_idx - mod_idx) : (mod_idx - stock_idx);
-            if (extra_count < best_extra_count ||
-                (extra_count == best_extra_count && index_dist < best_index_dist)) {
+            if (better(extra_count, used[stock_idx], index_dist)) {
                 best_stock_idx = stock_idx;
                 best_extra_count = extra_count;
+                best_used = used[stock_idx];
                 best_index_dist = index_dist;
             }
         }
@@ -490,10 +498,10 @@ bool align_spch_best_match(const std::vector<std::set<std::string>>& mod_names,
                 if (!compatible) continue;
                 const size_t extra_count = stock_names[stock_idx].size() - matched_count;
                 const size_t index_dist = (stock_idx >= mod_idx) ? (stock_idx - mod_idx) : (mod_idx - stock_idx);
-                if (extra_count < best_extra_count ||
-                    (extra_count == best_extra_count && index_dist < best_index_dist)) {
+                if (better(extra_count, used[stock_idx], index_dist)) {
                     best_stock_idx = stock_idx;
                     best_extra_count = extra_count;
+                    best_used = used[stock_idx];
                     best_index_dist = index_dist;
                 }
             }
@@ -503,6 +511,7 @@ bool align_spch_best_match(const std::vector<std::set<std::string>>& mod_names,
             reason = "no 3.0.1 program declares all of its uniforms/attributes/samplers";
             return false;
         }
+        used[best_stock_idx] = true;
         slot_map.push_back(static_cast<uint32_t>(best_stock_idx));
     }
     return true;

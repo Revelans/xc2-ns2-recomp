@@ -372,6 +372,34 @@ void test_subsequence_disambiguates_vtex_and_samplers() {
     std::puts("  [ok] test_subsequence_disambiguates_vtex_and_samplers");
 }
 
+void test_best_match_prefers_unused_stock_shader() {
+    // Regression test for reordered shaders with identical signatures (e.g. bl110201 Bathrobe Mythra, where
+    // mod[8] and mod[9] are swapped vs stock[8]/stock[9] and stock[7]/stock[9] share identical declared symbols):
+    // mod[1] is equidistant from stock[0] (already claimed by mod[0]) and stock[2] (unused), so it must pick stock[2].
+    std::vector<std::vector<std::string>> stock = {
+        {"gSh", "U_Mate", "gMv", "vPos", "vOldPos", "s0"},
+        {"gSh", "U_Mate", "gMv", "vPos", "vOldPos", "vColor"},
+        {"gSh", "U_Mate", "gMv", "vPos", "vOldPos", "s0"},
+    };
+    std::vector<std::vector<std::string>> mod = {
+        {"gSh", "U_Mate", "vPos", "vOldPos", "s0"},
+        {"gSh", "U_Mate", "vPos", "vOldPos", "s0"},
+        {"gSh", "U_Mate", "vPos", "vOldPos", "vColor"},
+    };
+    const auto m = make_drsm_with_names(0x0fu, 3u, mod);
+    const auto s = make_drsm_with_names(0x3fu, 3u, stock);
+    WismtTransplantResult res;
+    std::string reason;
+    assert(transplant_wismt_shaders(m.data(), m.size(), s.data(), s.size(), res, &reason));
+    const auto slots = patched_spch_slots(res);
+    const uint32_t prog_sz = 0x100u;
+    assert(slots.size() == 3u);
+    assert(slots[0] == 0u * prog_sz);
+    assert(slots[1] == 2u * prog_sz);  // picks unclaimed stock[2] instead of colliding on stock[0]
+    assert(slots[2] == 1u * prog_sz);
+    std::puts("  [ok] test_best_match_prefers_unused_stock_shader");
+}
+
 void test_patch_wimdo_stream_header() {
     // Build a synthetic Switch 1 DRSM, transplant a larger Switch 2 SPCH into it, and verify
     // patch_wimdo_stream_header() synchronizes MXMD+0x24's embedded StreamHeader copy.
@@ -436,6 +464,7 @@ int main(int argc, char** argv) {
     test_subsequence_transplant();
     test_rejects_bad_subsequences();
     test_subsequence_disambiguates_vtex_and_samplers();
+    test_best_match_prefers_unused_stock_shader();
     test_patch_wimdo_stream_header();
     test_inflate_bad_adler_fails();
     if (argc == 3) {
