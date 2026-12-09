@@ -40,7 +40,7 @@ if(WIN32)
 elseif(UNIX)
     if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
         add_compile_options(-Wall -Wno-unused-parameter -Wno-missing-field-initializers -Wno-cast-function-type-mismatch
-                            -Wno-cast-function-type-strict -Wno-language-extension-token -Wno-unknown-pragmas)
+                            -Wno-cast-function-type-strict -Wno-language-extension-token -Wno-unknown-pragmas -fdeclspec)
     endif()
 endif()
 
