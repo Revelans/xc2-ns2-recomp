@@ -58,6 +58,7 @@
 
 #include "xc2ns2/xc2ns2_game.h"
 #include "xc2_modules.h"
+#include "xc2_gfx_enhance.h"
 #include "xc2_nav_overlay.h"
 #include "xc2_party_overlay.h"
 #include "xc2_party_switch.h"
@@ -268,6 +269,40 @@ static const nxrt::play::GameToggle kXc2Toggles[] = {
         "Party leader switching on",
         "即时切队已关闭（原版输入）",
         "Party leader switching off (stock input)",
+        true,
+    },
+    {
+        "draw_dist",
+        "xc2",
+        "draw_distance",
+        false,
+        "高画质视距增强（LOD / 草地 / NPC）",
+        "Extended draw distance (LOD / grass / NPCs)",
+        "开启：提高地形模型 LOD（含 360 米防远景过载上限）、程序化草地生成范围及防隐身保护下的 NPC/实体视距（[xc2] lod_dist_mult / grass_dist_mult / npc_dist_mult）。"
+        "草地堆 +8 MiB 扩容需在启动时开启才生效；写入 [xc2] draw_distance。",
+        "On: scales model LOD (with a 360 m smart cap), procedural grass draw distance, and town-safe NPC/entity pop-in thresholds ([xc2] lod_dist_mult / grass_dist_mult / npc_dist_mult). "
+        "The +8 MiB grass heap expansion applies when enabled at boot. Writes [xc2] draw_distance.",
+        "高画质视距增强已开启",
+        "Extended draw distance on",
+        "高画质视距增强已关闭（原版视距）",
+        "Extended draw distance off (stock)",
+        true,
+    },
+    {
+        "shadow_enh",
+        "xc2",
+        "shadow_enhance",
+        false,
+        "高清环境与角色阴影增强",
+        "High-res environment & character shadows",
+        "开启：提高角色独立阴影贴图分辨率至最高 4K 并强制全分辨率屏幕空间阴影（实时生效）；"
+        "环境三层级联阴影（CSM 2K/4K）需在启动时开启以预留 4K 池。写入 [xc2] shadow_enhance。",
+        "On: upgrades dedicated character shadow maps up to 4K and disables half-res screen shadow blur live; "
+        "environment CSM upgrades (2048/4096) reserve the 4K slot pool when enabled at boot. Writes [xc2] shadow_enhance.",
+        "高清阴影增强已开启",
+        "Shadow enhancements on",
+        "高清阴影增强已关闭（原版阴影）",
+        "Shadow enhancements off (stock)",
         true,
     },
 };
@@ -694,6 +729,7 @@ void LiveInput::live(nxrt::hid::InputSnapshot &out) {
         // Gated by [xc2] party_switch (F1 > Gameplay toggle) so moonjump-style LB+South cheats are not stolen.
         {
             xc2::party::sync_enabled();
+            xc2::gfx_enhance::sync_config();
             static bool party_act_init = false;
             static uint64_t party_act_prev[4] = {};
             static constexpr nxrt::play::Act kPartyActs[4] = {
@@ -4082,6 +4118,7 @@ int main(int argc, char **argv) {
     arm_frame_rate(main_base);
     arm_native_res(main_base);
     xc2::party::arm_301(main_base);
+    xc2::gfx_enhance::arm_301(main_base);
     arm_qte_ring_smooth(main_base);
     // XC2_BUMP_MENU_RESOURCE=<bytes>: raise the compiled-in MenuResource budget (HANDOVER 84, DIAGNOSTIC). The 3.0.0 content
     // needs more than the 76,800 KB this build was built with, and the 64 region budgets use only 5,440 MiB of the 10,642 MiB
