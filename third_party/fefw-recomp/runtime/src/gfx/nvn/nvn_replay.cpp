@@ -4468,7 +4468,7 @@ void set_dynamic_state(uint32_t dirty, VkPrimitiveTopology topo, bool indexed, i
         if (P.ncolor == 0 && P.depth.tex != nullptr &&
             (P.depth_fmt == VK_FORMAT_D16_UNORM || (P.depth.tex->b.format == NVN_FORMAT_DEPTH16 && P.depth_fmt == VK_FORMAT_D32_SFLOAT)) &&
             P.extent.width == P.extent.height && P.extent.width >= 256) {
-            const auto csm = nxrt::extras::pbr_lighting_live();
+            const auto csm = nxrt::extras::world_override_live();
             if (csm.csm_enable && csm.csm_normal_bias > 0.001f) {
                 const float nb = std::clamp(csm.csm_normal_bias, 0.0f, 4.0f);
                 const float res_ratio = std::clamp(1024.0f / static_cast<float>(P.extent.width), 0.25f, 1.0f);

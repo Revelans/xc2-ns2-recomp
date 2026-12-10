@@ -103,7 +103,7 @@ bool safe_write_bytes(uint64_t addr, const void* src, size_t n) {
     return true;
 }
 
-void apply_world_lod_overrides(uint64_t mb, const nxrt::extras::PbrLightingLive& cfg) {
+void apply_world_lod_overrides(uint64_t mb, const nxrt::extras::WorldOverrideLive& cfg) {
     if (!mb) return;
 
     static constexpr float kVanillaPixelRatio[4] = {0.01f, 0.007f, 0.003f, 0.001f};
@@ -2107,10 +2107,10 @@ void draw(const nxrt::gfx::HudCanvas& c) {
     const float scale = std::clamp(static_cast<float>(c.height) / 1080.f, 0.75f, 2.25f);
     draw_toast(c, scale);
     const uint64_t mb_base = g_main_base.load(std::memory_order_relaxed);
-    const auto pbr_cfg = nxrt::extras::pbr_lighting_live();
     if (mb_base) {
-        apply_world_lod_overrides(mb_base, pbr_cfg);
-        if (pbr_cfg.enabled) {
+        const auto world_cfg = nxrt::extras::world_override_live();
+        apply_world_lod_overrides(mb_base, world_cfg);
+        if (nxrt::extras::pbr_lookdev_live().enabled) {
             float v_pbr[16] = {}, vp_pbr[16] = {};
             if (safe_read_bytes(mb_base + off301::kGfInfoViewMat, v_pbr, sizeof v_pbr) &&
                 safe_read_bytes(mb_base + off301::kGfInfoViewProj, vp_pbr, sizeof vp_pbr)) {

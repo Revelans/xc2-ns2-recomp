@@ -1268,8 +1268,6 @@ layout(set = 0, binding = 15, std140) uniform CompUbo {
     vec4 csm_dist;         // x: d0, y: d1, z: d2, w: csm_valid
     vec4 csm_bias;         // x: b0, y: b1, z: b2, w: convention_flags
     vec4 toon_cfg;         // x: ramp mode (0 off, 1 finished rgb, 2 base albedo), y: strength, z: DLC table, w: day-weight override (-1 = auto)
-    vec4 hair_cfg;         // x: hair SNN enabled, y: strength, z/w: unused
-    uvec4 hair_mask[2];    // one bit per toon row: hair rows that receive the SNN filter (std140: 2 x 16 B)
     vec4 eye_cfg2;         // x: environment colour (engine ambient + local GI), y: iris refraction/limbal, z: lid + sclera
     vec4 eye_cfg3;         // x: sky reflection, y: limbal/pupil layer contrast, z: highlight level
 } ubo;
@@ -1312,45 +1310,6 @@ float toon_grad_day_w(float auto_w) {
 // keep the one closer in colour, horizontally only (the game's own performance optimisation, see the research repo's
 // hair page). Here it smooths the scene base under hair pixels before the character shading, so 4.5e's anisotropic
 // highlight stays sharp on top of a calmer base. The row list is the subset of XC2 hair material ids that no non-hair
-// material shares (checked against the 10,924-material census); Pyra's 4 and Nia's 6 are out because body/other
-// materials reuse those ids, so a row test alone cannot tell them apart.
-// One bit per toon row (0..255) in the UBO: the End page switches between the safe, main-cast and all-rows sets
-// without a shader rebuild. Row 0 is in no set: it is the world's default row, not a hair row.
-bool is_hair_row(uint row) {
-    const uint w = row >> 5u;
-    const uvec4 m = ubo.hair_mask[w >> 2u];
-    const uint wi = w & 3u;
-    const uint word = (wi == 0u) ? m.x : ((wi == 1u) ? m.y : ((wi == 2u) ? m.z : m.w));
-    return ((word >> (row & 31u)) & 1u) != 0u;
-}
-
-uint toon_row_at(ivec2 q) {
-    return uint(clamp(floor(textureLod(u_gbuf_etc, (vec2(q) + 0.5) * ubo.dims.zw, 0.0).b * 255.0 + 0.5), 0.0, 255.0));
-}
-
-vec3 hair_snn(ivec2 p, vec3 c, ivec2 hi) {
-    vec3 sum = c;
-    int n = 1;
-    for (int k = 1; k <= 3; ++k) {
-        ivec2 pl = clamp(p - ivec2(k, 0), ivec2(0), hi);
-        ivec2 pr = clamp(p + ivec2(k, 0), ivec2(0), hi);
-        const bool vl = is_hair_row(toon_row_at(pl));
-        const bool vr = is_hair_row(toon_row_at(pr));
-        if (!vl && !vr) continue;   // do not pull background or body colour into the hair base
-        vec3 a = texelFetch(u_scene, pl, 0).rgb;
-        vec3 b = texelFetch(u_scene, pr, 0).rgb;
-        if (vl && vr) {
-            float da = dot(abs(a - c), vec3(0.299, 0.587, 0.114));
-            float db = dot(abs(b - c), vec3(0.299, 0.587, 0.114));
-            sum += (da <= db) ? a : b;
-        } else {
-            sum += vl ? a : b;
-        }
-        ++n;
-    }
-    return sum / float(n);
-}
-
 float hash21(vec2 p) {
     vec3 p3 = fract(vec3(p.xyx) * 0.1031);
     p3 += dot(p3, p3.yzx + 33.33);
@@ -1547,15 +1506,6 @@ void main() {
     vec4 getc = textureLod(u_gbuf_etc, uv, 0.0);
     vec4 gnom = textureLod(u_gbuf_nom, uv, 0.0);
     float center_z = textureLod(u_lin_depth, uv, 0.0).r;
-
-    // Hair SNN base smoothing (XC3's hair filter): soften the scene base under hair pixels only.
-    if (ubo.hair_cfg.x > 0.5) {
-        uint hair_row = uint(clamp(floor(getc.b * 255.0 + 0.5), 0.0, 255.0));
-        if (is_hair_row(hair_row)) {
-            ivec2 hi_px = ivec2(max(int(ubo.dims.x) - 1, 0), max(int(ubo.dims.y) - 1, 0));
-            scene.rgb = mix(scene.rgb, hair_snn(p, scene.rgb, hi_px), clamp(ubo.hair_cfg.y, 0.0, 1.0));
-        }
-    }
 
     vec4 gi_sample = vec4(0.0, 0.0, 0.0, 1.0);
     vec4 ssr_sample = vec4(0.0);

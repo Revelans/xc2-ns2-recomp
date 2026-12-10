@@ -295,10 +295,40 @@ void hdr_resolve_levels(const HdrSettings& s, bool display_hdr, float display_pe
 }
 
 namespace {
-std::mutex g_pbr_mu;
 std::once_flag g_pbr_init_once;
-std::atomic<uint32_t> g_pbr_seq{0};
-PbrLightingLive g_pbr_live;
+
+std::mutex g_world_ovr_mu;
+std::atomic<uint32_t> g_world_ovr_seq{0};
+WorldOverrideLive g_world_override_live;
+
+std::mutex g_lookdev_mu;
+std::atomic<uint32_t> g_lookdev_seq{0};
+PbrLookDevLive g_pbr_lookdev_live;
+
+std::mutex g_pbr_dbg_mu;
+std::atomic<uint32_t> g_pbr_dbg_seq{0};
+PbrDebugLive g_pbr_debug_live;
+
+template <typename T>
+T seqlock_read(const std::atomic<uint32_t>& seq, const T& src) {
+    for (;;) {
+        const uint32_t a = seq.load(std::memory_order_acquire);
+        if (a & 1u) continue;
+        T copy = src;
+        std::atomic_thread_fence(std::memory_order_acquire);
+        if (seq.load(std::memory_order_relaxed) == a) return copy;
+    }
+}
+
+template <typename T>
+void seqlock_write(std::mutex& mu, std::atomic<uint32_t>& seq, T& dst, const T& val) {
+    std::lock_guard<std::mutex> lk(mu);
+    const uint32_t a = seq.load(std::memory_order_relaxed);
+    seq.store(a + 1, std::memory_order_relaxed);
+    std::atomic_thread_fence(std::memory_order_release);
+    dst = val;
+    seq.store(a + 2, std::memory_order_release);
+}
 
 void init_pbr_live_once() {
     const char* pbr_env = std::getenv("NXRT_PBR_FORCE_ENABLE");
@@ -309,75 +339,73 @@ void init_pbr_live_once() {
     const float force_csm_res = csm_res_env ? std::clamp(static_cast<float>(std::atof(csm_res_env)), 1.0f, 4.0f) : 0.0f;
     const char* relink_env = std::getenv("NXRT_PBR_FORCE_RELINK");
     const bool force_relink = relink_env && relink_env[0] && relink_env[0] != '0';
-    // The material-flags histogram is an End page switch, and a headless run has no End page. This turns it on for a
-    // scripted capture (tools\run\play.ps1 -Env @{NXRT_PBR_FLAGS_HIST='1'}); it only observes the G-Buffer.
+    // Scripted capture overrides (tools\run\play.ps1 -Env @{...}) for headless observation without the End page.
     const char* hist_env = std::getenv("NXRT_PBR_FLAGS_HIST");
     const bool force_hist = hist_env && hist_env[0] && hist_env[0] != '0';
-    // The debug view is normally a slider on the End page, which a headless run does not have. This picks one for a
-    // scripted capture (tools\run\play.ps1 -Env @{NXRT_PBR_DEBUG_VIEW='20'}); like the histogram it only observes.
     const char* view_env = std::getenv("NXRT_PBR_DEBUG_VIEW");
-    // The hair SNN filter is an End page switch as well; a headless A/B needs it from the environment.
-    const char* hair_env = std::getenv("NXRT_PBR_HAIR_SNN");
-    const char* hair_str_env = std::getenv("NXRT_PBR_HAIR_SNN_STR");
-    const char* hair_rows_env = std::getenv("NXRT_PBR_HAIR_SNN_ROWS");
     const char* eye_env = std::getenv("NXRT_PBR_EYE");
     const char* eye_str_env = std::getenv("NXRT_PBR_EYE_STR");
 
-    std::lock_guard<std::mutex> lk(g_pbr_mu);
-    if (pbr_env && pbr_env[0]) {
-        const std::string v = lower(pbr_env);
-        g_pbr_live.enabled = !(v == "0" || v == "false" || v == "off");
-    } else if (force_on) {
-        g_pbr_live.enabled = true;
+    {
+        std::lock_guard<std::mutex> lk(g_world_ovr_mu);
+        if (force_csm) g_world_override_live.csm_enable = true;
+        if (force_csm_res >= 1.0f) g_world_override_live.csm_res_scale = force_csm_res;
     }
-    if (force_csm) g_pbr_live.csm_enable = true;
-    if (force_csm_res >= 1.0f) g_pbr_live.csm_res_scale = force_csm_res;
-    if (force_relink) g_pbr_live.relink_mode = true;
-    if (force_hist) g_pbr_live.flags_hist = true;
-    if (view_env && view_env[0]) {
-        g_pbr_live.debug_view = std::clamp(static_cast<int>(std::atoi(view_env)), 0, 21);
+    {
+        std::lock_guard<std::mutex> lk(g_lookdev_mu);
+        if (pbr_env && pbr_env[0]) {
+            const std::string v = lower(pbr_env);
+            g_pbr_lookdev_live.enabled = !(v == "0" || v == "false" || v == "off");
+        } else if (force_on) {
+            g_pbr_lookdev_live.enabled = true;
+        }
+        if (force_relink) g_pbr_lookdev_live.relink_mode = true;
+        if (eye_env && eye_env[0]) {
+            const std::string v = lower(eye_env);
+            g_pbr_lookdev_live.eye_enable = !(v == "0" || v == "false" || v == "off");
+        }
+        if (eye_str_env && eye_str_env[0]) {
+            g_pbr_lookdev_live.eye_strength = std::clamp(static_cast<float>(std::atof(eye_str_env)), 0.0f, 1.5f);
+        }
     }
-    if (hair_env && hair_env[0]) {
-        const std::string v = lower(hair_env);
-        g_pbr_live.hair_snn_enable = !(v == "0" || v == "false" || v == "off");
-    }
-    if (hair_str_env && hair_str_env[0]) {
-        g_pbr_live.hair_snn_strength = std::clamp(static_cast<float>(std::atof(hair_str_env)), 0.0f, 1.0f);
-    }
-    if (hair_rows_env && hair_rows_env[0]) {
-        g_pbr_live.hair_snn_rows_mode = std::clamp(static_cast<int>(std::atoi(hair_rows_env)), 0, 2);
-    }
-    if (eye_env && eye_env[0]) {
-        const std::string v = lower(eye_env);
-        g_pbr_live.eye_enable = !(v == "0" || v == "false" || v == "off");
-    }
-    if (eye_str_env && eye_str_env[0]) {
-        g_pbr_live.eye_strength = std::clamp(static_cast<float>(std::atof(eye_str_env)), 0.0f, 1.5f);
+    {
+        std::lock_guard<std::mutex> lk(g_pbr_dbg_mu);
+        if (force_hist) g_pbr_debug_live.flags_hist = true;
+        if (view_env && view_env[0]) {
+            g_pbr_debug_live.debug_view = std::clamp(static_cast<int>(std::atoi(view_env)), 0, 21);
+        }
     }
 }
 }  // namespace
 
-PbrLightingLive pbr_lighting_live() {
+WorldOverrideLive world_override_live() {
     std::call_once(g_pbr_init_once, init_pbr_live_once);
-    for (;;) {
-        const uint32_t a = g_pbr_seq.load(std::memory_order_acquire);
-        if (a & 1u) continue;
-        PbrLightingLive copy = g_pbr_live;
-        std::atomic_thread_fence(std::memory_order_acquire);
-        if (g_pbr_seq.load(std::memory_order_relaxed) == a) {
-            return copy;
-        }
-    }
+    return seqlock_read(g_world_ovr_seq, g_world_override_live);
 }
 
-void set_pbr_lighting_live(const PbrLightingLive& s) {
+void set_world_override_live(const WorldOverrideLive& s) {
     std::call_once(g_pbr_init_once, init_pbr_live_once);
-    std::lock_guard<std::mutex> lk(g_pbr_mu);
-    const uint32_t a = g_pbr_seq.load(std::memory_order_relaxed);
-    g_pbr_seq.store(a + 1, std::memory_order_relaxed);
-    std::atomic_thread_fence(std::memory_order_release);
-    g_pbr_live = s;
-    g_pbr_seq.store(a + 2, std::memory_order_release);
+    seqlock_write(g_world_ovr_mu, g_world_ovr_seq, g_world_override_live, s);
+}
+
+PbrLookDevLive pbr_lookdev_live() {
+    std::call_once(g_pbr_init_once, init_pbr_live_once);
+    return seqlock_read(g_lookdev_seq, g_pbr_lookdev_live);
+}
+
+void set_pbr_lookdev_live(const PbrLookDevLive& s) {
+    std::call_once(g_pbr_init_once, init_pbr_live_once);
+    seqlock_write(g_lookdev_mu, g_lookdev_seq, g_pbr_lookdev_live, s);
+}
+
+PbrDebugLive pbr_debug_live() {
+    std::call_once(g_pbr_init_once, init_pbr_live_once);
+    return seqlock_read(g_pbr_dbg_seq, g_pbr_debug_live);
+}
+
+void set_pbr_debug_live(const PbrDebugLive& s) {
+    std::call_once(g_pbr_init_once, init_pbr_live_once);
+    seqlock_write(g_pbr_dbg_mu, g_pbr_dbg_seq, g_pbr_debug_live, s);
 }
 
 }  // namespace nxrt::extras

@@ -176,47 +176,19 @@ bool hdr_mode_native();
 void hdr_resolve_levels(const HdrSettings& s, bool display_hdr, float display_peak_nits, float display_sdr_white_nits, float* paper, float* peak);
 
 // ---- Experimental PBR & Lighting Enhancement (Phase 2) ---------------------------------------------------------------------------
-struct PbrLightingLive {
-    bool enabled = true;
-    int debug_view = 0;   // 0=Final .. 13=Clay, 14=Lights, 15=ShadowMask, 16=PtLight, 17=CSM, 18=Froxel, 19=ToonGrad, 20=EtcFlags, 21=EyeMask
-    bool gtao_enable = true;
-    float gtao_strength = 0.85f;
-    float gtao_radius = 1.2f;
-    bool contact_shadows_enable = true;
-    bool contact_shadows_full_res = true;
-    float contact_shadows_strength = 0.65f;
-    float contact_shadows_length = 0.08f;
-    float toon_protection = 0.75f;
-    float char_shadow_weight = 0.70f;
-    float char_armor_spec = 1.25f;
-    float split_x = 1.0f;
-    float sun_azimuth = 0.65f;
-    float sun_elevation = 0.70f;
-    bool ssgi_enable = true;
-    float ssgi_strength = 1.0f;
-    float ssgi_saturation = 1.15f;
-    bool temporal_denoise = true;
-    bool temporal_motion_vectors = true;
-    bool ssr_enable = true;
-    float ssr_strength = 0.85f;
-    float ssr_max_roughness = 0.55f;
-    bool auto_sun = true;
-    bool ibl_enable = true;
-    float ibl_strength = 0.85f;
-    float wetness = 0.15f;
-    bool skylight_enable = true;
-    float skylight_strength = 0.65f;
-    float shadow_contrast = 0.35f;
-    bool atmo_enable = true;
-    float atmo_strength = 0.45f;
-    float atmo_density = 0.65f;
-    float atmo_sun_halo = 0.75f;
-    float atmo_start_dist = 55.0f;
+// Decoupled into three orthogonal live structs:
+//   1) WorldOverrideLive : engine/guest overrides independent of the PBR composite (LOD, CSM, native cloud/sun smoothing).
+//   2) PbrLookDevLive    : PBR composite lighting & stylization (presets serialize only this struct).
+//   3) PbrDebugLive      : transient inspection, A/B split, and experimental overrides (never saved in look-dev presets).
+struct WorldOverrideLive {
+    // LOD & draw distances (5)
     bool lod_enable = true;
     float grass_dist_scale = 1.6f;
     float world_lod_scale = 2.0f;
     bool shadow_dist_enable = true;
     float shadow_dist_scale = 1.0f;
+
+    // Cascaded shadow maps & SunShadowMask bilateral filter (11)
     bool csm_enable = true;
     bool csm_d32_depth = true;
     bool shadow_soft_filter = true;
@@ -228,17 +200,73 @@ struct PbrLightingLive {
     float csm_char_dist = 25.0f;
     bool csm_true_sun_angle = true;
     float csm_min_sun_pitch = 18.0f;
-    bool sim_sun_arc = false;   // off by default: the simulated arc keeps moving the sun and makes A/B testing unstable; it is a switch on the End page
-    float sim_sun_azim_offset = 0.0f;
-    float sun_smooth_time = 1.2f;
+
+    // Native cloud shadows & sun direction smoothing (5)
     bool cloud_shadow_override = true;
     float cloud_shadow_speed = 0.25f;
     float cloud_shadow_strength = 0.60f;
     float cloud_shadow_scale = 1.50f;
+    float sun_smooth_time = 1.2f;
+};
+WorldOverrideLive world_override_live();
+void set_world_override_live(const WorldOverrideLive& s);
+
+struct PbrLookDevLive {
+    bool enabled = true;
+
+    // Indirect lighting, occlusion & temporal denoise (16)
+    bool gtao_enable = true;
+    float gtao_strength = 0.85f;
+    float gtao_radius = 1.2f;
+    bool contact_shadows_enable = true;
+    bool contact_shadows_full_res = true;
+    float contact_shadows_strength = 0.65f;
+    float contact_shadows_length = 0.08f;
+    bool ssgi_enable = true;
+    float ssgi_strength = 1.0f;
+    float ssgi_saturation = 1.15f;
+    float ssgi_emissive_boost = 0.85f;
+    bool ssr_enable = true;
+    float ssr_strength = 0.85f;
+    float ssr_max_roughness = 0.55f;
+    bool temporal_denoise = true;
+    bool temporal_motion_vectors = true;
+
+    // Sky IBL, point lights & moon lighting (8)
+    bool auto_sun = true;
+    bool ibl_enable = true;
+    float ibl_strength = 0.85f;
+    float wetness = 0.15f;
     bool point_light_pbr_enable = true;
     float point_light_pbr_strength = 0.85f;
     bool moon_enable = true;
     float moon_strength = 0.75f;
+
+    // Atmosphere & 3D Froxel volumetrics (15)
+    bool skylight_enable = true;
+    float skylight_strength = 0.65f;
+    float shadow_contrast = 0.35f;
+    bool atmo_enable = true;
+    float atmo_strength = 0.45f;
+    float atmo_density = 0.65f;
+    float atmo_sun_halo = 0.75f;
+    float atmo_start_dist = 55.0f;
+    float atmo_height_fog = 0.55f;
+    bool volumetric_enable = true;
+    float volumetric_strength = 0.75f;
+    float volumetric_density = 0.55f;
+    float volumetric_anisotropy = 0.72f;
+    float volumetric_pt_boost = 0.45f;
+    float volumetric_height_falloff = 0.035f;
+
+    // World surface micro-detail (5)
+    bool world_detail_enable = true;
+    float macro_variation = 0.55f;
+    float micro_normal_strength = 0.50f;
+    float delight_strength = 0.40f;
+    float crystal_refract_strength = 0.75f;
+
+    // Character & anime stylization (25)
     bool relink_mode = true;
     float relink_ao_tint = 0.65f;
     float relink_shadow_tint = 0.45f;
@@ -250,57 +278,41 @@ struct PbrLightingLive {
     float relink_metal_boost = 1.40f;
     float relink_black_lift = 0.0f;
     float relink_char_light_couple = 0.75f;
-    bool world_detail_enable = true;
-    float macro_variation = 0.55f;
-    float micro_normal_strength = 0.50f;
-    float delight_strength = 0.40f;
-    float ssgi_emissive_boost = 0.85f;
-    float atmo_height_fog = 0.55f;
-    float crystal_refract_strength = 0.75f;
-    bool volumetric_enable = true;
-    float volumetric_strength = 0.75f;
-    float volumetric_density = 0.55f;
-    float volumetric_anisotropy = 0.72f;
-    float volumetric_pt_boost = 0.45f;
-    float volumetric_height_falloff = 0.035f;
+    float toon_protection = 0.75f;
+    float char_shadow_weight = 0.70f;
+    float char_armor_spec = 1.25f;
     // Official XC2 toon gradient ramp (toon_grad.witex): multiplies character (Mat=2) shading with the game's own table.
     bool toon_grad_enable = true;
     float toon_grad_strength = 0.60f;
     bool toon_grad_dlc = false;          // sample toon_dlc_grad.witex instead (DLC Blades; the per-pixel choice is not in the G-buffer)
-    // Official placement vs the first version: the game's shader multiplies the base albedo (diffuse only), while the
-    // first implementation multiplied the finished rgb (diffuse + specular + IBL). albedo=true reproduces the official
-    // placement; day_override forces the night/day table mix so the night ramp can be judged without in-game night
-    // (< 0 = follow the engine sun weight).
-    bool toon_grad_albedo = false;
-    float toon_grad_day_override = -1.0f;
-    // Hair SNN filter (XC3's hair post blur, see the rendering-research repo's hair page): a horizontal
-    // symmetric-nearest-neighbour blur on the scene base of hair pixels, applied before the character shading so the
-    // anisotropic 4.5e highlight stays sharp on top. The shader masks it to the hair material ids that no non-hair
-    // material shares (XC2's 10,924-material census); Pyra's row 4 is deliberately out because body materials reuse it.
-    bool hair_snn_enable = false;   // archived: XC2's low-detail hair has nothing for this filter to smooth
-    float hair_snn_strength = 0.60f;
-    int hair_snn_rows_mode = 1;   // 0 = safe rows only, 1 = + main cast (Pyra 4 / Rex 6 / Mythra 122), 2 = every hair row
-    // Character eye shading (4.5d): our analytic stand-in for XC3's layered eye stack (iris/sclera/additive/highlight).
-    // 0 = off, 1 = the current look; the debug view 21 shows which pixels are recognised as eye pixels.
+    // Character eye shading (4.5d): analytic stand-in for XC3's layered eye stack (iris/sclera/additive/highlight).
     bool eye_enable = true;
     float eye_strength = 1.0f;
-    // XC3 eye-layer stand-ins (0 = the layer is off): cornea environment reflection from the SSR result,
-    // iris refraction/limbal depth, and lid shadow + shaded-sclera warmth.
     float eye_ssr_strength = 0.15f;   // environment reflection: kept low, it must not flatten the pupil/iris layers
     float eye_depth_strength = 0.60f;
     float eye_lid_strength = 0.50f;
-    // Sky reflection on top of the environment colour; the environment layer (engine ambient + local GI) is
-    // eye_ssr_strength. Both are luma-normalised against the eye albedo, so neither can clip to white.
     float eye_sky_strength = 0.20f;
-    // Eye layer contrast: deepen the limbal ring and the pupil so the stacked iris reads, and the highlight level.
     float eye_layer_strength = 0.70f;
     float eye_highlight_strength = 1.0f;
-    // Diagnostics: copy the G-Buffer Etc target back from the GPU every ~2 s and publish its histogram in
-    // pbr_diag.json. Read-only observation (one 8 MB copy every other second), no effect on the rendered frame.
-    bool flags_hist = false;
 };
-PbrLightingLive pbr_lighting_live();
-void set_pbr_lighting_live(const PbrLightingLive& s);
+PbrLookDevLive pbr_lookdev_live();
+void set_pbr_lookdev_live(const PbrLookDevLive& s);
+
+struct PbrDebugLive {
+    int debug_view = 0;   // 0=Final .. 13=Clay, 14=Lights, 15=ShadowMask, 16=PtLight, 17=CSM, 18=Froxel, 19=ToonGrad, 20=EtcFlags, 21=EyeMask
+    float split_x = 1.0f;
+    // Copy G-Buffer Etc target back from the GPU every ~2 s and publish its histogram in pbr_diag.json (read-only).
+    bool flags_hist = false;
+    // Experimental overrides (not part of standard look-dev presets)
+    bool sim_sun_arc = false;   // off by default: simulated arc keeps moving the sun and makes A/B comparisons unstable
+    float sim_sun_azim_offset = 0.0f;
+    float sun_azimuth = 0.65f;
+    float sun_elevation = 0.70f;
+    bool toon_grad_albedo = false;
+    float toon_grad_day_override = -1.0f;   // < 0 = follow engine sun weight, 0 = night, 1 = day
+};
+PbrDebugLive pbr_debug_live();
+void set_pbr_debug_live(const PbrDebugLive& s);
 void pbr_set_camera_matrices(const float view[16], const float vp[16]);
 
 struct PbrPointLight {
@@ -363,7 +375,7 @@ struct PbrDiagSnapshot {
     char capture_trigger[32] = {};
     char tonemap_hash[32] = {};
     char last_skip[64] = {};
-    // Material flags byte (Etc.a) histogram of one captured G-Buffer, refreshed while PbrLightingLive::flags_hist is on.
+    // Material flags byte (Etc.a) histogram of one captured G-Buffer, refreshed while PbrDebugLive::flags_hist is on.
     // The game's own model shaders write that byte; the composite reads its low two bits as mat_id and Etc.b as the toon row.
     bool etc_hist_valid = false;
     uint32_t etc_hist_frames = 0;

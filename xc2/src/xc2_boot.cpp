@@ -1412,7 +1412,7 @@ static bool is_seam_mpf_subtile_pool_expanded(uint64_t node) {
 
 static void apply_seam_mpf_grass_distance(uint64_t seam_all) {
     if (!seam_all) return;
-    const auto cfg = nxrt::extras::pbr_lighting_live();
+    const auto cfg = nxrt::extras::world_override_live();
     static std::mutex s_mu;
     static std::unordered_map<uint64_t, std::pair<float, float>> s_orig_dist;
     static bool s_any_modified = false;
@@ -1712,7 +1712,7 @@ static void arm_seam_grass_hook_301(uint64_t main_base) {
     //  - entry 0x7100892790 (DrMdoCtlSeamMpf::checkRead, right after f_710082a600 refreshes SEAM_MPFMAP_READ_CHECK)
     nxrt::hook_add_inline(main_base + 0x82a928ull, [](::Ctx* c, uint64_t, void*) {
         if (!c) return;
-        const auto cfg = nxrt::extras::pbr_lighting_live();
+        const auto cfg = nxrt::extras::world_override_live();
         if (!cfg.lod_enable) return;
         const float gs = std::clamp(cfg.grass_dist_scale, 0.5f, 4.0f);
         const float eff_gs = grass_effective_scale(gs);
@@ -1727,7 +1727,7 @@ static void arm_seam_grass_hook_301(uint64_t main_base) {
 
     nxrt::hook_add_entry(main_base + 0x892790ull, [](::Ctx*, uint64_t, void*) -> int {
         g_mpf_check_calls_this_frame.fetch_add(1, std::memory_order_relaxed);
-        const auto cfg = nxrt::extras::pbr_lighting_live();
+        const auto cfg = nxrt::extras::world_override_live();
         if (!cfg.lod_enable) return 0;
         const uint64_t addr = g_main_base + 0x0e8ecd0ull;
         if (!g_main_base || !nxrt::mem::is_mapped(addr, 4)) return 0;
@@ -1791,7 +1791,7 @@ static void arm_seam_grass_hook_301(uint64_t main_base) {
     // while still smoothing out the near-to-mid density transition.
     nxrt::hook_add_inline(main_base + 0x802a94ull, [](::Ctx* c, uint64_t, void*) {
         if (!c) return;
-        const auto cfg = nxrt::extras::pbr_lighting_live();
+        const auto cfg = nxrt::extras::world_override_live();
         if (!cfg.lod_enable) return;
         const float dist = c->v[14].f[0];
         if (!std::isfinite(dist) || dist < 40.0f || dist > 600.0f) return;
@@ -1869,7 +1869,7 @@ static void arm_seam_grass_hook_301(uint64_t main_base) {
 
     nxrt::hook_add_inline(main_base + 0x893d1cull, [](::Ctx* c, uint64_t, void*) {
         if (!c || !is_seam_mpf_subtile_pool_expanded(c->x[0])) return;
-        const auto cfg = nxrt::extras::pbr_lighting_live();
+        const auto cfg = nxrt::extras::world_override_live();
         if (!cfg.lod_enable) return;
         const float orig_r = c->v[3].f[0];
         if (!std::isfinite(orig_r) || orig_r < 5.0f || orig_r > 300.0f) return;
@@ -1890,7 +1890,7 @@ static void arm_seam_grass_hook_301(uint64_t main_base) {
 
     nxrt::hook_add_inline(main_base + 0x893f10ull, [](::Ctx* c, uint64_t, void*) {
         if (!c || !is_seam_mpf_subtile_pool_expanded(c->x[0])) return;
-        const auto cfg = nxrt::extras::pbr_lighting_live();
+        const auto cfg = nxrt::extras::world_override_live();
         if (!cfg.lod_enable) return;
         if (static_cast<uint32_t>(c->x[20]) < (kSeamSubtileMaxSlots - 1u)) {
             c->x[20] = 0ULL;
@@ -1898,7 +1898,7 @@ static void arm_seam_grass_hook_301(uint64_t main_base) {
     });
 
     nxrt::hook_add_entry(main_base + 0x7fedc0ull, [](::Ctx* c, uint64_t, void*) -> int {
-        if (c && c->x[0] && nxrt::extras::pbr_lighting_live().lod_enable) {
+        if (c && c->x[0] && nxrt::extras::world_override_live().lod_enable) {
             evict_empty_mpf_auto_chunks(c->x[0]);
         }
         return 0;
@@ -1911,7 +1911,7 @@ static void arm_seam_grass_hook_301(uint64_t main_base) {
 
 static void csm_scale_res(::Ctx* c, int cascade_idx) {
     if (!c) return;
-    const auto cfg = nxrt::extras::pbr_lighting_live();
+    const auto cfg = nxrt::extras::world_override_live();
     if (!cfg.csm_enable) {
         if (cascade_idx == 2 && c->x[19] && nxrt::mem::is_mapped(c->x[19] + 0x18d34ull, 4)) {
             uint32_t cur3 = 0;
@@ -1954,7 +1954,7 @@ static uint64_t g_csm_main_base = 0;
 
 static void csm_scale_dist(::Ctx* c, int cascade_idx) {
     if (!c) return;
-    const auto cfg = nxrt::extras::pbr_lighting_live();
+    const auto cfg = nxrt::extras::world_override_live();
     if (!cfg.csm_enable) return;
     const float d = c->v[0].f[0];
     if (!std::isfinite(d) || d <= 0.1f || d > 10000.0f) return;
@@ -1967,7 +1967,7 @@ static void csm_scale_dist(::Ctx* c, int cascade_idx) {
 
 static void csm_scale_bias(::Ctx* c, float floor_bias) {
     if (!c) return;
-    const auto cfg = nxrt::extras::pbr_lighting_live();
+    const auto cfg = nxrt::extras::world_override_live();
     if (!cfg.csm_enable) return;
     uint32_t bits = static_cast<uint32_t>(c->x[8]);
     float orig_bias = 0.0f;
@@ -2165,10 +2165,11 @@ static void sample_xc2_light_snapshot_301(uint64_t main_base) {
         snap.time_of_day = tod;
     }
 
-    const auto pbr_cfg = nxrt::extras::pbr_lighting_live();
-    if (pbr_cfg.sim_sun_arc && snap.has_time_of_day) {
-        const float min_pitch = pbr_cfg.csm_enable ? pbr_cfg.csm_min_sun_pitch : 12.0f;
-        compute_sim_sun_dir_301(snap.time_of_day, pbr_cfg.sim_sun_azim_offset, min_pitch, snap.sun_dir_ws);
+    const auto wcfg = nxrt::extras::world_override_live();
+    const auto dbg_cfg = nxrt::extras::pbr_debug_live();
+    if (dbg_cfg.sim_sun_arc && snap.has_time_of_day) {
+        const float min_pitch = wcfg.csm_enable ? wcfg.csm_min_sun_pitch : 12.0f;
+        compute_sim_sun_dir_301(snap.time_of_day, dbg_cfg.sim_sun_azim_offset, min_pitch, snap.sun_dir_ws);
         snap.sun_simulated = true;
     }
 
@@ -2235,7 +2236,7 @@ static void sample_xc2_light_snapshot_301(uint64_t main_base) {
                 snap.sun_dir_ws[i] = s_smooth.sun_dir_ws[i];
             }
         } else {
-            bool hard_reset = !s_smooth.initialized || (pbr_cfg.sun_smooth_time <= 0.01f) || (dt > 0.5f);
+            bool hard_reset = !s_smooth.initialized || (wcfg.sun_smooth_time <= 0.01f) || (dt > 0.5f);
             if (!hard_reset && have_cam && s_smooth.prev_have_cam) {
                 const float dx = cam_pos[0] - s_smooth.prev_cam_pos[0];
                 const float dy = cam_pos[1] - s_smooth.prev_cam_pos[1];
@@ -2254,7 +2255,7 @@ static void sample_xc2_light_snapshot_301(uint64_t main_base) {
                     s_smooth.sun_dir_ws[i] = snap.sun_dir_ws[i];
                 }
             } else {
-                float tau_w = std::clamp(pbr_cfg.sun_smooth_time, 0.05f, 4.0f);
+                float tau_w = std::clamp(wcfg.sun_smooth_time, 0.05f, 4.0f);
                 float tau_dir = (std::max)(0.25f, tau_w * 0.5f);
                 if (snap.has_time_of_day && s_smooth.prev_has_tod) {
                     float tod_delta = std::fabs(snap.time_of_day - s_smooth.prev_tod);
@@ -2601,14 +2602,15 @@ static void arm_csm_shadow_hooks_301(uint64_t main_base) {
     // DrPixlShadowCacheMan::update (0x7100845f20): override baked overhead env[892] shadow pitch with true or simulated sun elevation
     nxrt::hook_add_inline(main_base + 0x8463a8ull, [](::Ctx* c, uint64_t, void*) {
         if (!c) return;
-        const auto cfg = nxrt::extras::pbr_lighting_live();
-        if (!cfg.csm_enable || (!cfg.csm_true_sun_angle && !cfg.sim_sun_arc)) return;
+        const auto cfg = nxrt::extras::world_override_live();
+        const auto dbg = nxrt::extras::pbr_debug_live();
+        if (!cfg.csm_enable || (!cfg.csm_true_sun_angle && !dbg.sim_sun_arc)) return;
         const float orig_zenith = c->v[2].f[0];
         float sx = c->v[0].f[0];
         float sz = c->v[1].f[0];
         float sy = 0.0f;
         bool use_sim = false;
-        if (cfg.sim_sun_arc) {
+        if (dbg.sim_sun_arc) {
             const auto snap = nxrt::extras::pbr_light_snapshot();
             if (snap.valid && snap.sun_simulated) {
                 sx = -snap.sun_dir_ws[0];
@@ -2687,7 +2689,7 @@ static void arm_csm_shadow_hooks_301(uint64_t main_base) {
             }
         }
         if (!c->x[2]) return;
-        const auto cfg = nxrt::extras::pbr_lighting_live();
+        const auto cfg = nxrt::extras::world_override_live();
         if (!cfg.csm_enable) return;
         const float char_scale = std::clamp(cfg.csm_char_dist, 10.0f, 100.0f) / 100.0f;
         if (std::fabs(char_scale - 1.0f) <= 1e-4f) return;
@@ -2703,7 +2705,7 @@ static void arm_csm_shadow_hooks_301(uint64_t main_base) {
     // SunShadowMask pass (0x7100841b30): soften & slow native cloud shadow (shadowCloudSize / shadowCloudStr / shadowCloudScrollSpeed)
     nxrt::hook_add_inline(main_base + 0x8429bcull, [](::Ctx* c, uint64_t, void*) {
         if (!c) return;
-        const auto cfg = nxrt::extras::pbr_lighting_live();
+        const auto cfg = nxrt::extras::world_override_live();
         if (!cfg.cloud_shadow_override) return;
         const float orig = c->v[0].f[0];
         if (!std::isfinite(orig) || orig <= 1e-3f) return;
@@ -2712,7 +2714,7 @@ static void arm_csm_shadow_hooks_301(uint64_t main_base) {
     });
     nxrt::hook_add_inline(main_base + 0x842a64ull, [](::Ctx* c, uint64_t, void*) {
         if (!c) return;
-        const auto cfg = nxrt::extras::pbr_lighting_live();
+        const auto cfg = nxrt::extras::world_override_live();
         if (!cfg.cloud_shadow_override) return;
         const float orig = c->v[1].f[0];
         if (!std::isfinite(orig)) return;
@@ -2721,7 +2723,7 @@ static void arm_csm_shadow_hooks_301(uint64_t main_base) {
     });
     nxrt::hook_add_inline(main_base + 0x842a80ull, [](::Ctx* c, uint64_t, void*) {
         if (!c) return;
-        const auto cfg = nxrt::extras::pbr_lighting_live();
+        const auto cfg = nxrt::extras::world_override_live();
         if (!cfg.cloud_shadow_override) return;
         const float orig = c->v[0].f[0];
         if (!std::isfinite(orig)) return;
@@ -2758,7 +2760,7 @@ static void arm_csm_shadow_hooks_301(uint64_t main_base) {
     // DrPixlShadowObjDir::update (0x7100861230): live-resize character/dynamic shadow RT + focus DIRSHW_FARMAX (100m -> csm_char_dist) + bias
     nxrt::hook_add_inline(main_base + 0x861448ull, [](::Ctx* c, uint64_t, void*) {
         if (!c) return;
-        const auto cfg = nxrt::extras::pbr_lighting_live();
+        const auto cfg = nxrt::extras::world_override_live();
         const uint64_t obj = c->x[20];
         csm_maybe_resize_char_shadow_rt(c, obj, cfg.csm_enable, cfg.csm_res_scale);
         if (!cfg.csm_enable) {

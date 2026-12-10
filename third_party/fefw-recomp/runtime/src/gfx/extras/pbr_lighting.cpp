@@ -243,23 +243,11 @@ struct CompUbo {
     float csm_m2[16];
     float csm_dist[4];
     float csm_bias[4];
-    float toon_cfg[4];      // x: official toon ramp enabled, y: strength, z: DLC table, w: unused
-    float hair_cfg[4];      // x: hair SNN enabled, y: strength, z/w: unused
-    uint32_t hair_mask[8];  // one bit per toon row: hair rows that receive the SNN filter
+    float toon_cfg[4];      // x: official toon ramp enabled, y: strength, z: DLC table, w: day-weight override (-1 = auto)
     float eye_cfg2[4];      // x: environment colour, y: iris refraction/limbal depth, z: lid + sclera warmth
     float eye_cfg3[4];      // x: sky reflection on top of the environment colour
 };
-static_assert(sizeof(CompUbo) == 944);
-
-// Hair SNN row sets (toon ids = XC2 material ids from the 10,924-material census). Safe: rows that no non-hair material
-// shares. Cast: Pyra (4), Rex (6) and one of Mythra's rows (122). All: every hair row except 0, which is the world's
-// default row (including it would blur the whole scene).
-static const uint32_t kHairRowsSafe[] = {13u, 71u, 123u, 164u, 180u, 201u, 206u, 212u, 216u};
-static const uint32_t kHairRowsCast[] = {4u, 6u, 122u};
-static const uint32_t kHairRowsAll[] = {
-    1u, 2u, 3u, 4u, 6u, 7u, 10u, 13u, 22u, 71u, 75u, 119u, 122u, 123u, 152u, 163u, 164u, 179u, 180u, 181u, 201u, 206u,
-    212u, 216u, 219u, 221u, 224u, 226u, 228u, 229u, 230u, 231u, 234u, 235u, 236u, 237u, 238u, 239u, 240u, 241u, 242u,
-    244u};
+static_assert(sizeof(CompUbo) == 896);
 
 // ---- Vulkan resource management ----------------------------------------------------------------------------------------------------
 struct TrackedTex {
@@ -375,7 +363,8 @@ struct State {
 
     std::mutex diag_mu;
     PbrDiagSnapshot diag;
-    PbrLightingLive last_cfg_written;
+    PbrLookDevLive last_cfg_written;
+    PbrDebugLive last_dbg_written;
     bool has_written_cfg = false;
     std::chrono::steady_clock::time_point last_diag_write{};
     std::chrono::steady_clock::time_point last_flags_hist_req{};
@@ -426,17 +415,21 @@ std::string diag_json_path() {
 
 void maybe_write_diag_json(bool force = false) {
     State& s = st();
-    const PbrLightingLive cfg = pbr_lighting_live();
+    const PbrLookDevLive cfg = pbr_lookdev_live();
+    const PbrDebugLive dbg = pbr_debug_live();
     const auto now = std::chrono::steady_clock::now();
 
     PbrDiagSnapshot snap;
     {
         std::lock_guard<std::mutex> lk(s.diag_mu);
-        const bool cfg_changed = !s.has_written_cfg || std::memcmp(&cfg, &s.last_cfg_written, sizeof cfg) != 0;
+        const bool cfg_changed = !s.has_written_cfg ||
+                                 std::memcmp(&cfg, &s.last_cfg_written, sizeof cfg) != 0 ||
+                                 std::memcmp(&dbg, &s.last_dbg_written, sizeof dbg) != 0;
         const auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(now - s.last_diag_write).count();
         if (!force && !(cfg_changed && elapsed_ms >= 100) && elapsed_ms < 1000) return;
         s.last_diag_write = now;
         s.last_cfg_written = cfg;
+        s.last_dbg_written = dbg;
         s.has_written_cfg = true;
         snap = s.diag;
     }
@@ -587,10 +580,10 @@ void maybe_write_diag_json(bool force = false) {
         "    \"etc_a_bbox\": %s\n"
         "  }\n"
         "}\n",
-        cfg.enabled ? "true" : "false", cfg.debug_view,
+        cfg.enabled ? "true" : "false", dbg.debug_view,
         cfg.gtao_enable ? "true" : "false", cfg.gtao_strength, cfg.gtao_radius,
         cfg.contact_shadows_enable ? "true" : "false", cfg.contact_shadows_strength, cfg.contact_shadows_length,
-        cfg.toon_protection, cfg.split_x, cfg.sun_azimuth, cfg.sun_elevation,
+        cfg.toon_protection, dbg.split_x, dbg.sun_azimuth, dbg.sun_elevation,
         cfg.ssgi_enable ? "true" : "false", cfg.ssgi_strength, cfg.ssgi_saturation,
         cfg.temporal_denoise ? "true" : "false",
         cfg.ssr_enable ? "true" : "false", cfg.ssr_strength, cfg.ssr_max_roughness,
@@ -600,8 +593,8 @@ void maybe_write_diag_json(bool force = false) {
         cfg.atmo_enable ? "true" : "false", cfg.atmo_strength, cfg.atmo_density, cfg.atmo_sun_halo,
         cfg.relink_mode ? "true" : "false",
         cfg.toon_grad_enable ? "true" : "false", cfg.toon_grad_strength,
-        cfg.toon_grad_dlc ? "true" : "false", cfg.toon_grad_albedo ? "true" : "false",
-        cfg.toon_grad_day_override, cfg.flags_hist ? "true" : "false",
+        cfg.toon_grad_dlc ? "true" : "false", dbg.toon_grad_albedo ? "true" : "false",
+        dbg.toon_grad_day_override, dbg.flags_hist ? "true" : "false",
         static_cast<unsigned long long>(snap.gbuf_seen_frames),
         static_cast<unsigned long long>(snap.gbuf_captured_frames),
         static_cast<unsigned long long>(snap.tonemap_hits),
@@ -1042,7 +1035,7 @@ CameraInfo active_camera(int* out_src = nullptr) {
 }  // namespace
 
 bool pbr_lighting_wanted() {
-    return pbr_lighting_live().enabled;
+    return pbr_lookdev_live().enabled;
 }
 
 void pbr_set_toon_grad_tables(const ToonGradTables& tables) {
@@ -1325,8 +1318,8 @@ bool pbr_capture_shadow_mask(void* gfx_device, VkCommandBuffer cb,
         }
     };
 
-    const PbrLightingLive cfg = pbr_lighting_live();
-    const bool do_filter = cfg.shadow_soft_filter && cfg.shadow_soft_radius > 0.05f &&
+    const WorldOverrideLive wcfg = world_override_live();
+    const bool do_filter = wcfg.shadow_soft_filter && wcfg.shadow_soft_radius > 0.05f &&
                            s.p_shadow_filter.pipe != VK_NULL_HANDLE;
     if (!do_filter) {
         copy_or_blit_in(e->shadow_mask);
@@ -1360,7 +1353,7 @@ bool pbr_capture_shadow_mask(void* gfx_device, VkCommandBuffer cb,
     pc.dims[1] = static_cast<float>(e->h);
     pc.dims[2] = 1.0f / static_cast<float>(e->w);
     pc.dims[3] = 1.0f / static_cast<float>(e->h);
-    pc.params[0] = std::clamp(cfg.shadow_soft_radius, 0.5f, 4.0f);
+    pc.params[0] = std::clamp(wcfg.shadow_soft_radius, 0.5f, 4.0f);
     pc.params[1] = 0.015f;
     pc.params[2] = 8.0f;
     pc.params[3] = 1.0f;
@@ -1421,8 +1414,9 @@ bool pbr_csm_capture_wanted() {
         const char* v = std::getenv("NXRT_PBR_CSM_VERIFY");
         return v && v[0] == '1';
     }();
-    const PbrLightingLive cfg = pbr_lighting_live();
-    return env_verify || cfg.debug_view == 17 || cfg.debug_view == 18 || (cfg.enabled && cfg.volumetric_enable);
+    const PbrLookDevLive cfg = pbr_lookdev_live();
+    const PbrDebugLive dbg = pbr_debug_live();
+    return env_verify || dbg.debug_view == 17 || dbg.debug_view == 18 || (cfg.enabled && cfg.volumetric_enable);
 }
 
 void pbr_capture_csm_cascades(void* gfx_device, VkCommandBuffer cb,
@@ -1624,7 +1618,7 @@ void flags_hist_publish(gfx::Device& dev, TargetEntry* e) {
     maybe_write_diag_json(true);
 }
 
-void flags_hist_tick(gfx::Device& dev, VkCommandBuffer cb, TargetEntry* e, const PbrLightingLive& cfg) {
+void flags_hist_tick(gfx::Device& dev, VkCommandBuffer cb, TargetEntry* e, const PbrDebugLive& dbg) {
     if (!e || !cb) return;
     State& s = st();
 
@@ -1636,7 +1630,7 @@ void flags_hist_tick(gfx::Device& dev, VkCommandBuffer cb, TargetEntry* e, const
             flags_hist_publish(dev, e);
         }
     }
-    if (!cfg.flags_hist) return;
+    if (!dbg.flags_hist) return;
     if (e->etc_hist_armed) return;   // one copy in flight is enough
 
     const auto now = std::chrono::steady_clock::now();
@@ -1692,11 +1686,12 @@ VkImageView pbr_evaluate(void* gfx_device, VkCommandBuffer cb,
     }
     upload_toon_grad_if_ready(*dev);
 
-    const PbrLightingLive cfg = pbr_lighting_live();
+    const PbrLookDevLive cfg = pbr_lookdev_live();
+    const PbrDebugLive dbg = pbr_debug_live();
     if (!cfg.enabled) return VK_NULL_HANDLE;
 
     // Debug observation only: copy the Etc target back now and then so the flags byte can be counted for real.
-    flags_hist_tick(*dev, cb, e, cfg);
+    flags_hist_tick(*dev, cb, e, dbg);
 
     OutEntry* oe = get_or_create_out_entry(*dev, scene_extent.width, scene_extent.height);
     if (!oe) {
@@ -1715,11 +1710,11 @@ VkImageView pbr_evaluate(void* gfx_device, VkCommandBuffer cb,
     const uint32_t curr_idx = e->hist_idx & 1u;
     const uint32_t prev_idx = 1u - curr_idx;
 
-    const bool need_ssgi_pass = (cfg.debug_view == 0 && (cfg.gtao_enable || cfg.ssgi_enable)) ||
-                                cfg.debug_view == 6 || cfg.debug_view == 9;
-    const bool do_ssgi_bounce = (cfg.debug_view == 0 && cfg.ssgi_enable) || cfg.debug_view == 9;
-    const bool need_cs = (cfg.debug_view == 0 && cfg.contact_shadows_enable) || cfg.debug_view == 7;
-    const bool need_ssr = (cfg.debug_view == 0 && cfg.ssr_enable) || cfg.debug_view == 10;
+    const bool need_ssgi_pass = (dbg.debug_view == 0 && (cfg.gtao_enable || cfg.ssgi_enable)) ||
+                                dbg.debug_view == 6 || dbg.debug_view == 9;
+    const bool do_ssgi_bounce = (dbg.debug_view == 0 && cfg.ssgi_enable) || dbg.debug_view == 9;
+    const bool need_cs = (dbg.debug_view == 0 && cfg.contact_shadows_enable) || dbg.debug_view == 7;
+    const bool need_ssr = (dbg.debug_view == 0 && cfg.ssr_enable) || dbg.debug_view == 10;
 
     const PbrLightSnapshot ls = pbr_light_snapshot();
     CompUbo ubo = {};
@@ -1751,8 +1746,8 @@ VkImageView pbr_evaluate(void* gfx_device, VkCommandBuffer cb,
         ubo.inv_v_row2[2] = 1.0f;
         ubo.inv_v_row0[3] = 0.0f;
     }
-    const double ce = std::cos(cfg.sun_elevation), se = std::sin(cfg.sun_elevation);
-    const double ca = std::cos(cfg.sun_azimuth), sa = std::sin(cfg.sun_azimuth);
+    const double ce = std::cos(dbg.sun_elevation), se = std::sin(dbg.sun_elevation);
+    const double ca = std::cos(dbg.sun_azimuth), sa = std::sin(dbg.sun_azimuth);
     ubo.manual_sun_ws[0] = static_cast<float>(ce * ca);
     ubo.manual_sun_ws[1] = static_cast<float>(se);
     ubo.manual_sun_ws[2] = static_cast<float>(ce * sa);
@@ -1788,8 +1783,8 @@ VkImageView pbr_evaluate(void* gfx_device, VkCommandBuffer cb,
     ubo.cfg0[0] = std::clamp(cfg.gtao_strength, 0.0f, 2.0f);
     ubo.cfg0[1] = std::clamp(cfg.contact_shadows_strength, 0.0f, 1.0f);
     ubo.cfg0[2] = std::clamp(cfg.toon_protection, 0.0f, 1.0f);
-    ubo.cfg0[3] = std::clamp(cfg.split_x, 0.0f, 1.0f);
-    ubo.cfg1[0] = static_cast<float>(std::clamp(cfg.debug_view, 0, 21));
+    ubo.cfg0[3] = std::clamp(dbg.split_x, 0.0f, 1.0f);
+    ubo.cfg1[0] = static_cast<float>(std::clamp(dbg.debug_view, 0, 21));
     ubo.cfg1[1] = cfg.gtao_enable ? 1.0f : 0.0f;
     ubo.cfg1[2] = cfg.contact_shadows_enable ? 1.0f : 0.0f;
     ubo.cfg1[3] = cfg.ssgi_enable ? 1.0f : 0.0f;
@@ -1837,7 +1832,7 @@ VkImageView pbr_evaluate(void* gfx_device, VkCommandBuffer cb,
     ubo.cfg11[0] = (wd_on && cfg.atmo_enable) ? std::clamp(cfg.atmo_height_fog, 0.0f, 2.0f) : 0.0f;
     ubo.cfg11[1] = wd_on ? std::clamp(cfg.crystal_refract_strength, 0.0f, 1.5f) : 0.0f;
     const PbrCsmSnapshot csms = pbr_csm_snapshot();
-    const bool do_froxel = (cfg.volumetric_enable && (cfg.debug_view == 0 || cfg.debug_view == 18)) || cfg.debug_view == 18;
+    const bool do_froxel = (cfg.volumetric_enable && (dbg.debug_view == 0 || dbg.debug_view == 18)) || dbg.debug_view == 18;
     const bool froxel_ready = do_froxel && cam.valid;
     ubo.cfg11[2] = cfg.volumetric_enable ? std::clamp(cfg.volumetric_strength, 0.0f, 2.0f) : 0.0f;
     ubo.cfg11[3] = froxel_ready ? 1.0f : 0.0f;
@@ -1856,14 +1851,10 @@ VkImageView pbr_evaluate(void* gfx_device, VkCommandBuffer cb,
     ubo.csm_bias[2] = csms.bias[2];
     ubo.csm_bias[3] = 0.0f;
     // x: 1 = multiply the finished rgb (first version), 2 = multiply the base albedo (the game's own placement)
-    ubo.toon_cfg[0] = (s.toon_grad_valid && cfg.toon_grad_enable) ? (cfg.toon_grad_albedo ? 2.0f : 1.0f) : 0.0f;
+    ubo.toon_cfg[0] = (s.toon_grad_valid && cfg.toon_grad_enable) ? (dbg.toon_grad_albedo ? 2.0f : 1.0f) : 0.0f;
     ubo.toon_cfg[1] = std::clamp(cfg.toon_grad_strength, 0.0f, 1.0f);
     ubo.toon_cfg[2] = cfg.toon_grad_dlc ? 1.0f : 0.0f;
-    ubo.toon_cfg[3] = std::clamp(cfg.toon_grad_day_override, -1.0f, 1.0f);
-    ubo.hair_cfg[0] = cfg.hair_snn_enable ? 1.0f : 0.0f;
-    ubo.hair_cfg[1] = std::clamp(cfg.hair_snn_strength, 0.0f, 1.0f);
-    ubo.hair_cfg[2] = 0.0f;
-    ubo.hair_cfg[3] = 0.0f;
+    ubo.toon_cfg[3] = std::clamp(dbg.toon_grad_day_override, -1.0f, 1.0f);
     ubo.eye_cfg2[0] = std::clamp(cfg.eye_ssr_strength, 0.0f, 2.0f);
     ubo.eye_cfg2[1] = std::clamp(cfg.eye_depth_strength, 0.0f, 2.0f);
     ubo.eye_cfg2[2] = std::clamp(cfg.eye_lid_strength, 0.0f, 2.0f);
@@ -1872,16 +1863,6 @@ VkImageView pbr_evaluate(void* gfx_device, VkCommandBuffer cb,
     ubo.eye_cfg3[1] = std::clamp(cfg.eye_layer_strength, 0.0f, 2.0f);
     ubo.eye_cfg3[2] = std::clamp(cfg.eye_highlight_strength, 0.0f, 2.0f);
     ubo.eye_cfg3[3] = 0.0f;
-    for (int i = 0; i < 8; ++i) ubo.hair_mask[i] = 0u;
-    {
-        const int hair_mode = std::clamp(cfg.hair_snn_rows_mode, 0, 2);
-        const auto add_rows = [&ubo](const uint32_t* rows, size_t n) {
-            for (size_t i = 0; i < n; ++i) ubo.hair_mask[rows[i] >> 5u] |= (1u << (rows[i] & 31u));
-        };
-        add_rows(kHairRowsSafe, sizeof(kHairRowsSafe) / sizeof(kHairRowsSafe[0]));
-        if (hair_mode >= 1) add_rows(kHairRowsCast, sizeof(kHairRowsCast) / sizeof(kHairRowsCast[0]));
-        if (hair_mode >= 2) add_rows(kHairRowsAll, sizeof(kHairRowsAll) / sizeof(kHairRowsAll[0]));
-    }
 
     if (cam.valid && csms.valid && ubo.inv_v_trans[3] > 0.5f) {
         static bool s_logged_csm_proj = false;
