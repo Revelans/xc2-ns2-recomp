@@ -1267,7 +1267,7 @@ bool Overlay::wants_cursor() const {
     return blocks_game() || pbr_panel_open();
 }
 bool Overlay::wants_text_input() const {
-    return impl_->kb_poll() || (pbr_panel_open() && wants_keyboard());
+    return impl_->kb_poll() || picker_open() || (pbr_panel_open() && wants_keyboard());
 }
 void Overlay::set_pbr_panel_open(bool v) {
     if (!impl_) return;
