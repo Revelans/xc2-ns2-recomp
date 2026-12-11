@@ -142,6 +142,20 @@ Emulator layouts (`atmosphere/contents/0100E95004038000/...`, `contents/0100E950
 
 ---
 
+## 5. Wardrobe (Live Outfit & Drop-In Costume Mod Slots)
+
+In addition to `mods/` (which replaces stock assets in place), XC2 NS2 Recomp includes a live **Wardrobe** under **F1 → Gameplay → Wardrobe** (`[xc2] wardrobe` in `nxrt.ini`, default `false`):
+
+- **Purely visual & instant:** Switch any stock Driver or Blade between `Unchanged`, `Classic`, story outfits (including Master Driver Rex), and DLC/item outfits live in the field without equipping items or writing to your save. *(Note: the list includes late-game party members and story/DLC outfits — only enable if you are okay with spoilers and early unlocks.)*
+- **Zero-config `wardrobe/` drop-in folder:** Create a `wardrobe/` folder next to `mods/` and drop unmodified Switch 1 or Switch 2 costume mod folders directly into `wardrobe/<Folder Name>/` (arbitrary subfolder nesting is tolerated). At boot, the runtime:
+  - Allocates a non-colliding virtual costume slot so stock outfits and `mods/` replacements remain untouched.
+  - Automatically transplants 3.0.1 shaders into Switch 1 `.wismt` files, syncs the sibling `.wimdo` stream header (`MXMD+0x24`), and repairs `.arc` SAR1 entries as needed.
+  - Appends `<Folder Name>` as a selectable outfit in **F1 → Gameplay → Wardrobe** (up to 64 total options per character).
+- **Any Blade or Driver supported:** By default, F1 only lists the 14 characters that have in-game outfits. Dropping a costume mod for any other Blade or Driver (Rare, NG+ Torna, DLC Blades, Vandham, etc.) into `wardrobe/` automatically appends a new row for that character at the bottom of the Wardrobe list.
+- **Coexistence with `mods/`:** Standard `mods/` replacements continue to work independently and also receive automatic Switch 1 `.wismt` shader + `.wimdo` stream-header upgrades.
+
+---
+
 <a id="中文"></a>
 
 # 模组与金手指指南（人类 & AI Agent 通用）
@@ -243,3 +257,17 @@ Emulator layouts (`atmosphere/contents/0100E95004038000/...`, `contents/0100E950
 - **配置键（`nxrt.ini`）**：`[fs] mods`（`NXRT_FS_MODS`）、`[mods] order`（靠前优先）、`[mods] disabled`、`[mods] pending_rebuild`（未重编代码补丁前暂缓生效）。
 - **无独立 `ResourceSizeTable`**：3.0.1 归档大小直接存于 `bf2.arh` 每条 24 字节记录中，松散文件大小由运行时合成 RomFS 表自动计算。
 - **本地 CLI 工具（`tools/mods/`）**：`asset_index.py`（输出仅存本机忽略目录 `work/mods/`）、`mod_check.py`、`ard_pack.py`、`exefs_patch.py`，详见 [`tools/mods/README.md`](../tools/mods/README.md)。
+
+---
+
+## 5. 衣橱（实时换装与 `wardrobe/` 服装槽位）
+
+除直接覆盖原版资源的 `mods/` 目录外，在 **F1 → 游戏玩法 → 衣橱**（`nxrt.ini` 中的 `[xc2] wardrobe`，默认关闭）中可实时切换角色外观：
+
+- **纯外观、实时生效**：无需装备饰品或辅助核心、也不写入存档，即可在大地图上实时切换全部原版御刃者/异刃的「经典造型」、剧情服装（含天之圣杯御刃者莱克斯）与 DLC 服装。*（注意：列表包含后期队员与剧情/DLC 服装，仅在可接受剧透和提前解锁时开启。）*
+- **零配置 `wardrobe/` 目录**：在 `mods/` 同级新建 `wardrobe/`，直接把 Switch 1 或 Switch 2 服装模组文件夹放进 `wardrobe/<文件夹名>/`（兼容任意多层嵌套）。启动时运行时会自动：
+  - 分配互不冲突的虚拟服装槽位，不影响原版服装与 `mods/` 的替换逻辑；
+  - 自动为 Switch 1 `.wismt` 移植 3.0.1 着色器、同步 `.wimdo` 流表头（`MXMD+0x24`）并修补 `.arc` SAR1 索引；
+  - 将 `<文件夹名>` 作为独立选项添加到 **F1 → 游戏玩法 → 衣橱**（每名角色最多支持 64 个选项）。
+- **全异刃 / 全御刃者支持**：默认只显示有原版换装的 14 名角色；当你往 `wardrobe/` 放入其他异刃或御刃者（稀有/二周目/DLC 异刃等）的服装模组时，F1 衣橱底部会自动为其追加对应行。
+- **与 `mods/` 共存**：原有 `mods/` 原位替换完全不受影响，且同样享有 Switch 1 `.wismt` 着色器与 `.wimdo` 流表头自动升级。

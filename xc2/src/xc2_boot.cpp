@@ -61,9 +61,11 @@
 
 #include "xc2ns2/xc2ns2_game.h"
 #include "xc2_modules.h"
+#include "xc2_gfx_enhance.h"
 #include "xc2_nav_overlay.h"
 #include "xc2_party_overlay.h"
 #include "xc2_party_switch.h"
+#include "xc2_wardrobe.h"
 #include "xc2_prompts.h"
 #include "xc2_toon_grad.h"
 #include "voice/xc2_voice_overlay.h"
@@ -274,6 +276,44 @@ static const nxrt::play::GameToggle kXc2Toggles[] = {
         "Party leader switching off (stock input)",
         true,
     },
+    {
+        "wardrobe",
+        "xc2",
+        "wardrobe",
+        false,
+        "衣橱",
+        "Wardrobe",
+        "开启：在下方为每位御刃者与异刃选择服装，在大地图上立即生效（战斗或过场动画中则在结束后生效）。"
+        "纯外观：不会装备或卸下任何物品，也不写入存档。注意：列表包含后期队员与剧情/DLC 服装，仅在可接受剧透和提前解锁时开启。"
+        "关闭：服装重新由游戏决定（饰品、辅助核心、「新造型」选项）。写入 [xc2] wardrobe，实时生效。",
+        "On: pick each Driver's and Blade's outfit in the rows below; it shows in the field right away (after the "
+        "battle or cutscene if one is running). Purely visual: nothing is equipped or removed and the save is not "
+        "written. Note: lists late-game party members and story/DLC outfits - only enable if you are okay with "
+        "spoilers and early unlocks. Off: outfits follow the game again (accessories, Aux Cores, the New Style "
+        "option). Writes [xc2] wardrobe; applies live.",
+        "衣橱已开启",
+        "Wardrobe on",
+        "衣橱已关闭（服装由游戏决定）",
+        "Wardrobe off (outfits follow the game)",
+        true,
+    },
+    {
+        "draw_dist",
+        "xc2",
+        "draw_distance",
+        false,
+        "高画质视距增强（LOD / NPC）",
+        "Extended draw distance (LOD / NPCs)",
+        "开启：提高地形模型与道具的 LOD 距离（含 360 米防远景过载上限），并提高 NPC/人群/实体的生成与消失距离（[xc2] lod_dist_mult / npc_dist_mult）。"
+        "防隐身保护下城镇 NPC 带池保护；写入 [xc2] draw_distance，实时生效。",
+        "On: scales model and prop LOD distances (with a 360 m smart cap) and the NPC / crowd / entity spawn and despawn distances ([xc2] lod_dist_mult / npc_dist_mult). "
+        "Town NPC pools are guarded; writes [xc2] draw_distance, applies live.",
+        "高画质视距增强已开启",
+        "Extended draw distance on",
+        "高画质视距增强已关闭（原版视距）",
+        "Extended draw distance off (stock)",
+        true,
+    },
 };
 
 static const nxrt::play::GameDefaults& xc2_play_defaults() {
@@ -288,6 +328,7 @@ static const nxrt::play::GameDefaults& xc2_play_defaults() {
         g.change_count = static_cast<unsigned>(sizeof kXc2Changes / sizeof kXc2Changes[0]);
         g.toggles = kXc2Toggles;
         g.toggle_count = static_cast<unsigned>(sizeof kXc2Toggles / sizeof kXc2Toggles[0]);
+        g.choices = xc2::wardrobe::f1_choices(&g.choice_count);
         return g;
     }();
     return d;
@@ -706,6 +747,7 @@ void LiveInput::live(nxrt::hid::InputSnapshot &out) {
         // Gated by [xc2] party_switch (F1 > Gameplay toggle) so moonjump-style LB+South cheats are not stolen.
         {
             xc2::party::sync_enabled();
+            xc2::gfx_enhance::sync_config();
             static bool party_act_init = false;
             static uint64_t party_act_prev[4] = {};
             static constexpr nxrt::play::Act kPartyActs[4] = {
@@ -5604,6 +5646,8 @@ int main(int argc, char **argv) {
     arm_frame_rate(main_base);
     arm_native_res(main_base);
     xc2::party::arm_301(main_base);
+    xc2::wardrobe::arm_301(main_base);
+    xc2::gfx_enhance::arm_301(main_base);
     arm_qte_ring_smooth(main_base);
     // XC2_BUMP_MENU_RESOURCE=<bytes>: raise the compiled-in MenuResource budget (HANDOVER 84, DIAGNOSTIC). The 3.0.0 content
     // needs more than the 76,800 KB this build was built with, and the 64 region budgets use only 5,440 MiB of the 10,642 MiB
