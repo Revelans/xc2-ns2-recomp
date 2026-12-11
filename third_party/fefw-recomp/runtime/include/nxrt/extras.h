@@ -186,7 +186,9 @@ struct WorldOverrideLive {
     // LOD & draw distances (5)
     bool lod_enable = false;
     float grass_dist_scale = 1.6f;
-    float world_lod_scale = 2.0f;
+    // Retired: world-object LOD is owned by [xc2] draw_distance (xc2_gfx_enhance.cpp). Kept at 1.00 so the old
+    // PIXEL_RATIO table patch stays inert; the End-panel slider remains only for A/B debugging above 1.00.
+    float world_lod_scale = 1.0f;
     bool shadow_dist_enable = false;
     float shadow_dist_scale = 1.0f;
 

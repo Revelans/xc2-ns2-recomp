@@ -137,9 +137,13 @@ void apply_world_lod_overrides(uint64_t mb, const nxrt::extras::WorldOverrideLiv
     };
     static State st;
 
-    // 1) World/Model LOD overrides (DrResMdoLodParts::PIXEL_RATIO; independent of PBR lighting toggle)
-    // Note: grass/foliage MpfTypeInfo.max_draw_dist is hooked directly in xc2_boot.cpp (DrMdoCtlSeamAll::update).
-    if (cfg.lod_enable || st.lod_dirty) {
+    // 1) World/Model LOD overrides (DrResMdoLodParts::PIXEL_RATIO) - RETIRED as the shipping LOD switch.
+    // World-object LOD distances are owned by [xc2] draw_distance (xc2_gfx_enhance.cpp: per-instruction cull/fade
+    // scaling). This table patch only moves the LOD *selection ratio*, and a mid-distance A/B showed it keeps
+    // buildings and rocks visibly lower-detail than that implementation even at 4x. The slider stays at 1.00 by
+    // default so the write is inert; anything above 1.00 is left for deliberate A/B debugging only.
+    // Grass/foliage MpfTypeInfo.max_draw_dist is hooked directly in xc2_boot.cpp (DrMdoCtlSeamAll::update).
+    if ((cfg.lod_enable && cfg.world_lod_scale > 1.001f) || st.lod_dirty) {
         if (!st.lod_checked) {
             st.lod_checked = true;
             float pr[4] = {};
@@ -156,10 +160,11 @@ void apply_world_lod_overrides(uint64_t mb, const nxrt::extras::WorldOverrideLiv
         }
         if (st.lod_verified) {
             const float ls = std::clamp(cfg.world_lod_scale, 1.0f, 4.0f);
-            const bool changed = !st.lod_dirty || (cfg.lod_enable != st.last_lod_enable) ||
-                                 (cfg.lod_enable && std::fabs(ls - st.last_world_scale) > 1e-4f);
+            const bool apply = cfg.lod_enable && ls > 1.001f;
+            const bool changed = !st.lod_dirty || (apply != st.last_lod_enable) ||
+                                 (apply && std::fabs(ls - st.last_world_scale) > 1e-4f);
             if (changed) {
-                if (cfg.lod_enable) {
+                if (apply) {
                     const float pr[4] = {
                         kVanillaPixelRatio[0] / ls,
                         kVanillaPixelRatio[1] / ls,
@@ -170,13 +175,13 @@ void apply_world_lod_overrides(uint64_t mb, const nxrt::extras::WorldOverrideLiv
                     st.lod_dirty = true;
                     if (!st.logged_lod) {
                         st.logged_lod = true;
-                        NXLOG_I("xc2-lod", "World model PIXEL_RATIO LOD override active: %.2fx", ls);
+                        NXLOG_I("xc2-lod", "LEGACY PIXEL_RATIO LOD override active: %.2fx (world LOD is owned by [xc2] draw_distance)", ls);
                     }
                 } else {
                     safe_write_bytes(mb + off301::kLodPixelRatio, kVanillaPixelRatio, sizeof kVanillaPixelRatio);
                     st.lod_dirty = false;
                 }
-                st.last_lod_enable = cfg.lod_enable;
+                st.last_lod_enable = apply;
                 st.last_world_scale = ls;
             }
         }

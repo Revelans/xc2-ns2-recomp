@@ -1136,9 +1136,9 @@ void draw_tab_world(WorldOverrideLive& world, bool& world_chg, float s, float al
 
     // Card 1: LOD & Shadow Distance
     grid.next();
-    if (ue_card_begin("##c_lod", "世界 LOD 与植被视距", "实时修改 MPF 草地、模型 LOD 与阴影剔除距离", &world.lod_enable, &world_chg, alpha)) {
+    if (ue_card_begin("##c_lod", "世界 LOD 与植被视距", "实时修改 MPF 草地与阴影剔除距离（地图/模型 LOD 已由 [xc2] draw_distance 接管）", &world.lod_enable, &world_chg, alpha)) {
         if (ue_slider("grass_dist", "草地/植被视距", &world.grass_dist_scale, 0.50f, 4.00f, 1.60f, "%.2fx")) world_chg = true;
-        if (ue_slider("world_lod", "地图/模型 LOD 距离", &world.world_lod_scale, 1.00f, 4.00f, 2.00f, "%.2fx")) world_chg = true;
+        if (ue_slider("world_lod", "地图/模型 LOD 距离（退役）", &world.world_lod_scale, 1.00f, 4.00f, 1.00f, "%.2fx")) world_chg = true;
         if (ue_toggle("shd_dist_on", "阴影缓存距离调节", &world.shadow_dist_enable)) world_chg = true;
         if (world.shadow_dist_enable) {
             if (ue_slider("shd_dist", "阴影距离倍率", &world.shadow_dist_scale, 0.50f, 2.50f, 1.00f, "%.2fx")) world_chg = true;
