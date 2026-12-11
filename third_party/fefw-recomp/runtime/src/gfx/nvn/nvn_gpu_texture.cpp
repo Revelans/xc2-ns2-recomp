@@ -1629,6 +1629,11 @@ uint32_t quality_output_height_live() {
     return h > 0 ? static_cast<uint32_t>(h) : 0u;
 }
 
+bool render_quality_bypass_live() {
+    ensure_quality_init();
+    return g_qs_bypass_live.load(std::memory_order_acquire);
+}
+
 bool has_scaled_textures() {
     return g_scaled_tex_count.load(std::memory_order_relaxed) > 0;
 }
