@@ -899,6 +899,23 @@ fn open_game_file(app: AppHandle, name: String) -> Result<(), String> {
 }
 
 #[tauri::command]
+fn open_whatsnew(app: AppHandle) -> Result<(), String> {
+    let exe = exe_dir();
+    let mut candidates = vec![exe.join("WHATSNEW.txt")];
+    let cfg = load_config(&app);
+    if let Ok(repo) = need_repo(&cfg) {
+        candidates.push(repo.join("docs").join("WHATSNEW.txt"));
+    }
+    candidates.push(exe.join("RELEASE-NOTES.md"));
+    for path in candidates {
+        if path.is_file() {
+            return play::open_with_shell(&path);
+        }
+    }
+    Err("WHATSNEW.txt was not found in the install folder.".into())
+}
+
+#[tauri::command]
 fn open_game_dir(app: AppHandle) -> Result<(), String> {
     let cfg = load_config(&app);
     let dir = game_dir_of(&cfg, &need_repo(&cfg)?);
@@ -1519,6 +1536,7 @@ fn main() {
             steam_status,
             add_to_steam,
             open_game_file,
+            open_whatsnew,
             open_game_dir,
             open_mods_dir,
             list_mods,

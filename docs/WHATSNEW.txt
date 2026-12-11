@@ -1,0 +1,47 @@
+XC2 NS2 Recomp v0.4.0 — Rekindle the Flame & Light
+找回你的焰与光 · 更新速览
+============================================================
+
+1. 实验性 PBR 光照与体积光管线（默认关闭）
+   游戏内按 F1 -> 画面，可开启「PBR 光照增强」与「世界视距/草地/阴影」；
+   按 End 键可调参、切换预设或对比效果。
+
+2. 实时衣橱 & 服装 Mod 自动修复
+   游戏内按 F1 -> 玩法 实时切换 14 位角色服装；
+   将 NS1/NS2 服装 Mod 放入 wardrobe/ 或 mods/ 即可自动修复并挂载。
+
+3. 扩展世界视距（物体 LOD / 草地 / NPC）
+   游戏内按 F1 -> 玩法 开启「扩展视距」，显著拉远建筑、地形与 NPC 刷新距离。
+
+4. 实时分辨率 / 超宽屏 / 画质切换
+   游戏内 F1 -> 画面 可随时热切换输出分辨率、超宽屏比例与渲染档位，无需重启。
+
+5. N 卡过场 / 回忆视频花屏排障（#206）
+   若遇回忆或过场视频花屏，请在启动器「设置 -> 画面」或游戏内「F1 -> 画面」
+   将「过场视频硬解后端」切为 CUDA / NVDEC 后重启。
+
+* 完整说明、致谢与已知问题请查看同目录下的 RELEASE-NOTES.md
+
+------------------------------------------------------------
+What's New in v0.4.0 (Quick Overview)
+------------------------------------------------------------
+
+1. Experimental PBR & Volumetric Lighting Pipeline (Off by default)
+   Enable "PBR lighting" and "World LOD / grass / shadows" in F1 -> Graphics;
+   press End in-game for live look-dev sliders, A/B split, and presets.
+
+2. Live Wardrobe & Auto NS1->NS2 Costume Mod Repair
+   Switch outfits live for 14 party characters in F1 -> Gameplay;
+   drop Switch 1 or Switch 2 costume mods into wardrobe/ or mods/ with auto-repair.
+
+3. Extended Draw Distance (World LOD / Grass / NPCs)
+   Toggle in F1 -> Gameplay to push world object LOD, grass, and NPC spawn ranges.
+
+4. Live Resolution, Ultrawide & Render-Quality Switching
+   Hot-switch output resolution, ultrawide aspect, and quality in F1 -> Graphics.
+
+5. NVIDIA Cutscene / Flashback Corruption Workaround (#206)
+   If cutscenes or flashbacks look corrupted on NVIDIA, switch "Cutscene hwdec
+   backend" to CUDA / NVDEC in Launcher Settings -> Picture or F1 -> Graphics.
+
+* Full release notes, credits & known issues: see RELEASE-NOTES.md

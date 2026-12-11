@@ -45,6 +45,7 @@ export const en = {
     'play.title': 'Play',
     'play.intro': 'A native PC build of the game, recompiled on this PC from your own dump.',
     'play.ready': 'Ready',
+    'play.whatsNew': "What's new in 0.4.0",
     'play.running': 'Running',
     'play.exited': 'Exited, {code}',
     'play.crashed': 'Stopped abnormally, {code}',
@@ -392,6 +393,10 @@ export const en = {
     'settings.quality.docked': 'Always docked quality',
     'settings.shadowSize.label': 'Shadow map size',
     'settings.shadowSize.game': "Game's own",
+    'settings.hwdecBackend.label': 'Cutscene hwdec backend',
+    'settings.hwdecBackend.auto': 'Automatic (per-GPU ladder)',
+    'settings.hwdecBackend.cuda': 'CUDA / NVDEC (NVIDIA)',
+    'settings.hwdecBackend.hint': 'GPU hardware decode API for cutscenes and flashbacks (writes [media] hwdec_backend; applies at next start). If you see corrupted or garbled flashback/cutscene video on NVIDIA (#206), switch this to CUDA / NVDEC.',
 
     // game language
     'settings.gameLang.label': 'Game language',

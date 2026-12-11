@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: GPL-3.0-or-later
+﻿# SPDX-License-Identifier: GPL-3.0-or-later
 # Assembles the portable tree: the launcher, the runtime as a DLL, and the two tools that compile the lifted code, so
 # a player unpacks it and needs nothing installed - no MSVC, no Windows SDK, no Python, no .NET, no Zig.
 #
@@ -286,6 +286,8 @@ if (-not $notes -or -not (Test-Path $notes)) {
     if ($latestNotes) { $notes = $latestNotes.FullName }
 }
 if ($notes -and (Test-Path $notes)) { Copy-Item $notes (Join-Path $Out 'RELEASE-NOTES.md') -Force }
+$whatsnew = Join-Path $root 'docs\WHATSNEW.txt'
+if (Test-Path $whatsnew) { Copy-Item $whatsnew (Join-Path $Out 'WHATSNEW.txt') -Force }
 
 # --- 3c. the support tools a player is asked to run: the report collector and the dev run scripts ---------------
 New-Item -ItemType Directory -Force (Join-Path $Out 'tools\run') | Out-Null

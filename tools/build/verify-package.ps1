@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: GPL-3.0-or-later
+﻿# SPDX-License-Identifier: GPL-3.0-or-later
 # Check a package tree, or an install made from it, against the layout the release promises.
 #
 #   pwsh tools\build\verify-package.ps1 -Path D:\dist\xc2-package-0.1.3
@@ -108,6 +108,7 @@ if ($Payload) { Write-Host '  note  payload in app\ (installed layout)' }
 # ---- what every tree carries ---------------------------------------------------------------------------------------
 Need 'README.txt'
 Need 'RELEASE-NOTES.md'
+Need 'WHATSNEW.txt'
 Need 'licenses'
 Need 'xc2-launcher.exe'
 Need (P (Join-Path 'runtime' 'xc2_rt.dll'))
@@ -138,6 +139,14 @@ if ($Mode -eq 'package') {
         Ok ("tools\build\zig\crt ({0} files for Wine/Proton)" -f ($crtObjs.Count + $crtLibs.Count))
     } else {
         Fail 'missing or incomplete tools\build\zig\crt (need crt2 object and CRT/import archives for Wine/Proton)'
+    }
+    $pyExe = Join-Path $Path (P 'tools\python\python.exe')
+    if (Test-Path -LiteralPath $pyExe) {
+        & $pyExe -c "import capstone, lz4.block, zstandard, nxrecomp" 2>$null
+        if ($LASTEXITCODE -eq 0) { Ok 'tools\python imports capstone/lz4/zstandard/nxrecomp' }
+        else { Fail 'tools\python cannot import capstone/lz4/zstandard/nxrecomp' }
+    } else {
+        Fail 'missing: tools\python\python.exe'
     }
 } elseif (Test-Path -LiteralPath (Join-Path $Path (P 'runtime\avcodec-63.dll'))) {
     # An install made from a package that carries them must have them beside the exe: that is where Windows looks,

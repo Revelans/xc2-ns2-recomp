@@ -95,6 +95,7 @@ export async function render(el, ctx) {
               : `<button class="btn primary big" id="play" ${ready && !running ? '' : 'disabled'}>${icon('play')}${esc(t(running ? 'play.running' : 'play.title'))}</button>
                  ${statusChip(status)}`
           }
+          <button class="btn" id="open-whatsnew" style="padding: 5px 11px; font-size: 0.85em;">${icon('sparkles')}${esc(t('play.whatsNew'))}</button>
         </div>
         <div class="banner love">${icon('heart')}<div>${esc(t('play.supportOfficial'))}</div></div>
         ${reportHtml(status)}
@@ -156,6 +157,7 @@ export async function render(el, ctx) {
       </div>`;
     refreshIcons();
     el.querySelector('#play')?.addEventListener('click', () => api('play').catch((e) => toast(errText(e), 'error')));
+    el.querySelector('#open-whatsnew')?.addEventListener('click', () => api('open_whatsnew').catch((e) => toast(errText(e), 'error')));
     el.querySelector('#finish-upgrade')?.addEventListener('click', () => ctx.go('setup'));
     el.querySelector('#record')?.addEventListener('click', async () => {
       try {

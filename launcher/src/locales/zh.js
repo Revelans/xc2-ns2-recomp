@@ -44,6 +44,7 @@ export const zh = {
     'play.title': '游玩',
     'play.intro': '本机原生 PC 版本，由你自己的 dump 在这台电脑上重新编译而成。',
     'play.ready': '就绪',
+    'play.whatsNew': 'v0.4.0 速览',
     'play.running': '运行中',
     'play.exited': '已退出，{code}',
     'play.crashed': '异常退出，{code}',
@@ -352,6 +353,10 @@ export const zh = {
     'settings.quality.docked': '始终使用底座画质',
     'settings.shadowSize.label': '阴影贴图尺寸',
     'settings.shadowSize.game': '游戏原生',
+    'settings.hwdecBackend.label': '过场视频硬解后端',
+    'settings.hwdecBackend.auto': '自动（按显卡阶梯）',
+    'settings.hwdecBackend.cuda': 'CUDA / NVDEC（N 卡）',
+    'settings.hwdecBackend.hint': '控制播片与回忆过场的 GPU 硬解接口（写入 [media] hwdec_backend，下次启动生效）。若 N 卡在回忆/过场中出现花屏或色块（#206），请改为 CUDA / NVDEC。',
 
     // 游戏语言
     'settings.gameLang.label': '游戏语言',

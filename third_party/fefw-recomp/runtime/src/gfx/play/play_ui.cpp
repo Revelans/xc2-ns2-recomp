@@ -1449,6 +1449,33 @@ void tab_graphics(const LiveStatus& live, Page& p, float bottom_h) {
             }
         }
     }
+    {
+        static const char* const kHwVals[] = {"auto", "vulkan", "cuda", "d3d11va"};
+        static const char* const kHwZh[] = {"自动（按显卡阶梯）", "Vulkan Video", "CUDA / NVDEC（N 卡）", "D3D11VA"};
+        static const char* const kHwEn[] = {"Auto (per-GPU ladder)", "Vulkan Video", "CUDA / NVDEC (NVIDIA)", "D3D11VA"};
+        std::string b = config_get_str("media", "hwdec_backend", "auto");
+        for (char& ch : b) {
+            if (ch >= 'A' && ch <= 'Z') ch = static_cast<char>(ch - 'A' + 'a');
+        }
+        int cur = 0;
+        if (b == "vulkan") cur = 1;
+        else if (b == "cuda" || b == "nvdec") cur = 2;
+        else if (b == "d3d11va" || b == "d3d11") cur = 3;
+        if (card_choice("hwdec_backend", "过场视频硬解后端", "Cutscene hwdec backend",
+                        "控制播片与回忆过场（VP8/VP9/AV1）的 GPU 硬解接口。自动按显卡阶梯回退（N 卡为 Vulkan -> CUDA -> D3D11VA）。"
+                        "若 N 卡在回忆/过场中出现花屏或色块（#206），请切为 CUDA / NVDEC 并重启游戏。写入 [media] hwdec_backend。",
+                        "Selects the GPU hardware decode API for cutscenes and flashbacks (VP8/VP9/AV1). Auto walks the per-GPU ladder "
+                        "(NVIDIA: Vulkan -> CUDA -> D3D11VA). If NVIDIA shows corrupted or garbled cutscene video (#206), switch to "
+                        "CUDA / NVDEC and restart. Writes [media] hwdec_backend.",
+                        &cur, kHwZh, kHwEn, 4, true)) {
+            std::string err;
+            if (!config_write("media", "hwdec_backend", kHwVals[cur], &err)) {
+                set_notice(p, std::string(tr("无法写入 media/hwdec_backend：", "Could not save media/hwdec_backend: ")) + err, true);
+            } else {
+                set_notice(p, tr("过场硬解后端已保存，重启游戏生效", "Cutscene hwdec backend saved; takes effect after restart"), false);
+            }
+        }
+    }
 
     pane_end(live);
 }

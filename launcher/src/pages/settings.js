@@ -107,6 +107,17 @@ const SECTIONS = [
         options: [['fifo', 'settings.presentMode.default'], ['fifo_relaxed', 'settings.presentMode.vrr'],
           ['mailbox', 'mailbox'], ['immediate', 'immediate']],
         hint: 'settings.presentMode.hint' },
+      { id: 'hwdec_backend', type: 'select', label: 'settings.hwdecBackend.label', sec: 'media', key: 'hwdec_backend', def: 'auto',
+        options: [['auto', 'settings.hwdecBackend.auto'], ['vulkan', 'Vulkan Video'],
+          ['cuda', 'settings.hwdecBackend.cuda'], ['d3d11va', 'D3D11VA']],
+        normalize: (v) => {
+          const s = String(v).trim().toLowerCase();
+          if (s === 'nvdec' || s === 'cuda') return 'cuda';
+          if (s === 'd3d11' || s === 'd3d11va') return 'd3d11va';
+          if (s === 'vulkan') return 'vulkan';
+          return 'auto';
+        },
+        hint: 'settings.hwdecBackend.hint' },
     ],
   },
   {
