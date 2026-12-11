@@ -99,6 +99,11 @@ entryhook 7100b8eaa0   # ml::DevGraphNx::renderSyncSys (3.0.1; dev xc2ns2 was 71
 # Ultrawide 3D camera Hor+ aspect ratio (3.0.1)
 entryhook 7100bbb0c0   # ml::ScnObjCam::updateViewMatrix (override 16:9 camera aspect at [info+0x200])
 
+# Wardrobe (3.0.1): the outfit pickers answer for the characters chosen in F1 > Gameplay
+entryhook 71003420d0   # Driver outfit model (equipped accessories)
+entryhook 7100341b50   # Blade outfit model (Poppi parts, Aux Cores, New Style option)
+midhook 7100028eb8     # f_7100028200 reload: null model-table guard so a wardrobe mod slot doesn't fault
+
 # High-resolution separable hexagonal DoF bokeh fix (3.0.1, #195)
 entryhook 7100859f80   # DoF hexagonal bokeh blur pass (enable 12-tap and scale DofPixel above 720p)
 entryhook 710085a830   # DoF composite pass (restore saved DoF params immediately after blur pass)

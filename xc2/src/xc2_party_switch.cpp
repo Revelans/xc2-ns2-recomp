@@ -7,6 +7,8 @@
 
 #include "xc2_party_switch.h"
 
+#include "xc2_game_state.h"
+
 #include <atomic>
 #include <chrono>
 #include <cstring>
@@ -46,52 +48,17 @@ nxrt::GuestFn g_orig_special_hud_on_msg = nullptr;  // 0x4f5570
 nxrt::GuestFn g_orig_blade_hud_binder = nullptr;    // 0x3ab7b0
 nxrt::GuestFn g_orig_blade_name_binder = nullptr;   // 0x3b1580
 
-// ---- guest memory helpers -------------------------------------------------------------------------------------------
+// ---- guest memory helpers & state probes (xc2_game_state) ----------------------------------------------------------
 
-template <typename T>
-bool read_guest(uint64_t addr, T& out) {
-    if (!addr || !nxrt::mem::is_mapped(addr, sizeof(T))) return false;
-    std::memcpy(&out, reinterpret_cast<const void*>(addr), sizeof(T));
-    return true;
-}
-
-template <typename T>
-bool write_guest(uint64_t addr, const T& val) {
-    if (!addr || !nxrt::mem::is_mapped(addr, sizeof(T))) return false;
-    std::memcpy(reinterpret_cast<void*>(addr), &val, sizeof(T));
-    return true;
-}
-
-uint64_t deref_ptr(uint64_t addr) {
-    uint64_t p = 0;
-    return read_guest(addr, p) ? p : 0;
-}
-
-uint64_t deref_ptr2(uint64_t slot_ptr_addr) {
-    return deref_ptr(deref_ptr(slot_ptr_addr));
-}
-
-// ---- state & readiness probes ---------------------------------------------------------------------------------------
-
-bool is_event_active() {
-    if (!g_main_base) return false;
-    const uint64_t ev = deref_ptr(g_main_base + 0x11a8db8ull);  // kEventSingleton
-    uint32_t flags = 0;
-    return ev && read_guest(ev + 0x78ull, flags) && (flags & 2u) != 0;  // GfGameEvent::isEvent()
-}
-
-// The game's own mode mask (f_71003d0950): bit n is set while the mode byte is 1. Bits 0/1 are on during battles;
-// bit 9 is on while the party is in a Mercenary Assault.
-constexpr int kModeBitMercAssault = 9;
-
-bool game_mode_bit(int bit) {
-    if (!g_main_base) return false;
-    const uint64_t mode_obj = deref_ptr(g_main_base + 0x11a9000ull + 2968ull);
-    uint8_t active = 0;
-    uint32_t mask = 0;
-    if (!mode_obj || !read_guest(mode_obj + 0x4000ull + 224ull, active) || active != 1u) return false;
-    return read_guest(mode_obj + 0x4000ull + 200ull, mask) && (mask & (1u << bit)) != 0;
-}
+using game::deref_ptr;
+using game::deref_ptr2;
+using game::GameMode;
+using game::is_event_active;
+using game::query_game_mode;
+using game::queued_party_tasks;
+using game::read_guest;
+using game::request_buffer_below_sp;
+using game::write_guest;
 
 // The + main menu does not pause GameMain, so it is detected through its UI windows (kinds 0x5f / 0x60, which get a new
 // window id every time the menu opens). Updated once per GameApplet tick by update_game_menu_state().
@@ -100,7 +67,8 @@ bool g_game_menu_open = false;
 bool is_cycle_state_ready(bool log_reason) {
     if (!g_main_base) return false;
 
-    if (game_mode_bit(kModeBitMercAssault)) {
+    const game::FieldState fs = game::field_state();
+    if (fs.block == game::FieldBlock::MercAssault) {
         if (log_reason) NXLOG_I("party", "cycle skipped: Mercenary Assault in progress");
         return false;
     }
@@ -108,40 +76,26 @@ bool is_cycle_state_ready(bool log_reason) {
         if (log_reason) NXLOG_I("party", "cycle skipped: main menu open");
         return false;
     }
-
-    // 1. GameMain state is active and not paused/transitioning (same check as GameMain::update 0x7100399420).
-    const uint64_t game_state = deref_ptr(g_main_base + 0x11a9000ull + 2944ull);
-    if (!game_state || !nxrt::mem::is_mapped(game_state, 128)) {
+    switch (fs.block) {
+    case game::FieldBlock::NoGameState:
         if (log_reason) NXLOG_I("party", "cycle skipped: game state not active");
         return false;
-    }
-    uint8_t state_active = 0, state_paused = 0;
-    read_guest(game_state + 72ull, state_active);
-    read_guest(game_state + 97ull, state_paused);
-    if (state_active != 1u || (state_paused & 1u) != 0) {
-        if (log_reason) NXLOG_I("party", "cycle skipped: game state active=%u paused=%u", state_active, state_paused);
+    case game::FieldBlock::GameStatePaused:
+        if (log_reason)
+            NXLOG_I("party", "cycle skipped: game state active=%u paused=%u", fs.state_active, fs.state_paused);
         return false;
-    }
-
-    // 2. Skip during cutscenes/events.
-    if (is_event_active()) {
+    case game::FieldBlock::Event:
         if (log_reason) NXLOG_I("party", "cycle skipped: event/cutscene active");
         return false;
-    }
-
-    // 3. Party-change task manager is alive and unlocked (same fields as 0x7100641460).
-    const uint64_t mgr = deref_ptr(g_main_base + 0x11a9000ull + 2984ull);
-    if (!mgr || !nxrt::mem::is_mapped(mgr, 6224)) {
+    case game::FieldBlock::PartyMgrMissing:
         if (log_reason) NXLOG_I("party", "cycle skipped: party manager not ready");
         return false;
-    }
-    uint8_t locked = 0;
-    read_guest(mgr + 0x1840ull, locked);
-    if (locked == 1u) {
+    case game::FieldBlock::PartyMgrLocked:
         if (log_reason) NXLOG_I("party", "cycle skipped: party manager locked");
         return false;
+    default:
+        return true;
     }
-    return true;
 }
 
 int get_battle_player_party_slot() {
@@ -617,11 +571,7 @@ int find_field_control_slot(::Ctx* c) {
 
 int init_party_change_request(::Ctx* c, uint64_t req) {
     const int field_ctrl_slot = find_field_control_slot(c);
-    std::memset(reinterpret_cast<void*>(req), 0, 0x240);
-    c->x[0] = req;
-    nxrt::dispatch_call(c, g_main_base + 0x2e77e0ull);  // PartyChangeRequest::ctor
-    c->x[0] = req;
-    nxrt::dispatch_call(c, g_main_base + 0x319500ull);  // PartyChangeRequest::fillFromCurrentParty
+    game::fill_party_request(c, req);
 
     auto* slots = reinterpret_cast<uint8_t*>(req);
     int active = 0;
@@ -680,15 +630,6 @@ void dismount_nia_dromarch(::Ctx* c, uint64_t scratch_drv_handle, uint32_t drive
     nxrt::dispatch_call(c, g_main_base + 0x263170ull);  // close Driver handle
 }
 
-bool is_mythra_active_on_rex(::Ctx* c) {
-    if (!c || !g_main_base) return false;
-    nxrt::dispatch_call(c, g_main_base + 0x27cb70ull);  // isMythraActive (save_data + 0x10ae7d)
-    if ((c->x[0] & 1ull) == 0) return false;
-    c->x[0] = kBladeMythraId;
-    nxrt::dispatch_call(c, g_main_base + 0x283e90ull);  // getBladeSlot(1002) -> 3 when Mythra is equipped on Rex
-    return static_cast<int32_t>(c->x[0]) == static_cast<int32_t>(kMythraBladeSlot);
-}
-
 BladeCycleInput read_blade_cycle_input(::Ctx* c, uint64_t req, bool next) {
     auto* slots = reinterpret_cast<const uint8_t*>(req);
     BladeCycleInput in{};
@@ -699,7 +640,7 @@ BladeCycleInput read_blade_cycle_input(::Ctx* c, uint64_t req, bool next) {
     read_guest(req + 264ull, in.cur_leader_id);
     in.next = next;
     if (in.driver_id == kDriverRexId) {
-        in.mythra_active = is_mythra_active_on_rex(c);
+        in.mythra_active = game::is_mythra_active_on_rex(c);
     }
     return in;
 }
@@ -716,7 +657,7 @@ LeaderSafetyInput read_leader_safety_input(::Ctx* c, uint64_t req, int active) {
     std::memcpy(in.raw_blades, slots + 8, sizeof(in.raw_blades));
     read_guest(req + 260ull, in.cur_leader_type);
     read_guest(req + 264ull, in.cur_leader_id);
-    if (find_driver_slot(in.drivers, active, kDriverRexId) >= 0 && is_mythra_active_on_rex(c)) {
+    if (find_driver_slot(in.drivers, active, kDriverRexId) >= 0 && game::is_mythra_active_on_rex(c)) {
         in.mythra_active = true;
         for (int s = 0; s < active && s < 3; ++s) {
             if (in.drivers[s] != kDriverRexId) continue;
@@ -729,33 +670,6 @@ LeaderSafetyInput read_leader_safety_input(::Ctx* c, uint64_t req, int active) {
         }
     }
     return in;
-}
-
-uint64_t queued_party_tasks() {
-    const uint64_t mgr = deref_ptr(g_main_base + 0x11a9000ull + 2984ull);
-    uint64_t queued = 0;
-    if (mgr) read_guest(mgr + 6184ull, queued);
-    return queued;
-}
-
-// A PartyChangeRequest-sized buffer just below the guest stack pointer; 0 when that memory is not mapped.
-uint64_t request_buffer_below_sp(const ::Ctx* c) {
-    const uint64_t req = (c->x[31] & ~0xfull) - 0x280ull;
-    return nxrt::mem::is_mapped(req, 0x280) ? req : 0;
-}
-
-struct GameMode {
-    bool ira = false;
-    bool in_battle = false;
-};
-
-GameMode query_game_mode(::Ctx* c) {
-    GameMode m;
-    nxrt::dispatch_call(c, g_main_base + 0x305bc0ull);  // isIra()
-    m.ira = (c->x[0] & 1ull) != 0;
-    nxrt::dispatch_call(c, g_main_base + 0x012fe0ull);  // getBattlePcNum()
-    m.in_battle = static_cast<uint32_t>(c->x[0]) != 0u;
-    return m;
 }
 
 uint32_t lead_with_driver_slot(::Ctx* c, uint64_t req, const LeaderSafetyInput& in, int slot) {
@@ -1185,6 +1099,7 @@ SwitchHudPreview switch_hud_preview() {
 
 void arm_301(uint64_t main_base) {
     g_main_base = main_base;
+    game::set_main_base(main_base);
     sync_enabled();
     NXLOG_I("party", "party_switch=%s ([xc2] party_switch; F1 > Gameplay toggles it live)",
             enabled() ? "on" : "off");
