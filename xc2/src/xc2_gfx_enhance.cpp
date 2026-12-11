@@ -359,7 +359,7 @@ void arm_301(uint64_t main_base) {
     g_prev_draw_distance = c.draw_distance;
     g_prev_grass_mult = c.grass_dist_mult;
 
-    NXLOG_I("gfx_enh", "draw_distance=%s (lod=%.2fx, npc=%.2fx, pool_guard=%d) [A-half build: world-object LOD + NPC spawn distances only]",
+    NXLOG_I("gfx_enh", "draw_distance=%s (lod=%.2fx, npc=%.2fx, pool_guard=%d) [world-object LOD + grass radii + NPC spawn distances; shadow/CSM stay on the [pbr] world side]",
             c.draw_distance ? "on" : "off", c.lod_dist_mult, c.npc_dist_mult, c.npc_pool_guard ? 1 : 0);
 
     // 1. Model / Prop / Static Map LOD

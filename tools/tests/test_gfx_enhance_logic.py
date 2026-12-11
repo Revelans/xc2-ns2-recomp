@@ -3,9 +3,13 @@
 import os
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from cpp_env import compiler_hint, ensure_msvc_env  # noqa: E402  (needs sys.path first)
 
 ROOT = Path(__file__).resolve().parents[2]
 TEST_SRC = ROOT / "xc2" / "tests" / "test_gfx_enhance_logic.cpp"
@@ -38,8 +42,13 @@ class GfxEnhanceLogicCppTests(unittest.TestCase):
             else:
                 cmd = [compiler, "-std=c++20", "-Wall", "-Wextra", "-Werror", str(TEST_SRC), "-o", str(exe)]
 
+            env_status = ensure_msvc_env()
             comp = subprocess.run(cmd, cwd=td, capture_output=True, text=True)
-            self.assertEqual(comp.returncode, 0, f"compile failed:\n{comp.stdout}\n{comp.stderr}")
+            self.assertEqual(
+                comp.returncode,
+                0,
+                f"compile failed ({compiler_hint(env_status)}):\n{comp.stdout}\n{comp.stderr}",
+            )
 
             run = subprocess.run([str(exe)], cwd=td, capture_output=True, text=True)
             self.assertEqual(run.returncode, 0, f"test binary failed:\n{run.stdout}\n{run.stderr}")

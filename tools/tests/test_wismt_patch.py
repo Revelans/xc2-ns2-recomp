@@ -7,9 +7,13 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 import zlib
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from cpp_env import compiler_hint, ensure_msvc_env  # noqa: E402  (needs sys.path first)
 
 REPO = Path(__file__).resolve().parents[2]
 TEST_SRC = REPO / "xc2" / "tests" / "test_wismt_patch.cpp"
@@ -40,8 +44,13 @@ class WismtPatchCppTests(unittest.TestCase):
                 cmd = [exe, *flags, f"/I{PATCH_INC}", str(TEST_SRC), str(PATCH_SRC), f"/Fe:{out_bin}"]
             else:
                 cmd = [exe, *flags, f"-I{PATCH_INC}", str(TEST_SRC), str(PATCH_SRC), "-o", str(out_bin)]
+            env_status = ensure_msvc_env()
             build = subprocess.run(cmd, capture_output=True, text=True)
-            self.assertEqual(build.returncode, 0, msg=f"compile failed:\n{build.stdout}\n{build.stderr}")
+            self.assertEqual(
+                build.returncode,
+                0,
+                msg=f"compile failed ({compiler_hint(env_status)}):\n{build.stdout}\n{build.stderr}",
+            )
 
             # Generate a multi-pattern payload compressed with standard zlib (dynamic Huffman + backreferences).
             raw = (b"HCPS\xf2\x03\x00\x00" + bytes((i * 37 + (i >> 3)) & 0xFF for i in range(4096))) * 8
