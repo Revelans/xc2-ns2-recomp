@@ -101,12 +101,12 @@ bool parse_json_float(const std::string& json, const char* key, float& out) {
 }
 
 WorldOverrideLive clamped_world(WorldOverrideLive s) {
-    s.grass_dist_scale = std::clamp(s.grass_dist_scale, 0.5f, 4.0f);
+    s.grass_dist_scale = clamp_grass_scale(s.grass_dist_scale);
     s.world_lod_scale = std::clamp(s.world_lod_scale, 1.0f, 4.0f);
-    s.shadow_dist_scale = std::clamp(s.shadow_dist_scale, 0.5f, 2.5f);
     s.shadow_soft_radius = std::clamp(s.shadow_soft_radius, 0.5f, 4.0f);
-    s.csm_res_scale = std::clamp(s.csm_res_scale, 1.0f, 4.0f);
-    s.csm_dist_scale = std::clamp(s.csm_dist_scale, 1.0f, 2.5f);
+    s.csm_res_scale = clamp_shadow_res(s.csm_res_scale);
+    s.csm_dist_scale = clamp_shadow_dist(s.csm_dist_scale);
+    s.shadow_dist_scale = s.csm_dist_scale;   // one shadow distance, as in F1
     s.csm_depth_bias = std::clamp(s.csm_depth_bias, 0.25f, 3.0f);
     s.csm_normal_bias = std::clamp(s.csm_normal_bias, 0.0f, 4.0f);
     s.csm_char_dist = std::clamp(s.csm_char_dist, 10.0f, 100.0f);
@@ -1141,20 +1141,16 @@ void draw_tab_world(WorldOverrideLive& world, bool& world_chg, float s, float al
 
     // Card 1: LOD & Shadow Distance
     grid.next();
-    if (ue_card_begin("##c_lod", tr("世界 LOD 与植被视距", "World LOD and grass distance"), tr("实时修改 MPF 草地与阴影剔除距离（地图/模型 LOD 已由 [xc2] draw_distance 接管）", "Live grass and shadow culling distance (map/model LOD is [xc2] draw_distance)"), &world.lod_enable, &world_chg, alpha)) {
-        if (ue_slider("grass_dist", tr("草地/植被视距", "Grass draw distance"), &world.grass_dist_scale, 0.50f, 4.00f, 1.60f, "%.2fx")) world_chg = true;
+    if (ue_card_begin("##c_lod", tr("世界 LOD 与植被视距", "World LOD and grass distance"), tr("实时修改 MPF 草地视距（地图/模型 LOD 已由 [xc2] draw_distance 接管）", "Live grass distance (map/model LOD is [xc2] draw_distance)"), &world.lod_enable, &world_chg, alpha)) {
+        if (ue_slider("grass_dist", tr("草地/植被视距", "Grass draw distance"), &world.grass_dist_scale, kGrassScaleMin, kGrassScaleMax, WorldTuning{}.grass, "%.2fx")) world_chg = true;
         if (ue_slider("world_lod", tr("地图/模型 LOD 距离（退役）", "Map/model LOD distance (retired)"), &world.world_lod_scale, 1.00f, 4.00f, 1.00f, "%.2fx")) world_chg = true;
-        if (ue_toggle("shd_dist_on", tr("阴影缓存距离调节", "Shadow cache distance"), &world.shadow_dist_enable)) world_chg = true;
-        if (world.shadow_dist_enable) {
-            if (ue_slider("shd_dist", tr("阴影距离倍率", "Shadow distance scale"), &world.shadow_dist_scale, 0.50f, 2.50f, 1.00f, "%.2fx")) world_chg = true;
-        }
     }
     ue_card_end();
 
     // Card 2: CSM Cascaded Shadows
     grid.next();
     if (ue_card_begin("##c_csm", tr("级联阴影 CSM 与软滤波", "Cascaded shadows (CSM) and soft filtering"), tr("2x=2048² / 4x=4096² · 人物聚焦建议 20–30 m", "2x = 2048² / 4x = 4096² · character focus: 20-30 m recommended"), &world.csm_enable, &world_chg, alpha)) {
-        if (ue_slider("csm_res", tr("Shadow Map 分辨率倍率", "Shadow map resolution"), &world.csm_res_scale, 1.0f, 4.0f, 2.0f, "%.1fx")) world_chg = true;
+        if (ue_slider("csm_res", tr("Shadow Map 分辨率倍率", "Shadow map resolution"), &world.csm_res_scale, kShadowResMin, kShadowResMax, WorldTuning{}.shadow_res, "%.1fx")) world_chg = true;
         if (ue_toggle("csm_d32", tr("32-bit 浮点阴影深度 (D16→D32)", "32-bit float shadow depth (D16→D32)"), &world.csm_d32_depth)) world_chg = true;
         if (ue_toggle("shw_soft_on", tr("SunShadowMask 双边软阴影滤波", "Bilateral soft shadow filter (SunShadowMask)"), &world.shadow_soft_filter)) world_chg = true;
         if (world.shadow_soft_filter) {
@@ -1165,7 +1161,10 @@ void draw_tab_world(WorldOverrideLive& world, bool& world_chg, float s, float al
         if (world.csm_true_sun_angle) {
             if (ue_slider("csm_min_pitch", tr("阴影最低仰角 (越小影越长)", "Minimum shadow elevation (lower = longer shadows)"), &world.csm_min_sun_pitch, 10.0f, 75.0f, 18.0f, "%.0f°")) world_chg = true;
         }
-        if (ue_slider("csm_dist", tr("场景级联切换距离", "Cascade split distance"), &world.csm_dist_scale, 1.00f, 2.50f, 1.50f, "%.2fx")) world_chg = true;
+        if (ue_slider("csm_dist", tr("阴影距离倍率", "Shadow distance"), &world.csm_dist_scale, kShadowDistMin, kShadowDistMax, WorldTuning{}.shadow, "%.2fx")) {
+            world.shadow_dist_scale = world.csm_dist_scale;   // one value for cascades and the shadow cache
+            world_chg = true;
+        }
         if (ue_slider("csm_dbias", tr("Depth Bias 倍率", "Depth bias"), &world.csm_depth_bias, 0.25f, 3.00f, 1.00f, "%.2fx")) world_chg = true;
         if (ue_slider("csm_nbias", tr("Slope/Normal 偏移 Bias", "Slope/normal bias"), &world.csm_normal_bias, 0.00f, 4.00f, 1.25f, "%.2f")) world_chg = true;
     }
@@ -1385,6 +1384,7 @@ void pbr_overlay_draw(bool* open, uint32_t viewport_w, uint32_t viewport_h, floa
     if (ImGui::Begin(tr("画面增强与实时调光  [End]###pbr_tuner_overlay", "Graphics Tuner  [End]###pbr_tuner_overlay"), &keep_open, wflags)) {
         PbrLookDevLive look = pbr_lookdev_live();
         WorldOverrideLive world = world_override_live();
+        const WorldTuning tuning_before = world_tuning();
         PbrDebugLive dbg = pbr_debug_live();
         const PbrDiagSnapshot diag = pbr_diag_snapshot();
         bool look_chg = false;
@@ -1462,6 +1462,19 @@ void pbr_overlay_draw(bool* open, uint32_t viewport_w, uint32_t viewport_h, floa
         if (look_chg) set_pbr_lookdev_live(clamped_lookdev(look));
         if (world_chg) set_world_override_live(clamped_world(world));
         if (dbg_chg) set_pbr_debug_live(clamped_debug(dbg));
+
+        // The settings F1 also shows are saved once the slider is released.
+        static bool s_tuning_unsaved = false;
+        const WorldTuning now = world_tuning();
+        if (world_chg && (now.grass != tuning_before.grass ||
+                          now.shadow != tuning_before.shadow ||
+                          now.shadow_res != tuning_before.shadow_res)) {
+            s_tuning_unsaved = true;
+        }
+        if (s_tuning_unsaved && !ImGui::IsAnyItemActive()) {
+            s_tuning_unsaved = false;
+            set_world_tuning(now);
+        }
     }
     ImGui::End();
 

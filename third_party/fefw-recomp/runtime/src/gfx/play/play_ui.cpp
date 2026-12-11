@@ -1424,9 +1424,10 @@ void tab_graphics(const LiveStatus& live, Page& p, float bottom_h) {
         bool pbr_world = config_get_bool("pbr", "world", false);
         if (card_toggle("pbr_world", "世界视距 / 草地 / 阴影 (实验)", "World LOD / grass / shadows (experimental)",
                         "开启：模型与道具视距、程序化草地流送、级联阴影（CSM）、D32 阴影深度与云影整形的整套世界侧增强。\n\n"
-                        "关闭（默认）：原版视距与阴影。与上面的光照开关互相独立；写入 [pbr] world。",
+                        "关闭（默认）：原版视距与阴影。开启后可在下方调整草地视距、阴影距离与阴影清晰度。与上面的光照开关互相独立；写入 [pbr] world。",
                         "On: the world-side set - model/prop LOD distance, procedural grass streaming, cascaded shadow maps "
-                        "(CSM), D32 shadow depth and cloud-shadow shaping.\n\nOff (default): stock distances and shadows. "
+                        "(CSM), D32 shadow depth and cloud-shadow shaping. When on, grass distance, shadow distance and shadow "
+                        "quality can be set below.\n\nOff (default): stock distances and shadows. "
                         "Independent of the lighting switch above; writes [pbr] world.",
                         &pbr_world, false, true)) {
             std::string err;
@@ -1436,6 +1437,47 @@ void tab_graphics(const LiveStatus& live, Page& p, float bottom_h) {
                 set_notice(p, pbr_world ? tr("世界视距与阴影已开启", "World LOD/shadows on")
                                         : tr("世界视距与阴影已关闭（原版）", "World LOD/shadows off (stock)"), false);
             }
+        }
+        if (pbr_world) {
+            ImGui::Indent(px(22.0f));
+            extras::WorldTuning t = extras::world_tuning();
+            bool tuned = false;
+            double grass = t.grass, shadow = t.shadow;
+            if (card_slider_f("pbr_grass", "草地视距", "Grass distance",
+                              "草地与植被的绘制距离（原版 1.00x）。刚开启世界开关时，需下次读图后才完全生效。写入 [pbr] grass_distance。",
+                              "How far grass and plants are drawn (stock 1.00x). Right after switching World on, "
+                              "the full distance arrives with the next area load. Writes [pbr] grass_distance.",
+                              &grass, extras::kGrassScaleMin, extras::kGrassScaleMax, 0.1, "%.2fx", false, true)) {
+                t.grass = static_cast<float>(grass);
+                tuned = true;
+            }
+            if (card_slider_f("pbr_shadow_dist", "阴影距离", "Shadow distance",
+                              "阴影的绘制距离（原版 1.00x），级联切换与阴影缓存一起调整。越远越耗 GPU。写入 [pbr] shadow_distance。",
+                              "How far out shadows are drawn (stock 1.00x); moves the cascade splits and the shadow "
+                              "cache together. Farther costs more GPU time. Writes [pbr] shadow_distance.",
+                              &shadow, extras::kShadowDistMin, extras::kShadowDistMax, 0.1, "%.2fx", false, true)) {
+                t.shadow = static_cast<float>(shadow);
+                tuned = true;
+            }
+            static const char* const kResZh[] = {"1x（原版 1024）", "2x（2048）", "4x（4096）"};
+            static const char* const kResEn[] = {"1x (stock, 1024)", "2x (2048)", "4x (4096)"};
+            static constexpr float kResScale[] = {1.0f, 2.0f, 4.0f};
+            int res = t.shadow_res < 1.5f ? 0 : (t.shadow_res < 3.0f ? 1 : 2);   // nearest choice; the Tuner allows in-between values
+            if (card_choice("pbr_shadow_res", "阴影清晰度", "Shadow quality",
+                            "阴影贴图分辨率。越高阴影越锐利，GPU 开销越大；4x 较重。写入 [pbr] shadow_quality。",
+                            "Shadow map resolution. Higher is sharper and costs more GPU time; 4x is heavy. "
+                            "Writes [pbr] shadow_quality.",
+                            &res, kResZh, kResEn, 3, false, true)) {
+                t.shadow_res = kResScale[res];
+                tuned = true;
+            }
+            if (tuned) {
+                std::string err;
+                if (!extras::set_world_tuning(t, &err)) {
+                    set_notice(p, std::string(tr("无法写入 pbr 世界设置：", "Could not save the World settings: ")) + err, true);
+                }
+            }
+            ImGui::Unindent(px(22.0f));
         }
         if (card_button("pbr_open_panel", "打开画面增强面板 (End)", "Open the Graphics Tuner (End)",
                         "立即关闭 F1 设置窗并在屏幕右侧呼出半透明调参面板（与游戏内按 End 键相同）。面板里改动本次运行有效，"

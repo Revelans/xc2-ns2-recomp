@@ -21,6 +21,7 @@ This directory is a **modified fork** of `Goldoire/fefw-recomp` (the original Gi
 
 | `file` | date | change |
 |---|---|---|
+| `runtime/include/nxrt/extras.h` + `runtime/src/gfx/extras/{extras_state.cpp,pbr_overlay.cpp}` + `runtime/src/gfx/play/play_ui.cpp` + `runtime/docs/CONFIG.md` | 2026-12-11 | grass distance, shadow distance and shadow quality are shown in F1 under the World switch and saved as `[pbr] grass_distance` / `shadow_distance` / `shadow_quality`; the Graphics Tuner's two overlapping shadow distance sliders become one (`0.5..2.5`), and F1, the Tuner and the hooks share one set of ranges (`extras.h`). |
 | `runtime/src/gfx/extras/{pbr_overlay.cpp,pbr_overlay.h}` + `runtime/src/gfx/play/{play.cpp,play_ui.cpp}` + `runtime/docs/CONFIG.md` | 2026-12-11 | the tuning panel gets English labels that follow the F1 menu language, and its English name becomes Graphics Tuner. |
 | `runtime/src/gfx/nvn/api_texture.cpp` | 2026-12-11 | the texture-creation frame-chain log (`nvn.ui`, up to 3000 lines at start) now needs `[fs] tag_textures`, like the rest of that probe. |
 | `runtime/src/gfx/nvn/{nvn_replay.cpp,nvn_gpu_pool.cpp}` | 2026-12-11 | size-0 vertex/storage bindings, 0-index draws and size-0 uniform blocks no longer resolve to the rest of the pool (a mirror escape every frame on mods with empty sub-meshes); the first such escapes are logged with address and size. |

@@ -397,6 +397,21 @@ void seqlock_update(std::mutex& mu, std::atomic<uint32_t>& seq, T& dst, Fn fn, P
     publish(v);
 }
 
+WorldTuning clamped_tuning(WorldTuning t) {
+    t.grass = clamp_grass_scale(t.grass);
+    t.shadow = clamp_shadow_dist(t.shadow);
+    t.shadow_res = clamp_shadow_res(t.shadow_res);
+    return t;
+}
+
+// One shadow distance drives both the cascade splits and the shadow cache range.
+void apply_tuning(WorldOverrideLive& w, const WorldTuning& t) {
+    w.grass_dist_scale = t.grass;
+    w.csm_dist_scale = t.shadow;
+    w.shadow_dist_scale = t.shadow;
+    w.csm_res_scale = t.shadow_res;
+}
+
 void init_pbr_live_once() {
     const char* pbr_env = std::getenv("NXRT_PBR_FORCE_ENABLE");
     const bool force_on = config_get_bool("pbr", "force_enable", false);
@@ -415,6 +430,11 @@ void init_pbr_live_once() {
 
     {
         std::lock_guard<std::mutex> lk(g_world_ovr_mu);
+        WorldTuning t;
+        t.grass = static_cast<float>(config_get_double("pbr", "grass_distance", t.grass));
+        t.shadow = static_cast<float>(config_get_double("pbr", "shadow_distance", t.shadow));
+        t.shadow_res = static_cast<float>(config_get_double("pbr", "shadow_quality", t.shadow_res));
+        apply_tuning(g_world_override_live, clamped_tuning(t));
         if (force_csm) g_world_override_live.csm_enable = true;
         if (force_csm_res >= 1.0f) g_world_override_live.csm_res_scale = force_csm_res;
     }
@@ -466,6 +486,33 @@ WorldOverrideLive world_override_live() {
 void set_world_override_live(const WorldOverrideLive& s) {
     ensure_pbr_init();
     seqlock_write(g_world_ovr_mu, g_world_ovr_seq, g_world_override_live, s, publish_world_fast);
+}
+
+WorldTuning world_tuning() {
+    const WorldOverrideLive w = world_override_live();
+    WorldTuning t;
+    t.grass = w.grass_dist_scale;
+    t.shadow = w.csm_dist_scale;
+    t.shadow_res = w.csm_res_scale;
+    return t;
+}
+
+bool set_world_tuning(const WorldTuning& in, std::string* err) {
+    ensure_pbr_init();
+    const WorldTuning t = clamped_tuning(in);
+    seqlock_update(g_world_ovr_mu, g_world_ovr_seq, g_world_override_live,
+                   [&t](WorldOverrideLive& w) { apply_tuning(w, t); }, publish_world_fast);
+    const struct { const char* key; float v; } rows[] = {
+        {"grass_distance", t.grass},
+        {"shadow_distance", t.shadow},
+        {"shadow_quality", t.shadow_res},
+    };
+    for (const auto& r : rows) {
+        char buf[16];
+        std::snprintf(buf, sizeof buf, "%.2f", r.v);
+        if (!config_write("pbr", r.key, buf, err)) return false;
+    }
+    return true;
 }
 
 namespace {

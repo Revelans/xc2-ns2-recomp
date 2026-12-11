@@ -1320,7 +1320,7 @@ constexpr uint64_t kSeamSubtileAllocPad = 0x8300ULL;
 
 // Grass is only extended past 1x when the live pool was expanded.
 static float grass_scale_for_pool(float grass_dist_scale) {
-    const float gs = std::clamp(grass_dist_scale, 0.5f, 4.0f);
+    const float gs = nxrt::extras::clamp_grass_scale(grass_dist_scale);
     if (gs <= 1.0f || g_mpf_pool_live.load(std::memory_order_relaxed) == 1) return gs;
     static std::atomic<bool> s_logged{false};
     if (!s_logged.exchange(true, std::memory_order_relaxed)) {
@@ -2008,7 +2008,7 @@ static void csm_scale_res(::Ctx* c, int cascade_idx) {
     }
     const uint32_t orig = static_cast<uint32_t>(c->x[8]);
     if (orig < 64u || orig > 2048u) return;
-    const float rs = std::clamp(cfg.csm_res_scale, 1.0f, 4.0f);
+    const float rs = nxrt::extras::clamp_shadow_res(cfg.csm_res_scale);
     uint32_t scaled = static_cast<uint32_t>(std::lround(static_cast<float>(orig) * rs));
     scaled = (scaled + 31u) & ~63u;
     scaled = std::clamp(scaled, 256u, 4096u);
@@ -2041,11 +2041,16 @@ static void csm_scale_dist(::Ctx* c, int cascade_idx) {
     if (!cfg.csm_enable) return;
     const float d = c->v[0].f[0];
     if (!std::isfinite(d) || d <= 0.1f || d > 10000.0f) return;
-    const float ds = std::clamp(cfg.csm_dist_scale, 1.0f, 2.5f);
+    const float ds = nxrt::extras::clamp_shadow_dist(cfg.csm_dist_scale);
     // C0 (16m) & C1 (80m) take full dist scale to push out near/mid cascade pop-in;
     // C2 (434m) uses gentler half-slope scaling so distant draw calls do not tank FPS.
     const float eff = (cascade_idx == 2) ? (1.0f + (ds - 1.0f) * 0.5f) : ds;
     c->v[0].f[0] = d * eff;
+    static std::atomic<int> s_last_range_dm[3] = {-1, -1, -1};   // decimetres, so tiny jitter is not logged
+    const int range_dm = static_cast<int>(d * eff * 10.0f);
+    if (s_last_range_dm[cascade_idx].exchange(range_dm, std::memory_order_relaxed) != range_dm) {
+        NXLOG_I("xc2-csm", "shadow cascade %d range: %.1f m -> %.1f m (%.2fx)", cascade_idx, d, d * eff, ds);
+    }
 }
 
 static void csm_scale_bias(::Ctx* c, float floor_bias) {
@@ -2056,8 +2061,8 @@ static void csm_scale_bias(::Ctx* c, float floor_bias) {
     float orig_bias = 0.0f;
     std::memcpy(&orig_bias, &bits, 4);
     if (!std::isfinite(orig_bias) || orig_bias <= 0.0f) return;
-    const float rs = std::clamp(cfg.csm_res_scale, 1.0f, 4.0f);
-    const float ds = std::clamp(cfg.csm_dist_scale, 1.0f, 2.5f);
+    const float rs = nxrt::extras::clamp_shadow_res(cfg.csm_res_scale);
+    const float ds = nxrt::extras::clamp_shadow_dist(cfg.csm_dist_scale);
     const float bs = std::clamp(cfg.csm_depth_bias, 0.25f, 3.0f);
     const float d32_mul = cfg.csm_d32_depth ? 0.65f : 1.0f;
     const float d32_floor = cfg.csm_d32_depth ? (floor_bias * 0.4f) : floor_bias;
@@ -2866,7 +2871,7 @@ static void arm_csm_shadow_hooks_301(uint64_t main_base) {
         s_csm_char_restore.store(kRestoreCalls, std::memory_order_relaxed);
         const float char_dist = std::clamp(cfg.csm_char_dist, 10.0f, 100.0f);
         const float char_scale = char_dist / 100.0f;
-        const float rs = std::clamp(cfg.csm_res_scale, 1.0f, 4.0f);
+        const float rs = nxrt::extras::clamp_shadow_res(cfg.csm_res_scale);
         const float bs = std::clamp(cfg.csm_depth_bias, 0.25f, 3.0f);
         c->v[3].f[0] = char_dist;
         if (obj && nxrt::mem::is_mapped(obj + 372ull, 4)) {
