@@ -1404,14 +1404,14 @@ void tab_graphics(const LiveStatus& live, Page& p, float bottom_h) {
     }
     {
         // Two experimental masters, persisted in nxrt.ini. The title layer calls extras::pbr_sync_toggles() once per frame,
-        // which applies a change to the live state; the End panel still tunes everything in detail and keeps its presets.
+        // which applies a change to the live state; the Graphics Tuner (End) still tunes everything in detail and keeps its presets.
         bool pbr_light = config_get_bool("pbr", "lighting", false);
         if (card_toggle("pbr_light", "PBR 光照增强 (实验)", "PBR lighting (experimental)",
                         "开启：用原生 G-Buffer 的 SSGI 全局光照、SSR 屏幕反射、XeGTAO、接触阴影与时域降噪替换游戏的光照合成。\n\n"
-                        "关闭（默认）：完全走原版渲染。游玩中可随时切换；细调滑块、调试视图、A/B 对比与预设仍在 [End] 面板。写入 [pbr] lighting。",
+                        "关闭（默认）：完全走原版渲染。游玩中可随时切换；细调滑块、调试视图、A/B 对比与预设仍在「画面增强与实时调光」面板 (End)。写入 [pbr] lighting。",
                         "On: replaces the game's lighting composite with native G-Buffer SSGI, SSR, XeGTAO, contact shadows and "
                         "temporal denoising.\n\nOff (default): stock rendering. Applies live; the detail sliders, debug views, "
-                        "A/B split and presets stay on the [End] panel. Writes [pbr] lighting.",
+                        "A/B split and presets stay in the Graphics Tuner (End). Writes [pbr] lighting.",
                         &pbr_light, false, true)) {
             std::string err;
             if (!config_write("pbr", "lighting", pbr_light ? "true" : "false", &err)) {
@@ -1437,10 +1437,10 @@ void tab_graphics(const LiveStatus& live, Page& p, float bottom_h) {
                                         : tr("世界视距与阴影已关闭（原版）", "World LOD/shadows off (stock)"), false);
             }
         }
-        if (card_button("pbr_open_panel", "打开 End 调参面板", "Open the End tuner panel",
+        if (card_button("pbr_open_panel", "打开画面增强面板 (End)", "Open the Graphics Tuner (End)",
                         "立即关闭 F1 设置窗并在屏幕右侧呼出半透明调参面板（与游戏内按 End 键相同）。面板里改动本次运行有效，"
                         "要长期保留请保存为预设。",
-                        "Closes the F1 menu and opens the translucent tuner on the right (same as pressing End in-game). "
+                        "Closes the F1 menu and opens the Graphics Tuner on the right (same as pressing End in-game). "
                         "Panel edits live in this run; save a preset to keep them.",
                         "End")) {
             if (g_menu_ov) {
