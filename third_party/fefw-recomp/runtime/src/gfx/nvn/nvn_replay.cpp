@@ -4467,7 +4467,8 @@ void set_dynamic_state(uint32_t dirty, VkPrimitiveTopology topo, bool indexed, i
         float units = S.bias_units;
         float factor = S.bias_factor;
         // Resolution-adapted slope-scaled / normal-offset depth bias for high-res CSM shadow maps (square DEPTH16 / promoted D32 depth-only passes).
-        if (P.ncolor == 0 && P.depth.tex != nullptr &&
+        if (nxrt::extras::world_csm_enabled() &&
+            P.ncolor == 0 && P.depth.tex != nullptr &&
             (P.depth_fmt == VK_FORMAT_D16_UNORM || (P.depth.tex->b.format == NVN_FORMAT_DEPTH16 && P.depth_fmt == VK_FORMAT_D32_SFLOAT)) &&
             P.extent.width == P.extent.height && P.extent.width >= 256) {
             const auto csm = nxrt::extras::world_override_live();

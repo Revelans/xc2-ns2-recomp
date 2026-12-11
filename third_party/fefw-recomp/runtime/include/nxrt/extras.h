@@ -215,6 +215,15 @@ struct WorldOverrideLive {
 WorldOverrideLive world_override_live();
 void set_world_override_live(const WorldOverrideLive& s);
 
+// Cheap lock-free checks for hot paths.
+bool world_lod_enabled();
+bool world_csm_enabled();
+bool world_csm_d32_enabled();
+bool world_cloud_enabled();
+bool world_any_override_enabled();
+bool pbr_lighting_enabled();
+bool pbr_sim_sun_enabled();
+
 struct PbrLookDevLive {
     // Off by default: `[pbr] lighting` (F1 > Graphics) is the master switch.
     bool enabled = false;
