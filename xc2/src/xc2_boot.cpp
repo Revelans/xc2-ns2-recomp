@@ -3145,8 +3145,9 @@ static Xc2RenderIntent resolve_xc2_render_intent() {
             const nxrt::RenderQualityMode* rq = nxrt::render_quality_mode(q_key.c_str());
             if (cw <= 0 && ch <= 0 && explicit_mode == 2 && rq && rq->share > 0.0) {
                 // Honor [upscale] render_quality % when native_res=2 has no explicit native_w/native_h override (issue #94).
-                r.w = std::clamp<int32_t>(static_cast<int32_t>(std::llround(static_cast<double>(def_w) * rq->share * 0.5) * 2), 640, def_w);
-                r.h = std::clamp<int32_t>(static_cast<int32_t>(std::llround(static_cast<double>(def_h) * rq->share * 0.5) * 2), 360, def_h);
+                // Align to 4 pixels to match XC2's f_710085f090 internal 4-pixel rounding.
+                r.w = std::clamp<int32_t>(static_cast<int32_t>(std::llround(static_cast<double>(def_w) * rq->share * 0.25) * 4), 640, def_w);
+                r.h = std::clamp<int32_t>(static_cast<int32_t>(std::llround(static_cast<double>(def_h) * rq->share * 0.25) * 4), 360, def_h);
                 r.from_quality = true;
                 r.quality_key = rq->key;
             } else {
@@ -3260,11 +3261,12 @@ struct Xc2LiveResState {
     float cam_known_aspects[16] = {};
     int cam_known_count = 0;
 
-    enum class Phase { Idle, WaitNvnBypassForPathB, ApplyPathB, ApplyPathA, WaitGuestRebuildForPathA };
+    enum class Phase { Idle, WaitNvnBypassForPathB, ApplyPathB, ApplyPathA, WaitGuestRebuildForPathA, WaitSettleForPathA };
     std::mutex req_mu;
     std::atomic<bool> has_pending{false};
     Phase phase = Phase::Idle;
-    std::chrono::steady_clock::time_point patha_started{};   // when the Path B -> Path A return began (handshake settle)
+    std::chrono::steady_clock::time_point patha_started{};   // when Path B -> Path A rt_rebuild was observed (settle timer)
+    int patha_settle_frames = 0;
     uint64_t wait_nvn_epoch = 0;
     int32_t req_uw_w = 0, req_uw_h = 0;
     int32_t req_nat_w = 0, req_nat_h = 0;
@@ -3320,8 +3322,9 @@ static bool xc2_live_res_apply(int out_w, int out_h, const char* quality_key, bo
     if (want_uw) {
         int32_t uw_w = 0, uw_h = 0;
         xc2_compute_uw_base(out_w, out_h, &uw_w, &uw_h);
-        const int32_t tw = std::clamp<int32_t>(static_cast<int32_t>(std::llround(static_cast<double>(uw_w) * rq->share * 0.5) * 2), 640, uw_w);
-        const int32_t th = std::clamp<int32_t>(static_cast<int32_t>(std::llround(static_cast<double>(uw_h) * rq->share * 0.5) * 2), 360, uw_h);
+        // Align to 4 pixels to match XC2's f_710085f090 internal 4-pixel rounding.
+        const int32_t tw = std::clamp<int32_t>(static_cast<int32_t>(std::llround(static_cast<double>(uw_w) * rq->share * 0.25) * 4), 640, uw_w);
+        const int32_t th = std::clamp<int32_t>(static_cast<int32_t>(std::llround(static_cast<double>(uw_h) * rq->share * 0.25) * 4), 360, uw_h);
         std::lock_guard<std::mutex> lk(g_xc2_live_res.req_mu);
         g_xc2_live_res.req_uw_w = uw_w;
         g_xc2_live_res.req_uw_h = uw_h;
@@ -3330,7 +3333,8 @@ static bool xc2_live_res_apply(int out_w, int out_h, const char* quality_key, bo
         g_xc2_live_res.req_quality_key = rq->key;
         const bool currently_path_b = (g_xc2_live_res.nat_mode.load(std::memory_order_acquire) == 2 &&
                                        g_xc2_live_res.phase != Xc2LiveResState::Phase::ApplyPathA &&
-                                       g_xc2_live_res.phase != Xc2LiveResState::Phase::WaitGuestRebuildForPathA);
+                                       g_xc2_live_res.phase != Xc2LiveResState::Phase::WaitGuestRebuildForPathA &&
+                                       g_xc2_live_res.phase != Xc2LiveResState::Phase::WaitSettleForPathA);
         if (currently_path_b) {
             g_xc2_live_res.phase = Xc2LiveResState::Phase::ApplyPathB;
         } else {
@@ -3348,8 +3352,10 @@ static bool xc2_live_res_apply(int out_w, int out_h, const char* quality_key, bo
     if (asp < 1.72) target_h = static_cast<int>(std::llround(static_cast<double>(out_w) * 9.0 / 16.0));
     target_h = std::clamp(target_h, 720, 2160);
     std::lock_guard<std::mutex> lk(g_xc2_live_res.req_mu);
+    const bool waiting_path_a = (g_xc2_live_res.phase == Xc2LiveResState::Phase::WaitGuestRebuildForPathA ||
+                                 g_xc2_live_res.phase == Xc2LiveResState::Phase::WaitSettleForPathA);
     const bool guest_on_path_a = (g_xc2_live_res.nat_mode.load(std::memory_order_acquire) == 0);
-    if (guest_on_path_a && g_xc2_live_res.phase != Xc2LiveResState::Phase::WaitGuestRebuildForPathA) {
+    if (guest_on_path_a && !waiting_path_a) {
         g_xc2_live_res.phase = Xc2LiveResState::Phase::Idle;
         g_xc2_live_res.has_pending.store(false, std::memory_order_release);
         g_xc2_live_res.lock_720.store(true, std::memory_order_release);
@@ -3357,7 +3363,7 @@ static bool xc2_live_res_apply(int out_w, int out_h, const char* quality_key, bo
     }
     g_xc2_live_res.req_pathA_h = target_h;
     g_xc2_live_res.req_quality_key = rq->key;
-    if (g_xc2_live_res.phase != Xc2LiveResState::Phase::WaitGuestRebuildForPathA) {
+    if (!waiting_path_a) {
         g_xc2_live_res.phase = Xc2LiveResState::Phase::ApplyPathA;
     }
     g_xc2_live_res.has_pending.store(true, std::memory_order_release);
@@ -3426,9 +3432,26 @@ static void xc2_tick_live_res_on_guest() {
         g_xc2_live_res.effective_rcls.store(0, std::memory_order_relaxed);
         g_xc2_live_res.nat_mode.store(0, std::memory_order_release);
         g_xc2_live_res.patha_started = std::chrono::steady_clock::now();
+        g_xc2_live_res.patha_settle_frames = 0;
         g_xc2_live_res.phase = Xc2LiveResState::Phase::WaitGuestRebuildForPathA;
         NXLOG_I("xc2", "live_res: returning to 16:9 Path A (%dp, quality=%s), waiting for guest rt_rebuild",
                 g_xc2_live_res.req_pathA_h, g_xc2_live_res.req_quality_key.c_str());
+    } else if (g_xc2_live_res.phase == Xc2LiveResState::Phase::WaitSettleForPathA) {
+        // Wait at least 3 ticks and 60 ms after rt_rebuild was entered so f_7100844120 and the dlss_rt
+        // mode-1 reconfiguration finish and any in-flight Path B frames drain on nvn-render before arming
+        // NVN live scaling. Ticking here (in 0x8d9ce0, called every frame) guarantees completion even though
+        // XC2 only invokes rt_rebuild once per resolution change.
+        ++g_xc2_live_res.patha_settle_frames;
+        const auto settle = std::chrono::steady_clock::now() - g_xc2_live_res.patha_started;
+        if (g_xc2_live_res.patha_settle_frames >= 3 && settle >= std::chrono::milliseconds(60)) {
+            nxrt::nvn::set_render_quality_live(g_xc2_live_res.req_pathA_h, g_xc2_live_res.req_quality_key.c_str());
+            g_xc2_live_res.phase = Xc2LiveResState::Phase::Idle;
+            g_xc2_live_res.has_pending.store(false, std::memory_order_release);
+            NXLOG_I("xc2", "live_res: guest 16:9 rt_rebuild settled (%d ticks, %lld ms), armed NVN %dp (%s)",
+                    g_xc2_live_res.patha_settle_frames,
+                    static_cast<long long>(std::chrono::duration_cast<std::chrono::milliseconds>(settle).count()),
+                    g_xc2_live_res.req_pathA_h, g_xc2_live_res.req_quality_key.c_str());
+        }
     }
 }
 
@@ -3528,22 +3551,57 @@ static void arm_native_res(uint64_t main_base) {
                                                           static_cast<uint32_t>(d[2]), static_cast<uint32_t>(d[3]),
                                                           cur_rcls >= 2, cur_mode == 1);
                     }
-                    // Complete Path B -> Path A handshake once the guest has rebuilt back to 1280x720 render / 3840x2160 base.
-                    if (main_rt && cur_mode == 0 && d[0] <= 1288 && d[1] <= 728 && d[2] == 3840 && d[3] == 2160 &&
-                        g_xc2_live_res.has_pending.load(std::memory_order_acquire)) {
-                        std::lock_guard<std::mutex> lk(g_xc2_live_res.req_mu);
-                        if (g_xc2_live_res.phase == Xc2LiveResState::Phase::WaitGuestRebuildForPathA) {
-                            // The dims seen here can be the pre-switch values for one frame (the old ones satisfy the same
-                            // test), so give the guest a moment to really finish its rebuild before arming the live
-                            // scaling. Measured 2026-12-09: arming 30 us after the request black-screened the 3D layer.
-                            const auto settle = std::chrono::steady_clock::now() - g_xc2_live_res.patha_started;
-                            if (settle < std::chrono::milliseconds(50)) return 0;
-                            nxrt::nvn::set_render_quality_live(g_xc2_live_res.req_pathA_h, g_xc2_live_res.req_quality_key.c_str());
-                            g_xc2_live_res.phase = Xc2LiveResState::Phase::Idle;
-                            g_xc2_live_res.has_pending.store(false, std::memory_order_release);
-                            NXLOG_I("xc2", "live_res: guest 16:9 rt_rebuild complete after %lld ms, armed NVN %dp (%s)",
-                                    static_cast<long long>(std::chrono::duration_cast<std::chrono::milliseconds>(settle).count()),
-                                    g_xc2_live_res.req_pathA_h, g_xc2_live_res.req_quality_key.c_str());
+                    // Advance Path B -> Path A handshake to WaitSettleForPathA once rt_rebuild is entered with
+                    // 1280x720 render / 3840x2160 base. Before f_7100844120 -> f_710083f280 runs, ensure Path A
+                    // uses docked preset 7 (1920x1080 DLSS output) and cannot early-return leaving a stale 2560x1440
+                    // (or 8x8) dlss_rt+40 target: when rtmgr+2320 is 7, f_710083f7d0 requires dlss_rt+40 to be exact
+                    // base/2 (1920x1080) or it skips copying the 3D scene to the swapchain (black 3D, HUD intact).
+                    if (main_rt && cur_mode == 0 && d[2] == 3840 && d[3] == 2160) {
+                        bool entering_path_a = false;
+                        if (d[0] <= 1288 && d[1] <= 728 &&
+                            g_xc2_live_res.has_pending.load(std::memory_order_acquire)) {
+                            std::lock_guard<std::mutex> lk(g_xc2_live_res.req_mu);
+                            if (g_xc2_live_res.phase == Xc2LiveResState::Phase::WaitGuestRebuildForPathA) {
+                                g_xc2_live_res.patha_started = std::chrono::steady_clock::now();
+                                g_xc2_live_res.patha_settle_frames = 0;
+                                g_xc2_live_res.phase = Xc2LiveResState::Phase::WaitSettleForPathA;
+                                entering_path_a = true;
+                            }
+                        }
+                        uint64_t dynres = 0;
+                        if (nxrt::mem::is_mapped(ctx + 1520, 8)) {
+                            std::memcpy(&dynres, reinterpret_cast<const void*>(ctx + 1520), 8);
+                        }
+                        if (entering_path_a && dynres && nxrt::mem::is_mapped(dynres + 0x40, 4)) {
+                            const uint32_t preset7 = 7;
+                            std::memcpy(reinterpret_cast<void*>(dynres + 0x40), &preset7, 4);
+                        }
+                        uint32_t cur_preset = 0;
+                        if (dynres && nxrt::mem::is_mapped(dynres + 0x40, 4)) {
+                            std::memcpy(&cur_preset, reinterpret_cast<const void*>(dynres + 0x40), 4);
+                        }
+                        if (nxrt::mem::is_mapped(rtmgr + 2316, 28)) {
+                            uint64_t dlss_rt = 0;
+                            std::memcpy(&dlss_rt, reinterpret_cast<const void*>(rtmgr + 2336), 8);
+                            if (dlss_rt && nxrt::mem::is_mapped(dlss_rt, 88)) {
+                                uint32_t cur_dm = 0, cur_tw = 0, cur_th = 0;
+                                std::memcpy(&cur_dm, reinterpret_cast<const void*>(dlss_rt + 28), 4);
+                                std::memcpy(&cur_tw, reinterpret_cast<const void*>(dlss_rt + 56), 4);
+                                std::memcpy(&cur_th, reinterpret_cast<const void*>(dlss_rt + 60), 4);
+                                const bool mismatch_1080 = (cur_preset == 7 && cur_dm == 1 && (cur_tw != 1920u || cur_th != 1080u));
+                                if (entering_path_a || mismatch_1080) {
+                                    const uint32_t one32 = 1;
+                                    const uint32_t zero32 = 0;
+                                    const uint8_t one8 = 1;
+                                    if (entering_path_a) {
+                                        std::memcpy(reinterpret_cast<void*>(rtmgr + 2316), &one32, 4);
+                                        std::memcpy(reinterpret_cast<void*>(dlss_rt + 28), &one32, 4);
+                                    }
+                                    std::memcpy(reinterpret_cast<void*>(dlss_rt + 48), &zero32, 4);
+                                    std::memcpy(reinterpret_cast<void*>(dlss_rt + 52), &zero32, 4);
+                                    std::memcpy(reinterpret_cast<void*>(dlss_rt + 64), &one8, 1);
+                                }
+                            }
                         }
                     }
                     if (d[0] != last_rw || d[1] != last_rh || d[2] != last_bw || d[3] != last_bh || count < 3) {
@@ -3570,13 +3628,19 @@ static void arm_native_res(uint64_t main_base) {
                 uint64_t dlss_rt = 0;
                 std::memcpy(&dlss_rt, reinterpret_cast<const void*>(rtmgr + 2336), 8);
                 if (dlss_rt && nxrt::mem::is_mapped(dlss_rt, 88)) {
-                    const uint8_t one8 = 1;
+                    uint32_t cur_dm = 0, cur_ow = 0, cur_oh = 0;
+                    std::memcpy(&cur_dm, reinterpret_cast<const void*>(dlss_rt + 28), 4);
+                    std::memcpy(&cur_ow, reinterpret_cast<const void*>(dlss_rt + 48), 4);
+                    std::memcpy(&cur_oh, reinterpret_cast<const void*>(dlss_rt + 52), 4);
                     const uint32_t bw = static_cast<uint32_t>(d[2]);
                     const uint32_t bh = static_cast<uint32_t>(d[3]);
-                    std::memcpy(reinterpret_cast<void*>(dlss_rt + 28), &zero32, 4);
-                    std::memcpy(reinterpret_cast<void*>(dlss_rt + 48), &bw, 4);
-                    std::memcpy(reinterpret_cast<void*>(dlss_rt + 52), &bh, 4);
-                    std::memcpy(reinterpret_cast<void*>(dlss_rt + 64), &one8, 1);
+                    if (cur_dm != 0 || cur_ow != bw || cur_oh != bh) {
+                        const uint8_t one8 = 1;
+                        std::memcpy(reinterpret_cast<void*>(dlss_rt + 28), &zero32, 4);
+                        std::memcpy(reinterpret_cast<void*>(dlss_rt + 48), &bw, 4);
+                        std::memcpy(reinterpret_cast<void*>(dlss_rt + 52), &bh, 4);
+                        std::memcpy(reinterpret_cast<void*>(dlss_rt + 64), &one8, 1);
+                    }
                 }
             }
         }
@@ -3682,9 +3746,14 @@ static void arm_native_res(uint64_t main_base) {
                         std::memcpy(reinterpret_cast<void*>(obj + 0x588), &third, 4);
                     }
                     const uint64_t dynres = c->x[1];
-                    if (dynres && nxrt::mem::is_mapped(dynres + 0x24, 8)) {
+                    if (dynres && nxrt::mem::is_mapped(dynres, 0x44)) {
+                        const uint32_t zero_w = 0;
+                        const uint32_t preset7 = 7;
                         std::memcpy(reinterpret_cast<void*>(dynres + 0x24), &third, 4);
                         std::memcpy(reinterpret_cast<void*>(dynres + 0x28), &third, 4);
+                        std::memcpy(reinterpret_cast<void*>(dynres + 0x38), &zero_w, 4);
+                        std::memcpy(reinterpret_cast<void*>(dynres + 0x3c), &zero_w, 4);
+                        std::memcpy(reinterpret_cast<void*>(dynres + 0x40), &preset7, 4);
                     }
                 }
             }
@@ -3785,12 +3854,9 @@ static void arm_native_res(uint64_t main_base) {
             const int32_t th = (std::min)(bh, g_xc2_live_res.nat_h.load(std::memory_order_relaxed)) & ~1;
             std::memcpy(reinterpret_cast<void*>(pw), &tw, 4);
             std::memcpy(reinterpret_cast<void*>(ph), &th, 4);
-            if (obj && nxrt::mem::is_mapped(obj + 0x58c, 8)) {
-                const float sx = static_cast<float>(tw) / static_cast<float>(bw);
-                const float sy = static_cast<float>(th) / static_cast<float>(bh);
-                std::memcpy(reinterpret_cast<void*>(obj + 0x58c), &sx, 4);
-                std::memcpy(reinterpret_cast<void*>(obj + 0x590), &sy, 4);
-            }
+            // Do not overwrite obj+0x58c/0x590 in mode 2: f_710085f090 already owns those fields (aligned to 4 px)
+            // and overwriting them with a raw tw/bw or th/bh float triggers a spurious rt_rebuild every 2 frames
+            // whenever th is not a multiple of 4 or sx != sy (thrashing DLSS/FSR network recreation).
         }
         return 1;
     });
