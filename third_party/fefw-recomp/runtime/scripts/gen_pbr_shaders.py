@@ -1327,7 +1327,9 @@ float vnoise2(vec2 p) {
     return mix(mix(a, b, u.x), mix(c, d, u.x), u.y);
 }
 
-// Activision GTAO multi-bounce approximation (Jimenez et al.) ported from CS
+// Activision GTAO multi-bounce approximation, Jimenez et al. 2016 ("Practical Realtime Strategies for Accurate
+// Indirect Occlusion"). The six-line expression follows Community Shaders' MultiBounceAO (package/Shaders/Common/
+// Shading.hlsli, GPL-3.0); see THIRD_PARTY_NOTICES.md.
 vec3 multi_bounce_ao(vec3 albedo, float ao) {
     vec3 a = 2.0404 * albedo - 0.3324;
     vec3 b = -4.7951 * albedo + 0.6417;
