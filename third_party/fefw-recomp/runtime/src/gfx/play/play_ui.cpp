@@ -234,6 +234,8 @@ struct Page {
     int active_tab = 0;   // 0 Display, 1 Graphics, 2 Audio, 3 Controls, 4 Gameplay, 5 Overlay
 };
 
+gfx::Overlay* g_menu_ov = nullptr;
+
 void mark(Page& p) { p.dirty = true; }
 const char* cstr(const char* s) { return s ? s : ""; }
 const char* act_label(Act a) {
@@ -1400,6 +1402,53 @@ void tab_graphics(const LiveStatus& live, Page& p, float bottom_h) {
             mark(p);
         }
     }
+    {
+        // Two experimental masters, persisted in nxrt.ini. The title layer calls extras::pbr_sync_toggles() once per frame,
+        // which applies a change to the live state; the End panel still tunes everything in detail and keeps its presets.
+        bool pbr_light = config_get_bool("pbr", "lighting", false);
+        if (card_toggle("pbr_light", "PBR 光照增强 (实验)", "PBR lighting (experimental)",
+                        "开启：用原生 G-Buffer 的 SSGI 全局光照、SSR 屏幕反射、XeGTAO、接触阴影与时域降噪替换游戏的光照合成。\n\n"
+                        "关闭（默认）：完全走原版渲染。游玩中可随时切换；细调滑块、调试视图、A/B 对比与预设仍在 [End] 面板。写入 [pbr] lighting。",
+                        "On: replaces the game's lighting composite with native G-Buffer SSGI, SSR, XeGTAO, contact shadows and "
+                        "temporal denoising.\n\nOff (default): stock rendering. Applies live; the detail sliders, debug views, "
+                        "A/B split and presets stay on the [End] panel. Writes [pbr] lighting.",
+                        &pbr_light, false, true)) {
+            std::string err;
+            if (!config_write("pbr", "lighting", pbr_light ? "true" : "false", &err)) {
+                set_notice(p, std::string(tr("无法写入 pbr/lighting：", "Could not save pbr/lighting: ")) + err, true);
+            } else {
+                set_notice(p, pbr_light ? tr("PBR 光照已开启", "PBR lighting on")
+                                        : tr("PBR 光照已关闭（原版渲染）", "PBR lighting off (stock)"), false);
+            }
+        }
+        bool pbr_world = config_get_bool("pbr", "world", false);
+        if (card_toggle("pbr_world", "世界视距 / 草地 / 阴影 (实验)", "World LOD / grass / shadows (experimental)",
+                        "开启：模型与道具视距、程序化草地流送、级联阴影（CSM）、D32 阴影深度与云影整形的整套世界侧增强。\n\n"
+                        "关闭（默认）：原版视距与阴影。与上面的光照开关互相独立；写入 [pbr] world。",
+                        "On: the world-side set - model/prop LOD distance, procedural grass streaming, cascaded shadow maps "
+                        "(CSM), D32 shadow depth and cloud-shadow shaping.\n\nOff (default): stock distances and shadows. "
+                        "Independent of the lighting switch above; writes [pbr] world.",
+                        &pbr_world, false, true)) {
+            std::string err;
+            if (!config_write("pbr", "world", pbr_world ? "true" : "false", &err)) {
+                set_notice(p, std::string(tr("无法写入 pbr/world：", "Could not save pbr/world: ")) + err, true);
+            } else {
+                set_notice(p, pbr_world ? tr("世界视距与阴影已开启", "World LOD/shadows on")
+                                        : tr("世界视距与阴影已关闭（原版）", "World LOD/shadows off (stock)"), false);
+            }
+        }
+        if (card_button("pbr_open_panel", "打开 End 调参面板", "Open the End tuner panel",
+                        "立即关闭 F1 设置窗并在屏幕右侧呼出半透明调参面板（与游戏内按 End 键相同）。面板里改动本次运行有效，"
+                        "要长期保留请保存为预设。",
+                        "Closes the F1 menu and opens the translucent tuner on the right (same as pressing End in-game). "
+                        "Panel edits live in this run; save a preset to keep them.",
+                        "End")) {
+            if (g_menu_ov) {
+                g_menu_ov->set_pbr_panel_open(true);
+                g_menu_ov->request_hide();
+            }
+        }
+    }
 
     pane_end(live);
 }
@@ -2149,7 +2198,9 @@ void draw_settings_menu(UiHost& host, gfx::Overlay& ov) {
         }
 
         ImGui::Dummy(ImVec2(0.0f, px(4.0f)));
+        g_menu_ov = &ov;
         draw_settings_page(host);
+        g_menu_ov = nullptr;
     }
     ImGui::End();
 }

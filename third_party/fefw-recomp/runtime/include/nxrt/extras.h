@@ -15,6 +15,7 @@
 #pragma once
 #include <cstdint>
 #include <string>
+#include <vector>
 
 namespace nxrt::extras {
 
@@ -173,5 +174,252 @@ bool hdr_mode_native();
 
 // Resolves the numbers the settings leave at 0 ("auto") against what the display reports.
 void hdr_resolve_levels(const HdrSettings& s, bool display_hdr, float display_peak_nits, float display_sdr_white_nits, float* paper, float* peak);
+
+// ---- Experimental PBR & Lighting Enhancement (Phase 2) ---------------------------------------------------------------------------
+// Decoupled into three orthogonal live structs:
+//   1) WorldOverrideLive : engine/guest overrides independent of the PBR composite (LOD, CSM, native cloud/sun smoothing).
+//   2) PbrLookDevLive    : PBR composite lighting & stylization (presets serialize only this struct).
+//   3) PbrDebugLive      : transient inspection, A/B split, and experimental overrides (never saved in look-dev presets).
+struct WorldOverrideLive {
+    // Off by default: `[pbr] world` (F1 > Graphics) is the master switch; every field below is applied only while one
+    // of the booleans is on, so the stock frame is unchanged when the switch is off.
+    // LOD & draw distances (5)
+    bool lod_enable = false;
+    float grass_dist_scale = 1.6f;
+    // Retired: world-object LOD is owned by [xc2] draw_distance (xc2_gfx_enhance.cpp). Kept at 1.00 so the old
+    // PIXEL_RATIO table patch stays inert; the End-panel slider remains only for A/B debugging above 1.00.
+    float world_lod_scale = 1.0f;
+    bool shadow_dist_enable = false;
+    float shadow_dist_scale = 1.0f;
+
+    // Cascaded shadow maps & SunShadowMask bilateral filter (11)
+    bool csm_enable = false;
+    bool csm_d32_depth = false;
+    bool shadow_soft_filter = false;
+    float shadow_soft_radius = 1.75f;
+    float csm_res_scale = 2.0f;
+    float csm_dist_scale = 1.5f;
+    float csm_depth_bias = 1.0f;
+    float csm_normal_bias = 1.25f;
+    float csm_char_dist = 25.0f;
+    bool csm_true_sun_angle = false;
+    float csm_min_sun_pitch = 18.0f;
+
+    // Native cloud shadows & sun direction smoothing (5)
+    bool cloud_shadow_override = false;
+    float cloud_shadow_speed = 0.25f;
+    float cloud_shadow_strength = 0.60f;
+    float cloud_shadow_scale = 1.50f;
+    float sun_smooth_time = 1.2f;
+};
+WorldOverrideLive world_override_live();
+void set_world_override_live(const WorldOverrideLive& s);
+
+struct PbrLookDevLive {
+    // Off by default: `[pbr] lighting` (F1 > Graphics) is the master switch.
+    bool enabled = false;
+
+    // Indirect lighting, occlusion & temporal denoise (16)
+    bool gtao_enable = true;
+    float gtao_strength = 0.85f;
+    float gtao_radius = 1.2f;
+    bool contact_shadows_enable = true;
+    bool contact_shadows_full_res = true;
+    float contact_shadows_strength = 0.65f;
+    float contact_shadows_length = 0.08f;
+    bool ssgi_enable = true;
+    float ssgi_strength = 1.0f;
+    float ssgi_saturation = 1.15f;
+    float ssgi_emissive_boost = 0.85f;
+    bool ssr_enable = true;
+    float ssr_strength = 0.85f;
+    float ssr_max_roughness = 0.55f;
+    bool temporal_denoise = true;
+    bool temporal_motion_vectors = true;
+
+    // Sky IBL, point lights & moon lighting (8)
+    bool auto_sun = true;
+    bool ibl_enable = true;
+    float ibl_strength = 0.85f;
+    float wetness = 0.15f;
+    bool point_light_pbr_enable = true;
+    float point_light_pbr_strength = 0.85f;
+    bool moon_enable = true;
+    float moon_strength = 0.75f;
+
+    // Atmosphere & 3D Froxel volumetrics (15)
+    bool skylight_enable = true;
+    float skylight_strength = 0.65f;
+    float shadow_contrast = 0.35f;
+    bool atmo_enable = true;
+    float atmo_strength = 0.45f;
+    float atmo_density = 0.65f;
+    float atmo_sun_halo = 0.75f;
+    float atmo_start_dist = 55.0f;
+    float atmo_height_fog = 0.55f;
+    bool volumetric_enable = true;
+    float volumetric_strength = 0.75f;
+    float volumetric_density = 0.55f;
+    float volumetric_anisotropy = 0.72f;
+    float volumetric_pt_boost = 0.45f;
+    float volumetric_height_falloff = 0.035f;
+
+    // World surface micro-detail (5)
+    bool world_detail_enable = true;
+    float macro_variation = 0.55f;
+    float micro_normal_strength = 0.50f;
+    float delight_strength = 0.40f;
+    float crystal_refract_strength = 0.75f;
+
+    // Character & anime stylization (25)
+    bool relink_mode = true;
+    float relink_ao_tint = 0.65f;
+    float relink_shadow_tint = 0.45f;
+    float relink_shadow_sat = 1.18f;
+    float relink_terminator_sss = 0.55f;
+    float relink_rim_strength = 0.60f;
+    float relink_rim_width = 2.0f;
+    float relink_rough_floor = 0.38f;
+    float relink_metal_boost = 1.40f;
+    float relink_black_lift = 0.0f;
+    float relink_char_light_couple = 0.75f;
+    float toon_protection = 0.75f;
+    float char_shadow_weight = 0.70f;
+    float char_armor_spec = 1.25f;
+    // Official XC2 toon gradient ramp (toon_grad.witex): multiplies character (Mat=2) shading with the game's own table.
+    bool toon_grad_enable = true;
+    float toon_grad_strength = 0.60f;
+    bool toon_grad_dlc = false;          // sample toon_dlc_grad.witex instead (DLC Blades; the per-pixel choice is not in the G-buffer)
+    // Character eye shading (4.5d): analytic stand-in for XC3's layered eye stack (iris/sclera/additive/highlight).
+    bool eye_enable = true;
+    float eye_strength = 1.0f;
+    float eye_ssr_strength = 0.15f;   // environment reflection: kept low, it must not flatten the pupil/iris layers
+    float eye_depth_strength = 0.60f;
+    float eye_lid_strength = 0.50f;
+    float eye_sky_strength = 0.20f;
+    float eye_layer_strength = 0.70f;
+    float eye_highlight_strength = 1.0f;
+};
+PbrLookDevLive pbr_lookdev_live();
+void set_pbr_lookdev_live(const PbrLookDevLive& s);
+// Once per frame: apply the `[pbr] lighting` / `[pbr] world` ini switches (written by the F1 > Graphics toggles) to
+// the live structs on a value change. Panel edits made between changes are preserved (edge-triggered).
+void pbr_sync_toggles();
+
+struct PbrDebugLive {
+    int debug_view = 0;   // 0=Final .. 13=Clay, 14=Lights, 15=ShadowMask, 16=PtLight, 17=CSM, 18=Froxel, 19=ToonGrad, 20=EtcFlags, 21=EyeMask
+    float split_x = 1.0f;
+    // Copy G-Buffer Etc target back from the GPU every ~2 s and publish its histogram in pbr_diag.json (read-only).
+    bool flags_hist = false;
+    // Experimental overrides (not part of standard look-dev presets)
+    bool sim_sun_arc = false;   // off by default: simulated arc keeps moving the sun and makes A/B comparisons unstable
+    float sim_sun_azim_offset = 0.0f;
+    float sun_azimuth = 0.65f;
+    float sun_elevation = 0.70f;
+    bool toon_grad_albedo = false;
+    float toon_grad_day_override = -1.0f;   // < 0 = follow engine sun weight, 0 = night, 1 = day
+};
+PbrDebugLive pbr_debug_live();
+void set_pbr_debug_live(const PbrDebugLive& s);
+void pbr_set_camera_matrices(const float view[16], const float vp[16]);
+
+struct PbrPointLight {
+    float pos_ws[3] = {};
+    float radius = 0.0f;
+    float color[3] = {};
+    float intensity = 0.0f;
+};
+
+struct PbrLightSnapshot {
+    static constexpr uint32_t kMaxPointLights = 8;
+    bool valid = false;
+    bool sun_active = false;
+    float sun_weight = 0.0f;
+    bool has_time_of_day = false;
+    float time_of_day = 0.0f;
+    bool sun_simulated = false;
+    float sun_dir_ws[3] = {0.0f, 1.0f, 0.0f};   // normalized dir pointing TOWARD sun
+    float sun_color[3] = {1.0f, 1.0f, 1.0f};
+    float sun_intensity = 0.0f;
+    float ambient_color[3] = {0.0f, 0.0f, 0.0f};
+    float char_dir_ws[3] = {0.0f, 1.0f, 0.0f};  // normalized dir pointing TOWARD character/toon key light
+    bool has_secondary_dir = false;
+    float sec_dir_ws[3] = {0.0f, 1.0f, 0.0f};
+    float sec_color[3] = {0.0f, 0.0f, 0.0f};
+    uint32_t total_point_lights = 0;
+    uint32_t visible_point_lights = 0;
+    uint32_t point_light_count = 0;
+    PbrPointLight point_lights[kMaxPointLights] = {};
+};
+void pbr_set_light_snapshot(const PbrLightSnapshot& snap);
+PbrLightSnapshot pbr_light_snapshot();
+
+struct PbrCsmSnapshot {
+    bool valid = false;
+    uint64_t serial = 0;
+    float mat[3][16] = {};   // raw 16 floats each from DrPixlShadowCacheMan + {0x5cb0, 0xc250, 0x127f0}
+    float dist[3] = {};      // split distances (+0x5c50, +0xc1f0, +0x12790)
+    float bias[3] = {};      // shader depth biases (+0x5c58, +0xc1f8, +0x12798)
+    float zdepth[3] = {};    // ortho Z ranges (+0x5c5c, +0xc1fc, +0x1279c)
+};
+void pbr_set_csm_snapshot(const PbrCsmSnapshot& snap);
+PbrCsmSnapshot pbr_csm_snapshot();
+
+struct PbrDiagSnapshot {
+    uint64_t gbuf_seen_frames = 0;
+    uint64_t gbuf_captured_frames = 0;
+    uint64_t tonemap_hits = 0;
+    uint64_t eval_frames = 0;
+    uint32_t gbuf_w = 0, gbuf_h = 0;
+    uint32_t scene_w = 0, scene_h = 0;
+    int gbuf_col_fmt = 0, gbuf_etc_fmt = 0, gbuf_nom_fmt = 0;
+    int depth_mode = 0;
+    int cam_source = 0;   // 0=fallback, 1=ubo, 2=direct
+    float cam_p00 = 0, cam_p11 = 0, cam_p22 = 0, cam_p23 = 0;
+    uint32_t gbuf_draws = 0;
+    uint32_t gbuf_draws_after_cap = 0;
+    uint32_t gbuf_tex_ids[4] = {};
+    uint32_t scene_tex_id = 0;
+    char capture_trigger[32] = {};
+    char tonemap_hash[32] = {};
+    char last_skip[64] = {};
+    // Material flags byte (Etc.a) histogram of one captured G-Buffer, refreshed while PbrDebugLive::flags_hist is on.
+    // The game's own model shaders write that byte; the composite reads its low two bits as mat_id and Etc.b as the toon row.
+    bool etc_hist_valid = false;
+    uint32_t etc_hist_frames = 0;
+    uint32_t etc_hist_w = 0, etc_hist_h = 0;
+    uint32_t etc_a_hist[256] = {};      // Etc.a, 0..255
+    uint32_t etc_b_hist[256] = {};      // Etc.b, 0..255 (the toon-row source)
+    uint32_t etc_a7_hist[8] = {};       // Etc.a & 7
+    uint32_t etc_matid_hist[4] = {};    // Etc.a & 3, what the composite calls mat_id
+    // Joint (Etc.a, Etc.b) counts, largest 64 pairs only: a material bakes its flags byte and its toon row together, so
+    // the pair is what identifies a material when one of the two is ambiguous.
+    uint32_t etc_pair_count = 0;
+    uint32_t etc_pair_a[64] = {};
+    uint32_t etc_pair_b[64] = {};
+    uint32_t etc_pair_n[64] = {};
+    // Bounding box, in readback pixels, of the eight most frequent Etc.a values: the joint table says which values occur,
+    // this says where. Their only use is to crop a debug-view-20 screenshot onto the handful of pixels a value owns.
+    uint32_t etc_bbox_count = 0;
+    uint32_t etc_bbox_a[8] = {};
+    uint32_t etc_bbox_x0[8] = {}, etc_bbox_y0[8] = {}, etc_bbox_x1[8] = {}, etc_bbox_y1[8] = {}, etc_bbox_n[8] = {};
+};
+PbrDiagSnapshot pbr_diag_snapshot();
+
+// ---- XC2 official toon gradient LUTs ---------------------------------------------------------------------------------------------
+// Four 512x256 RGBA8 ramps (toon_grad / toon_grad_night / toon_dlc_grad / toon_dlc_grad_night) deswizzled to row-major.
+// The game module reads them from the player's own romfs archive at start-up (src/xc2_toon_grad.cpp) and hands them over
+// here; the PBR composite uploads them on its next frame. Nothing derived from the game is shipped in this runtime.
+struct ToonGradTables {
+    uint32_t width = 0, height = 0;
+    std::vector<uint8_t> day, night, dlc_day, dlc_night;
+};
+void pbr_set_toon_grad_tables(const ToonGradTables& tables);
+// True once the four tables are uploaded and the composite may sample them (the End page shows this).
+bool pbr_toon_grad_available();
+
+void pbr_request_diag_pack();
+bool pbr_diag_pack_active();
+bool pbr_diag_pack_tick(bool capture_busy, std::string* out_shot_path, std::string* out_done_dir);
 
 }  // namespace nxrt::extras

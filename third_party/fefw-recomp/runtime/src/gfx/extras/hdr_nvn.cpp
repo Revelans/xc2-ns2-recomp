@@ -80,6 +80,21 @@ bool hdr_is_tonemap(const std::vector<uint32_t>& words, const std::string& hash)
     return ok;
 }
 
+bool hdr_is_xc2_tonemap(const std::vector<uint32_t>& words, const std::string& hash) {
+    static std::mutex mu;
+    static std::map<std::string, bool> cache;
+    {
+        std::lock_guard<std::mutex> lk(mu);
+        auto it = cache.find(hash);
+        if (it != cache.end()) return it->second;
+    }
+    std::vector<uint32_t> scratch;
+    const bool ok = spirv_hdr_tonemap_scene(words, scratch);
+    std::lock_guard<std::mutex> lk(mu);
+    cache[hash] = ok;
+    return ok;
+}
+
 bool scene_upscale_wanted() {
     const UpscaleMode m = upscale_mode();
     return m == UpscaleMode::Fsr1 || m == UpscaleMode::Nis;

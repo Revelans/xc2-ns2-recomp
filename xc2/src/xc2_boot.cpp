@@ -24,6 +24,7 @@
 
 #include "nxrt/config.h"
 #include "nxrt/diag.h"
+#include "nxrt/extras.h"
 #include "nxrt/render_quality.h"
 #include "nxrt/dispatch.h"
 #include "nxrt/fiber.h"
@@ -54,6 +55,8 @@
 #include <condition_variable>
 #include <mutex>
 #include <thread>
+#include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include "xc2ns2/xc2ns2_game.h"
@@ -64,6 +67,7 @@
 #include "xc2_party_switch.h"
 #include "xc2_wardrobe.h"
 #include "xc2_prompts.h"
+#include "xc2_toon_grad.h"
 #include "voice/xc2_voice_overlay.h"
 
 #include "play_types.h"
@@ -532,6 +536,9 @@ void LiveInput::write_raw_frame() {
 
 void LiveInput::live(nxrt::hid::InputSnapshot &out) {
     using namespace nxrt::hid;
+    // Apply the PBR master switches ([pbr] lighting / [pbr] world, F1 > Graphics) before any input work, so a headless
+    // run applies them too. Edge-triggered, so panel edits between switch changes are kept.
+    nxrt::extras::pbr_sync_toggles();
     static const bool off = std::getenv("XC2_NO_INPUT") != nullptr;
     if (off) return;
     int kx = 0, ky = 0, klx = 0, kly = 0;       // keyboard sticks (full deflection)
@@ -693,10 +700,15 @@ void LiveInput::live(nxrt::hid::InputSnapshot &out) {
         static const bool shot_raw = std::getenv("NXRT_SHOT_RAW") != nullptr;
         const bool f12 = down(VK_F12) || tapped(VK_F12);
         if (f12 && !f12_was_down) {
-            f12_left = shot_burst;
-            shot_raw_have = false;
-            shot_raw_idx = 0;
-            NXLOG_I("input", "F12: %d frame(s) into %s", shot_burst, shot_raw ? "shots_raw" : "shots_manual");
+            if (down(VK_SHIFT)) {
+                nxrt::extras::pbr_request_diag_pack();
+                NXLOG_I("input", "Shift+F12: requested PBR 14-layer diagnostic pack into shots_pbr/");
+            } else {
+                f12_left = shot_burst;
+                shot_raw_have = false;
+                shot_raw_idx = 0;
+                NXLOG_I("input", "F12: %d frame(s) into %s", shot_burst, shot_raw ? "shots_raw" : "shots_manual");
+            }
         }
         f12_was_down = f12;
         const bool f3 = down(VK_F3) || tapped(VK_F3);
@@ -1286,6 +1298,26 @@ static std::atomic<int64_t> g_teardown_fps{60};
 static nxrt::GuestFn g_orig_821b40 = nullptr;
 static nxrt::GuestFn g_orig_822570 = nullptr;
 static nxrt::GuestFn g_orig_822600 = nullptr;
+// DrMdoCtlSeamMpf::checkRead runs many times per frame and f_710082a600 rewrites the streaming distance (40 or 60)
+// at the top of every call, so a once-per-frame override only survived the first call and the rest of the frame streamed
+// at the vanilla 60 m - which is exactly the "grass stops at 60 m" that survived every slider change. Scale every call
+// and count them so the frequency is on record.
+static std::atomic<uint32_t> g_mpf_check_calls_this_frame{0};
+static std::atomic<uint32_t> g_mpf_check_calls_last{0};
+static std::atomic<int> g_mpf_stream_last_load_m{-1};
+constexpr uint32_t kMpfOrigAllocSize = 0x2e5a20u;
+constexpr uint32_t kMpfOrigPoolBytes = 0x2c0000u;
+constexpr uint32_t kMpfExpandedPoolBytes = 0x6000000u;   // 96 MiB (34.1x vanilla, resists long-run fragmentation)
+constexpr uint32_t kMpfExpandedVisListBytes = 0x200000u; // 2 MiB (16x vanilla 128 KiB vis list at mgr+15632)
+static std::atomic<uint32_t> g_mpf_pool_bytes{kMpfOrigPoolBytes};
+constexpr uint32_t kSeamSubtileMaxSlots = 256u;
+constexpr uint64_t kSeamSubtilePoolBytes = 0x8200ULL;
+constexpr uint64_t kSeamSubtileAllocPad = 0x8300ULL;
+
+static inline float grass_effective_scale(float gs) {
+    // Balanced curve: 1.0x -> 1.0x (vanilla), 2.0x -> 2.8x, 2.5x -> 3.7x, 3.0x -> 4.6x, 4.0x -> 6.4x (250..320m)
+    return (gs > 1.0f) ? (1.0f + (gs - 1.0f) * 1.8f) : gs;
+}
 
 // Scale guest-83's frame-counted 0x27d0 resource-bank teardown (main+0x820200 via 0x821b40/0x822570, and main+0x822600) back to <=60 Hz wall time.
 // Main retires consumer nodes at 30 Hz (33.3 ms), while 60 fps teardown waits 4 rendered frames per stage (66.7 ms); above 60 fps,
@@ -1375,8 +1407,331 @@ static void handle_teardown_tick(uint64_t bank, bool is_820200) {
     }
 }
 
+static size_t evict_empty_mpf_auto_chunks(uint64_t mpf_auto) {
+    if (mpf_auto < 0x10000ull || !nxrt::mem::is_mapped(mpf_auto, 368)) return 0;
+    uint64_t auto_hdr = 0, layer_heads = 0;
+    std::memcpy(&auto_hdr, reinterpret_cast<const void*>(mpf_auto + 0ULL), 8);
+    std::memcpy(&layer_heads, reinterpret_cast<const void*>(mpf_auto + 344ULL), 8);
+    if (auto_hdr < 0x10000ull || !nxrt::mem::is_mapped(auto_hdr, 4)) return 0;
+    uint32_t layer_cnt = 0;
+    std::memcpy(&layer_cnt, reinterpret_cast<const void*>(auto_hdr + 0ULL), 4);
+    if (layer_cnt == 0 || layer_cnt > 64) return 0;
+    if (layer_heads < 0x10000ull || !nxrt::mem::is_mapped(layer_heads, static_cast<size_t>(layer_cnt) * 8ULL)) return 0;
+
+    const uint32_t zero = 0;
+    std::memcpy(reinterpret_cast<void*>(mpf_auto + 132ULL), &zero, 4);
+
+    size_t evicted = 0;
+    const uint32_t far_bits = 0xc7c35000u;  // -100000.0f
+    for (uint32_t li = 0; li < layer_cnt; ++li) {
+        uint64_t chunk = 0;
+        std::memcpy(&chunk, reinterpret_cast<const void*>(layer_heads + static_cast<uint64_t>(li) * 8ULL), 8);
+        for (int ci = 0; chunk && ci < 8192; ++ci) {
+            if (chunk < 0x10000ull || !nxrt::mem::is_mapped(chunk, 72)) break;
+            uint64_t next = 0;
+            std::memcpy(&next, reinterpret_cast<const void*>(chunk + 40ULL), 8);
+            uint16_t inst_cnt = 0, flags = 0;
+            std::memcpy(&inst_cnt, reinterpret_cast<const void*>(chunk + 0ULL), 2);
+            if (inst_cnt == 0) {
+                std::memcpy(&flags, reinterpret_cast<const void*>(chunk + 2ULL), 2);
+                flags = static_cast<uint16_t>(flags | 0x100u);
+                std::memcpy(reinterpret_cast<void*>(chunk + 2ULL), &flags, 2);
+                std::memcpy(reinterpret_cast<void*>(chunk + 4ULL), &far_bits, 4);
+                std::memcpy(reinterpret_cast<void*>(chunk + 12ULL), &far_bits, 4);
+                ++evicted;
+            }
+            if (next == chunk) break;
+            chunk = next;
+        }
+    }
+    return evicted;
+}
+
+static bool is_seam_mpf_subtile_pool_expanded(uint64_t node) {
+    if (node < 0x10000ull || !nxrt::mem::is_mapped(node + 0x90ULL, 0x28)) return false;
+    uint64_t active_bm = 0, subtile_ptrs = 0;
+    std::memcpy(&active_bm, reinterpret_cast<const void*>(node + 0x90ULL), 8);
+    std::memcpy(&subtile_ptrs, reinterpret_cast<const void*>(node + 0xb0ULL), 8);
+    return active_bm >= 0x10000ull && subtile_ptrs > active_bm;
+}
+
+static void apply_seam_mpf_grass_distance(uint64_t seam_all) {
+    if (!seam_all) return;
+    const auto cfg = nxrt::extras::world_override_live();
+    static std::mutex s_mu;
+    static std::unordered_map<uint64_t, std::pair<float, float>> s_orig_dist;
+    static bool s_any_modified = false;
+    static float s_last_logged_gs = -1.0f;
+    static bool s_last_logged_en = false;
+    static std::chrono::steady_clock::time_point s_last_pool_log{};
+
+    std::lock_guard<std::mutex> lk(s_mu);
+    if (!cfg.lod_enable && !s_any_modified) return;
+    if (s_orig_dist.size() > 4096) s_orig_dist.clear();
+
+    const float gs = cfg.lod_enable ? std::clamp(cfg.grass_dist_scale, 0.5f, 4.0f) : 1.0f;
+    const float eff_gs = cfg.lod_enable ? grass_effective_scale(gs) : 1.0f;
+    auto rd_u64 = [](uint64_t addr, uint64_t& out) -> bool {
+        if (addr < 0x10000ull || !nxrt::mem::is_mapped(addr, 8)) return false;
+        std::memcpy(&out, reinterpret_cast<const void*>(addr), 8);
+        return true;
+    };
+
+    uint64_t node = 0;
+    if (!rd_u64(seam_all + 1880ULL, node)) return;
+
+    size_t touched = 0;
+    size_t touched_auto = 0;
+    uint64_t mpf_mgr = 0;
+    uint32_t max_subtiles = 0;
+    uint32_t total_subtiles = 0;
+    uint32_t total_subtile_bytes = 0;
+    bool any_expanded = false;
+    struct AutoLayerSample {
+        uint8_t mode;
+        uint8_t density;
+        uint8_t sub_mode;
+        float orig;
+        float target;
+        float step;
+    };
+    std::vector<AutoLayerSample> auto_samples;
+    static bool s_auto_logged_once = false;
+
+    auto resolve_orig = [&](uint64_t dist_addr, float& cur_out, float& orig_out) -> bool {
+        if (!nxrt::mem::is_mapped(dist_addr, 4)) return false;
+        std::memcpy(&cur_out, reinterpret_cast<const void*>(dist_addr), 4);
+        if (!std::isfinite(cur_out) || cur_out < 1.0f || cur_out > 800.0f) return false;
+        auto it = s_orig_dist.find(dist_addr);
+        orig_out = (it == s_orig_dist.end() || std::fabs(cur_out - it->second.second) > 0.05f)
+                       ? cur_out
+                       : it->second.first;
+        return true;
+    };
+    auto write_scaled_dist = [&](uint64_t dist_addr, float cur, float orig, float target) -> bool {
+        const bool modified = std::fabs(cur - target) > 0.01f;
+        if (modified) {
+            std::memcpy(reinterpret_cast<void*>(dist_addr), &target, 4);
+        }
+        s_orig_dist[dist_addr] = {orig, target};
+        return modified;
+    };
+    auto scale_cached_dist = [&](uint64_t dist_addr, float max_cap) -> bool {
+        float cur = 0.0f, orig = 0.0f;
+        if (!resolve_orig(dist_addr, cur, orig)) return false;
+        const float target = cfg.lod_enable ? std::clamp(orig * eff_gs, 5.0f, max_cap) : orig;
+        write_scaled_dist(dist_addr, cur, orig, target);
+        return true;
+    };
+
+    for (int n_iter = 0; node && n_iter < 64; ++n_iter) {
+        uint64_t mpf_auto = 0, work = 0, trees = 0, next_node = 0;
+        int16_t tree_cnt = 0;
+        if (!rd_u64(node + 8ULL, next_node)) break;
+
+        if (node >= 0x10000ull && nxrt::mem::is_mapped(node + 88ULL, 24)) {
+            uint32_t loaded_st = 0, st_bytes = 0;
+            std::memcpy(&loaded_st, reinterpret_cast<const void*>(node + 88ULL), 4);
+            std::memcpy(&st_bytes, reinterpret_cast<const void*>(node + 104ULL), 4);
+            if (loaded_st <= kSeamSubtileMaxSlots) {
+                max_subtiles = (std::max)(max_subtiles, loaded_st);
+                total_subtiles += loaded_st;
+                if (st_bytes < 0x10000000u) total_subtile_bytes += st_bytes;
+            }
+            any_expanded |= is_seam_mpf_subtile_pool_expanded(node);
+        }
+
+        // Procedural grass carpet (DrMdoCtlMpfAuto): quantize distance to immutable grid step S
+        // and never cross between f_71008011a0 (<40m) and f_71008028a0 (>=40m) or bitmask indices underflow.
+        uint64_t auto_hdr = 0, auto_layers = 0;
+        if (rd_u64(node + 200ULL, mpf_auto) && mpf_auto &&
+            rd_u64(mpf_auto + 0ULL, auto_hdr) && auto_hdr && nxrt::mem::is_mapped(auto_hdr, 4) &&
+            rd_u64(mpf_auto + 8ULL, auto_layers) && auto_layers) {
+            if (!mpf_mgr) rd_u64(mpf_auto + 360ULL, mpf_mgr);
+            uint64_t pos_cache = 0;
+            rd_u64(mpf_auto + 192ULL, pos_cache);
+
+            uint32_t layer_cnt = 0;
+            std::memcpy(&layer_cnt, reinterpret_cast<const void*>(auto_hdr), 4);
+            if (layer_cnt > 0 && layer_cnt <= 64) {
+                bool node_auto_changed = false;
+                for (uint32_t li = 0; li < layer_cnt; ++li) {
+                    const uint64_t layer_addr = auto_layers + static_cast<uint64_t>(li) * 12ULL;
+                    if (!nxrt::mem::is_mapped(layer_addr, 12)) continue;
+                    uint8_t density = 0, mode = 0, sub_mode = 0;
+                    std::memcpy(&density, reinterpret_cast<const void*>(layer_addr + 0ULL), 1);
+                    std::memcpy(&mode, reinterpret_cast<const void*>(layer_addr + 1ULL), 1);
+                    std::memcpy(&sub_mode, reinterpret_cast<const void*>(layer_addr + 5ULL), 1);
+
+                    const uint64_t dist_addr = layer_addr + 8ULL;
+                    float cur = 0.0f, orig = 0.0f;
+                    if (!resolve_orig(dist_addr, cur, orig)) continue;
+
+                    float step = 0.0f, min_d = 0.0f, max_d = 320.0f;
+                    if (mode == 3) {
+                        if (sub_mode == 2) {
+                            step = 20.0f; min_d = 20.0f; max_d = 320.0f;
+                        } else if (sub_mode == 1) {
+                            step = 10.0f; min_d = 10.0f; max_d = 320.0f;
+                        } else {
+                            continue;  // f_7100801d40 hardcodes 50.0f
+                        }
+                    } else if (density >= 6 && orig >= 40.0f) {
+                        step = 10.0f; min_d = 40.0f; max_d = 320.0f;  // f_71008028a0 main grass carpet
+                    } else {
+                        step = (density <= 2) ? 40.0f : (density <= 5 ? 20.0f : 10.0f);
+                        min_d = step;
+                        max_d = (density >= 6) ? 30.0f : 320.0f;  // keep within f_71008011a0 (< 40m)
+                    }
+
+                    const float raw = std::clamp(orig * eff_gs, min_d, max_d);
+                    const float target = cfg.lod_enable
+                                             ? std::clamp(std::floor(raw / step) * step, min_d, max_d)
+                                             : orig;
+                    if (write_scaled_dist(dist_addr, cur, orig, target)) {
+                        node_auto_changed = true;
+                        if (pos_cache) {
+                            const uint64_t px_addr = pos_cache + static_cast<uint64_t>(li) * 16ULL;
+                            if (nxrt::mem::is_mapped(px_addr, 12)) {
+                                const uint32_t far_bits = 0xc7c35000u;  // -100000.0f
+                                std::memcpy(reinterpret_cast<void*>(px_addr + 0ULL), &far_bits, 4);
+                                std::memcpy(reinterpret_cast<void*>(px_addr + 4ULL), &far_bits, 4);
+                                std::memcpy(reinterpret_cast<void*>(px_addr + 8ULL), &far_bits, 4);
+                            }
+                        }
+                    }
+                    ++touched_auto;
+                    if (cfg.lod_enable && !s_auto_logged_once && auto_samples.size() < 8) {
+                        auto_samples.push_back({mode, density, sub_mode, orig, target, step});
+                    }
+                }
+                if (node_auto_changed) {
+                    evict_empty_mpf_auto_chunks(mpf_auto);
+                }
+            }
+        }
+
+        // Hand-placed wildflowers & foliage (DrMdoCtlMpfWork)
+        if (rd_u64(node + 208ULL, work) && work &&
+            node >= 0x10000ull && nxrt::mem::is_mapped(node + 84ULL, 2) &&
+            rd_u64(node + 224ULL, trees) && trees) {
+            std::memcpy(&tree_cnt, reinterpret_cast<const void*>(node + 84ULL), 2);
+            uint64_t types = 0;
+            if (tree_cnt > 0 && tree_cnt <= 64 && rd_u64(work, types) && types) {
+                for (int ti = 0; ti < tree_cnt; ++ti) {
+                    uint64_t tree = 0;
+                    if (!rd_u64(trees + static_cast<uint64_t>(ti) * 8ULL, tree) || !tree) continue;
+                    if (!nxrt::mem::is_mapped(tree + 24ULL, 4)) continue;
+                    int32_t entry_cnt = 0;
+                    std::memcpy(&entry_cnt, reinterpret_cast<const void*>(tree + 24ULL), 4);
+                    if (entry_cnt <= 0 || entry_cnt > 512) continue;
+                    uint64_t entries = 0;
+                    if (!rd_u64(tree + 8ULL, entries) || !entries) continue;
+
+                    for (int ei = 0; ei < entry_cnt; ++ei) {
+                        const uint64_t entry_addr = entries + static_cast<uint64_t>(ei) * 32ULL + 28ULL;
+                        if (!nxrt::mem::is_mapped(entry_addr, 2)) continue;
+                        uint16_t type_idx = 0;
+                        std::memcpy(&type_idx, reinterpret_cast<const void*>(entry_addr), 2);
+                        if (type_idx > 2048u) continue;
+                        const uint64_t dist_addr = types + static_cast<uint64_t>(type_idx) * 24ULL + 12ULL;
+                        if (scale_cached_dist(dist_addr, 600.0f)) ++touched;
+                    }
+                }
+            }
+        }
+        node = next_node;
+    }
+
+    const auto now = std::chrono::steady_clock::now();
+    const bool param_changed = (cfg.lod_enable != s_last_logged_en) ||
+                               (std::fabs(gs - s_last_logged_gs) > 0.02f);
+    const bool periodic_due = cfg.lod_enable &&
+                              ((now - s_last_pool_log) >= std::chrono::seconds(10));
+    if ((touched > 0 || touched_auto > 0) && (param_changed || periodic_due)) {
+        s_last_logged_en = cfg.lod_enable;
+        s_last_logged_gs = gs;
+        s_last_pool_log = now;
+
+        const size_t total_b = g_mpf_pool_bytes.load(std::memory_order_relaxed);
+        size_t free_b = 0, max_free = 0, free_blks = 0;
+        uint64_t blk = 0, prev_blk = 0;
+        if (mpf_mgr && rd_u64(mpf_mgr + 216ULL, blk)) {
+            for (int bi = 0; blk && bi < 16384; ++bi) {
+                if (blk < 0x10000ull || !nxrt::mem::is_mapped(blk, 48)) break;
+                uint32_t sz = 0;
+                std::memcpy(&sz, reinterpret_cast<const void*>(blk + 28ULL), 4);
+                if (sz > total_b) break;
+                free_b += sz;
+                max_free = (std::max)(max_free, static_cast<size_t>(sz));
+                ++free_blks;
+                uint64_t next_blk = 0;
+                if (!rd_u64(blk + 40ULL, next_blk) || next_blk == blk || next_blk == prev_blk) break;
+                prev_blk = blk;
+                blk = next_blk;
+            }
+        }
+        const size_t clamped_free = (std::min)(free_b, total_b);
+        const size_t used_b = mpf_mgr ? (total_b - clamped_free) : 0;
+        const float pct = 100.0f * static_cast<float>(used_b) / static_cast<float>(total_b);
+        const unsigned max_cap = any_expanded ? (kSeamSubtileMaxSlots - 1u) : 10u;
+        NXLOG_I("xc2-lod", "MPF grass %s %.2fx (work=%zu, auto=%zu) | pool used=%zu/%zu KiB (%.1f%%, free_blks=%zu, max_free=%zu KiB) | subtiles=%u (max=%u/%u, %u KiB)",
+                cfg.lod_enable ? "ON" : "OFF", gs, touched, touched_auto,
+                used_b / 1024, total_b / 1024, pct, free_blks, max_free / 1024,
+                total_subtiles, max_subtiles, max_cap, total_subtile_bytes / 1024u);
+        if (cfg.lod_enable) {
+            NXLOG_I("xc2-lod", "seam checkRead calls/frame = %u (the distance override runs on every one of them)",
+                    g_mpf_check_calls_last.load(std::memory_order_relaxed));
+        }
+        // Handover 202: the Mpf tuning page (main+0xe8e000) is where the game keeps the streaming window's numbers -
+        // four counts at 0xcbc/0xcc4/0xccc/0xcd4 and two distances at 0xcb4/0xcd0. The window itself is the pointer at
+        // [mgr+0x3d18]; DrMdoCtlMpfAutoMgr::init points it at base+0x2e2000, and the next structure starts at
+        // base+0x2e3e00, so 7680 bytes are available while f_71008011a0 only addresses four sub-regions inside it
+        // (+0 .. +1536, +3072, +4608, +6144). Which number actually binds the window is the open question, so print
+        // them instead of guessing; the deltas also confirm the layout on the real build.
+        if (cfg.lod_enable && g_main_base && mpf_mgr) {
+            const uint64_t page = g_main_base + 0xe8e000ull;
+            if (nxrt::mem::is_mapped(page + 0x0cb4ull, 0x24)) {
+                float dist_a = 0.0f, dist_b = 0.0f;
+                uint32_t cnt1 = 0, cnt2 = 0, cnt3 = 0, cnt4 = 0;
+                std::memcpy(&dist_a, reinterpret_cast<const void*>(page + 0x0cb4ull), 4);
+                std::memcpy(&cnt1, reinterpret_cast<const void*>(page + 0x0cbcull), 4);
+                std::memcpy(&cnt2, reinterpret_cast<const void*>(page + 0x0cc4ull), 4);
+                std::memcpy(&cnt3, reinterpret_cast<const void*>(page + 0x0ccbull), 4);
+                std::memcpy(&dist_b, reinterpret_cast<const void*>(page + 0x0cd0ull), 4);
+                std::memcpy(&cnt4, reinterpret_cast<const void*>(page + 0x0cd4ull), 4);
+                uint64_t win_ptr = 0, vis_ptr = 0, alloc_base = 0;
+                // DrMdoCtlMpfAutoMgr::init stores the allocator's return value at [mgr+0x3d28] (c_00ae.cpp:10921),
+                // not at [mgr+0]; using the wrong slot made the first version of this line print garbage deltas.
+                rd_u64(mpf_mgr + 0x3d28ull, alloc_base);
+                rd_u64(mpf_mgr + 0x3d18ull, win_ptr);
+                rd_u64(mpf_mgr + 0x3d10ull, vis_ptr);
+                NXLOG_I("xc2-lod",
+                        "Mpf tuning page: dist 0xcb4=%.1f 0xcd0=%.1f | count 0xcbc=%u 0xcc4=%u 0xcd4=%u (0xccc=%u raw)"
+                        " | window-base=+0x%llx vis-base=+0x%llx",
+                        dist_a, dist_b, cnt1, cnt2, cnt4, cnt3,
+                        static_cast<unsigned long long>(win_ptr && alloc_base ? win_ptr - alloc_base : 0ull),
+                        static_cast<unsigned long long>(vis_ptr && alloc_base ? vis_ptr - alloc_base : 0ull));
+            }
+        }
+    }
+    if (cfg.lod_enable && !auto_samples.empty() && !s_auto_logged_once) {
+        s_auto_logged_once = true;
+        for (size_t i = 0; i < auto_samples.size(); ++i) {
+            const auto& s = auto_samples[i];
+            NXLOG_I("xc2-lod", "  auto[%zu]: mode=%u density=%u sub=%u orig=%.1f -> target=%.1f (step=%.0f)",
+                    i, static_cast<unsigned>(s.mode), static_cast<unsigned>(s.density),
+                    static_cast<unsigned>(s.sub_mode), s.orig, s.target, s.step);
+        }
+    }
+    s_any_modified = cfg.lod_enable;
+}
+
 static void wrap_teardown_821b40(::Ctx* c) {
-    if (c) handle_teardown_tick(c->x[0], true);
+    g_mpf_check_calls_last.store(g_mpf_check_calls_this_frame.exchange(0, std::memory_order_relaxed),
+                                 std::memory_order_relaxed);
+    if (c && c->x[0]) apply_seam_mpf_grass_distance(c->x[0]);
+    if (c && g_teardown_fps.load(std::memory_order_relaxed) > 60) handle_teardown_tick(c->x[0], true);
     if (g_orig_821b40) g_orig_821b40(c);
 }
 
@@ -1390,13 +1745,1109 @@ static void wrap_teardown_822600(::Ctx* c) {
     if (g_orig_822600) g_orig_822600(c);
 }
 
+static void arm_seam_grass_hook_301(uint64_t main_base) {
+    if (g_orig_821b40) return;
+    g_orig_821b40 = nxrt::fn_lookup(main_base + 0x821b40ull);
+    if (g_orig_821b40) {
+        nxrt::fn_register(main_base + 0x821b40ull, wrap_teardown_821b40);
+    }
+
+    // Break the 40m stream-in / 60m stream-out hysteresis window on DrMdoCtlSeamMpf chunks:
+    //  - inline 0x710082a928 (after w25=+40.0f, w26=-40.0f in DrMdoCtlSeamAll::reqReadMpf)
+    //  - entry 0x7100892790 (DrMdoCtlSeamMpf::checkRead, right after f_710082a600 refreshes SEAM_MPFMAP_READ_CHECK)
+    nxrt::hook_add_inline(main_base + 0x82a928ull, [](::Ctx* c, uint64_t, void*) {
+        if (!c) return;
+        const auto cfg = nxrt::extras::world_override_live();
+        if (!cfg.lod_enable) return;
+        const float gs = std::clamp(cfg.grass_dist_scale, 0.5f, 4.0f);
+        const float eff_gs = grass_effective_scale(gs);
+        const float load_d = std::clamp(40.0f * eff_gs, 40.0f, 360.0f);
+        const float neg_load_d = -load_d;
+        uint32_t pos_bits = 0, neg_bits = 0;
+        std::memcpy(&pos_bits, &load_d, 4);
+        std::memcpy(&neg_bits, &neg_load_d, 4);
+        c->x[25] = static_cast<uint64_t>(pos_bits);
+        c->x[26] = static_cast<uint64_t>(neg_bits);
+    });
+
+    nxrt::hook_add_entry(main_base + 0x892790ull, [](::Ctx*, uint64_t, void*) -> int {
+        g_mpf_check_calls_this_frame.fetch_add(1, std::memory_order_relaxed);
+        const auto cfg = nxrt::extras::world_override_live();
+        if (!cfg.lod_enable) return 0;
+        const uint64_t addr = g_main_base + 0x0e8ecd0ull;
+        if (!g_main_base || !nxrt::mem::is_mapped(addr, 4)) return 0;
+        float orig = 0.0f;
+        std::memcpy(&orig, reinterpret_cast<const void*>(addr), 4);
+        if (!std::isfinite(orig) || orig < 10.0f || orig > 300.0f) return 0;
+        const float gs = std::clamp(cfg.grass_dist_scale, 0.5f, 4.0f);
+        const float eff_gs = grass_effective_scale(gs);
+        const float load_d = std::clamp(40.0f * eff_gs, 40.0f, 360.0f);
+        const float unload_d = std::clamp((std::max)(orig * eff_gs, load_d + 40.0f), 40.5f, 400.0f);
+        std::memcpy(reinterpret_cast<void*>(addr), &unload_d, 4);
+        const int load_m = static_cast<int>(load_d);
+        if (g_mpf_stream_last_load_m.exchange(load_m, std::memory_order_relaxed) != load_m) {
+            NXLOG_I("xc2-lod", "MPF seam streaming expanded: load=%.0fm unload=%.0fm (orig=%.1fm, gs=%.2fx)",
+                    load_d, unload_d, orig, gs);
+        }
+        return 0;
+    });
+
+    // Expand DrMdoCtlMpfAutoMgr grass instance pool (2.88 MB -> 64 MB) and visible-instance pointer list
+    // ([mgr+15632]: 128 KiB -> 2 MiB, 262k ptrs) without disturbing auxiliary offsets (+0x2e2000/+0x2e3e00).
+    nxrt::hook_add_inline(main_base + 0x832528ull, [](::Ctx* c, uint64_t, void*) {
+        if (c && static_cast<uint32_t>(c->x[1]) == kMpfOrigAllocSize) {
+            c->x[1] = static_cast<uint64_t>(kMpfOrigAllocSize + kMpfExpandedPoolBytes + kMpfExpandedVisListBytes);
+        }
+    });
+
+    nxrt::hook_add_inline(main_base + 0x832578ull, [](::Ctx* c, uint64_t, void*) {
+        if (!c || static_cast<uint32_t>(c->x[10]) != kMpfOrigPoolBytes) return;
+        const uint64_t ptr_slot = c->x[19] + 0x3d28ULL;
+        if (ptr_slot < 0x10000ull || !nxrt::mem::is_mapped(ptr_slot, 8)) return;
+        uint64_t base_ptr = 0;
+        std::memcpy(&base_ptr, reinterpret_cast<const void*>(ptr_slot), 8);
+        const uint64_t big_pool = base_ptr + kMpfOrigAllocSize;
+        const uint64_t big_vis = big_pool + kMpfExpandedPoolBytes;
+        if (base_ptr < 0x10000ull ||
+            !nxrt::mem::is_mapped(big_pool, kMpfExpandedPoolBytes + kMpfExpandedVisListBytes)) return;
+        std::memcpy(reinterpret_cast<void*>(c->x[19] + 0xe8ULL), &big_pool, 8);
+        std::memcpy(reinterpret_cast<void*>(c->x[19] + 0x3d10ULL), &big_vis, 8);
+        c->x[8] = big_pool;
+        c->x[10] = static_cast<uint64_t>(kMpfExpandedPoolBytes);
+        g_mpf_pool_bytes.store(kMpfExpandedPoolBytes, std::memory_order_relaxed);
+        static std::atomic<bool> s_pool_logged{false};
+        if (!s_pool_logged.exchange(true, std::memory_order_relaxed)) {
+            NXLOG_I("xc2-lod", "DrMdoCtlMpfAutoMgr expanded: pool 2816 -> %u KiB (base=0x%llx), vis_list 128 -> %u KiB (base=0x%llx)",
+                    kMpfExpandedPoolBytes / 1024u, static_cast<unsigned long long>(big_pool),
+                    kMpfExpandedVisListBytes / 1024u, static_cast<unsigned long long>(big_vis));
+        }
+    });
+
+    // NOTE: 0x71007fdc70 (DrMdoCtlMpf::uploadFadeUbo) packs 1/(s1-s0) for grass-to-terrain shading/color
+    // blend; modifying either s0 or s1 darkens near/mid grass. Leave it 100% vanilla.
+    //
+    // 2026-12-08: a probe here read the per-entry range out of the 52-byte table it walks (fields at +24/+28) and
+    // measured start/end = 3/30, 8/70, 5/30, 10/40 - the 25-70 m handover 149 describes. Extending that end with the
+    // grass slider did NOT push the visible grass edge out and made the screen flash black, so the range is not what
+    // cuts the picture and it is left vanilla. The probe was removed again; the numbers are in handover 202.
+
+
+    // Keep dense inner grass radius gentle (30m -> max 45m) so mid-ground doesn't stack heavy dark tufts
+    // while still smoothing out the near-to-mid density transition.
+    nxrt::hook_add_inline(main_base + 0x802a94ull, [](::Ctx* c, uint64_t, void*) {
+        if (!c) return;
+        const auto cfg = nxrt::extras::world_override_live();
+        if (!cfg.lod_enable) return;
+        const float dist = c->v[14].f[0];
+        if (!std::isfinite(dist) || dist < 40.0f || dist > 600.0f) return;
+        const float gs = std::clamp(cfg.grass_dist_scale, 0.5f, 4.0f);
+        // The dense inner ring is the grass you actually see close up; it was capped at 45 m because 75 m cost 15 fps
+        // (handover 149, section 3.3). If the visible grass edge sits at a fixed distance whatever the slider says,
+        // this cap is the first suspect, so let it be raised without a rebuild.
+        static const float inner_cap = []() {
+            const char* v = std::getenv("NXRT_GRASS_INNER_MAX");
+            return v && v[0] ? std::clamp(static_cast<float>(std::atof(v)), 30.0f, 200.0f) : 45.0f;
+        }();
+        const float inner_r = std::clamp(30.0f * (1.0f + (gs - 1.0f) * 0.25f), 30.0f, (std::min)(inner_cap, dist * 0.45f));
+        c->v[12].f[0] = inner_r;
+        c->v[0].f[0] = -inner_r;
+        static std::atomic<int> s_last_inner_m{-1};
+        const int im = static_cast<int>(inner_r);
+        if (s_last_inner_m.exchange(im, std::memory_order_relaxed) != im) {
+            NXLOG_I("xc2-lod", "MpfAuto dense inner grass radius scaled: 30m -> %.0fm (dist=%.0fm, gs=%.2fx)",
+                    inner_r, dist, gs);
+        }
+    });
+
+    // Expand DrMdoCtlSeamMpf sub-tile slot pool from 10 slots to 256 (max 255 resident)
+    // and scale its +-60m sub-tile stream-in/active box (s3 at 0x7100893d18).
+    nxrt::hook_add_inline(main_base + 0x892408ull, [](::Ctx* c, uint64_t, void*) {
+        if (!c || c->x[1] == 0 || c->x[1] >= 0x10000000ULL) return;
+        const uint64_t mpf_hdr = c->x[20];
+        if (mpf_hdr < 0x10000ull || !nxrt::mem::is_mapped(mpf_hdr + 0x1cULL, 4)) return;
+        int32_t off1c = 0;
+        std::memcpy(&off1c, reinterpret_cast<const void*>(mpf_hdr + 0x1cULL), 4);
+        if (off1c == 0) return;
+        const uint64_t auto_hdr = static_cast<uint64_t>(static_cast<int64_t>(mpf_hdr) + off1c);
+        if (auto_hdr < 0x10000ull || !nxrt::mem::is_mapped(auto_hdr + 0x5cULL, 4)) return;
+        uint32_t off5c = 0;
+        std::memcpy(&off5c, reinterpret_cast<const void*>(auto_hdr + 0x5cULL), 4);
+        if (off5c != 0) {
+            c->x[1] += kSeamSubtileAllocPad;
+        }
+    });
+
+    nxrt::hook_add_inline(main_base + 0x89263cull, [](::Ctx* c, uint64_t, void*) {
+        if (!c) return;
+        const uint64_t node = c->x[19];
+        if (node < 0x10000ull || !nxrt::mem::is_mapped(node + 0x78ULL, 0x50)) return;
+        uint64_t orig_ptrs = 0, active_bm = 0;
+        uint32_t bm_sz = 0;
+        std::memcpy(&active_bm, reinterpret_cast<const void*>(node + 0x90ULL), 8);
+        std::memcpy(&bm_sz, reinterpret_cast<const void*>(node + 0xa0ULL), 4);
+        std::memcpy(&orig_ptrs, reinterpret_cast<const void*>(node + 0xb0ULL), 8);
+        if (orig_ptrs == 0 || active_bm < 0x10000ull || bm_sz == 0 || bm_sz > 0x100000u) return;
+
+        const uint64_t ext_base = (active_bm + static_cast<uint64_t>(bm_sz) + 31ULL) & ~31ULL;
+        if (!nxrt::mem::is_mapped(ext_base, kSeamSubtilePoolBytes)) return;
+        std::memset(reinterpret_cast<void*>(ext_base), 0, kSeamSubtilePoolBytes);
+
+        const uint64_t structs_ptr = ext_base;
+        const uint64_t ptrs_ptr    = ext_base + 0x7000ULL;
+        const uint64_t handles_ptr = ext_base + 0x7800ULL;
+        const uint64_t ids_ptr     = ext_base + 0x8000ULL;
+        for (uint32_t i = 0; i < kSeamSubtileMaxSlots; ++i) {
+            const uint64_t p = structs_ptr + static_cast<uint64_t>(i) * 0x70ULL;
+            std::memcpy(reinterpret_cast<void*>(ptrs_ptr + static_cast<uint64_t>(i) * 8ULL), &p, 8);
+        }
+        std::memcpy(reinterpret_cast<void*>(node + 0x98ULL), &ids_ptr, 8);
+        std::memcpy(reinterpret_cast<void*>(node + 0xa8ULL), &structs_ptr, 8);
+        std::memcpy(reinterpret_cast<void*>(node + 0xb0ULL), &ptrs_ptr, 8);
+        std::memcpy(reinterpret_cast<void*>(node + 0xb8ULL), &handles_ptr, 8);
+
+        static std::atomic<bool> s_st_pool_logged{false};
+        if (!s_st_pool_logged.exchange(true, std::memory_order_relaxed)) {
+            NXLOG_I("xc2-lod", "DrMdoCtlSeamMpf sub-tile pool expanded: 10 -> 255 slots (node=0x%llx, ext=0x%llx)",
+                    static_cast<unsigned long long>(node), static_cast<unsigned long long>(ext_base));
+        }
+    });
+
+    nxrt::hook_add_inline(main_base + 0x893d1cull, [](::Ctx* c, uint64_t, void*) {
+        if (!c || !is_seam_mpf_subtile_pool_expanded(c->x[0])) return;
+        const auto cfg = nxrt::extras::world_override_live();
+        if (!cfg.lod_enable) return;
+        const float orig_r = c->v[3].f[0];
+        if (!std::isfinite(orig_r) || orig_r < 5.0f || orig_r > 300.0f) return;
+        const float gs = std::clamp(cfg.grass_dist_scale, 0.5f, 4.0f);
+        const float eff_gs = grass_effective_scale(gs);
+        const float step = c->v[4].f[0];
+        const float max_safe_r = (std::isfinite(step) && step > 1.0f) ? (std::min)(480.0f, 5.0f * step) : 480.0f;
+        const float margin = (gs > 1.01f) ? 40.0f : 0.0f;
+        const float new_r = std::clamp(orig_r * eff_gs + margin, 30.0f, (std::max)(orig_r, max_safe_r));
+        c->v[3].f[0] = new_r;
+        static std::atomic<int> s_last_st_r_m{-1};
+        const int rm = static_cast<int>(new_r);
+        if (s_last_st_r_m.exchange(rm, std::memory_order_relaxed) != rm) {
+            NXLOG_I("xc2-lod", "SeamMpf sub-tile active radius scaled: %.0fm -> %.0fm (grid_step=%.1fm, gs=%.2fx)",
+                    orig_r, new_r, step, gs);
+        }
+    });
+
+    nxrt::hook_add_inline(main_base + 0x893f10ull, [](::Ctx* c, uint64_t, void*) {
+        if (!c || !is_seam_mpf_subtile_pool_expanded(c->x[0])) return;
+        const auto cfg = nxrt::extras::world_override_live();
+        if (!cfg.lod_enable) return;
+        if (static_cast<uint32_t>(c->x[20]) < (kSeamSubtileMaxSlots - 1u)) {
+            c->x[20] = 0ULL;
+        }
+    });
+
+    nxrt::hook_add_entry(main_base + 0x7fedc0ull, [](::Ctx* c, uint64_t, void*) -> int {
+        if (c && c->x[0] && nxrt::extras::world_override_live().lod_enable) {
+            evict_empty_mpf_auto_chunks(c->x[0]);
+        }
+        return 0;
+    });
+
+    if (g_orig_821b40) {
+        NXLOG_I("xc2-lod", "hooked DrMdoCtlSeamAll::update (0x821b40) + seam streaming (0x82a928/0x892790) + 96MB grass pool/2MB vis_list (0x832528/0x832578) + sub-tile pool/box (0x892408/0x89263c/0x893d1c/0x893f10) + pos-cache evict (0x7fedc0) + vanilla color blend + dense inner 45m (0x802a94)");
+    }
+}
+
+static void csm_scale_res(::Ctx* c, int cascade_idx) {
+    if (!c) return;
+    const auto cfg = nxrt::extras::world_override_live();
+    if (!cfg.csm_enable) {
+        if (cascade_idx == 2 && c->x[19] && nxrt::mem::is_mapped(c->x[19] + 0x18d34ull, 4)) {
+            uint32_t cur3 = 0;
+            std::memcpy(&cur3, reinterpret_cast<const void*>(c->x[19] + 0x18d34ull), 4);
+            if (cur3 != 256u) {
+                const uint32_t v = 256u;
+                std::memcpy(reinterpret_cast<void*>(c->x[19] + 0x18d34ull), &v, 4);
+                c->x[23] = 1u;
+            }
+        }
+        return;
+    }
+    const uint32_t orig = static_cast<uint32_t>(c->x[8]);
+    if (orig < 64u || orig > 2048u) return;
+    const float rs = std::clamp(cfg.csm_res_scale, 1.0f, 4.0f);
+    uint32_t scaled = static_cast<uint32_t>(std::lround(static_cast<float>(orig) * rs));
+    scaled = (scaled + 31u) & ~63u;
+    scaled = std::clamp(scaled, 256u, 4096u);
+    c->x[8] = scaled;
+
+    if (cascade_idx == 2 && c->x[19] && nxrt::mem::is_mapped(c->x[19] + 0x18d34ull, 4)) {
+        uint32_t cur3 = 0;
+        std::memcpy(&cur3, reinterpret_cast<const void*>(c->x[19] + 0x18d34ull), 4);
+        uint32_t tgt3 = static_cast<uint32_t>(std::lround(256.0f * rs));
+        tgt3 = std::clamp((tgt3 + 31u) & ~63u, 256u, 1024u);
+        if (cur3 != tgt3) {
+            std::memcpy(reinterpret_cast<void*>(c->x[19] + 0x18d34ull), &tgt3, 4);
+            c->x[23] = 1u;
+        }
+    }
+
+    static std::atomic<uint32_t> s_last_logged_res{0};
+    if (cascade_idx == 0 && s_last_logged_res.exchange(scaled, std::memory_order_relaxed) != scaled) {
+        NXLOG_I("xc2-csm", "CSM cascade resolution live override: %u -> %u (%.2fx, dist=%.2fx, dbias=%.2fx, nbias=%.2f)",
+                orig, scaled, rs, cfg.csm_dist_scale, cfg.csm_depth_bias, cfg.csm_normal_bias);
+    }
+}
+
+static uint64_t g_csm_main_base = 0;
+
+static void csm_scale_dist(::Ctx* c, int cascade_idx) {
+    if (!c) return;
+    const auto cfg = nxrt::extras::world_override_live();
+    if (!cfg.csm_enable) return;
+    const float d = c->v[0].f[0];
+    if (!std::isfinite(d) || d <= 0.1f || d > 10000.0f) return;
+    const float ds = std::clamp(cfg.csm_dist_scale, 1.0f, 2.5f);
+    // C0 (16m) & C1 (80m) take full dist scale to push out near/mid cascade pop-in;
+    // C2 (434m) uses gentler half-slope scaling so distant draw calls do not tank FPS.
+    const float eff = (cascade_idx == 2) ? (1.0f + (ds - 1.0f) * 0.5f) : ds;
+    c->v[0].f[0] = d * eff;
+}
+
+static void csm_scale_bias(::Ctx* c, float floor_bias) {
+    if (!c) return;
+    const auto cfg = nxrt::extras::world_override_live();
+    if (!cfg.csm_enable) return;
+    uint32_t bits = static_cast<uint32_t>(c->x[8]);
+    float orig_bias = 0.0f;
+    std::memcpy(&orig_bias, &bits, 4);
+    if (!std::isfinite(orig_bias) || orig_bias <= 0.0f) return;
+    const float rs = std::clamp(cfg.csm_res_scale, 1.0f, 4.0f);
+    const float ds = std::clamp(cfg.csm_dist_scale, 1.0f, 2.5f);
+    const float bs = std::clamp(cfg.csm_depth_bias, 0.25f, 3.0f);
+    const float d32_mul = cfg.csm_d32_depth ? 0.65f : 1.0f;
+    const float d32_floor = cfg.csm_d32_depth ? (floor_bias * 0.4f) : floor_bias;
+    const float new_bias = (std::max)(d32_floor, orig_bias * (ds / rs) * bs * d32_mul);
+    std::memcpy(&bits, &new_bias, 4);
+    c->x[8] = bits;
+}
+
+static void csm_maybe_resize_char_shadow_rt(::Ctx* c, uint64_t obj, bool enable, float res_scale) {
+    if (!c || !obj || !g_csm_main_base) return;
+    if (!nxrt::mem::is_mapped(obj + 64ull, 8)) return;
+    uint64_t rt = 0;
+    std::memcpy(&rt, reinterpret_cast<const void*>(obj + 64ull), 8);
+    if (!rt || !nxrt::mem::is_mapped(rt + 2160ull, 12)) return;
+
+    float cur_sz = 0.0f;
+    uint16_t sz_enum = 0;
+    std::memcpy(&cur_sz, reinterpret_cast<const void*>(rt + 2160ull), 4);
+    std::memcpy(&sz_enum, reinterpret_cast<const void*>(rt + 2170ull), 2);
+    static constexpr float kVanillaSizeTbl[6] = {128.0f, 256.0f, 512.0f, 1024.0f, 1536.0f, 2048.0f};
+    if (sz_enum < 1 || sz_enum > 6) return;
+    const float vanilla_sz = kVanillaSizeTbl[sz_enum - 1];
+    float target_sz = vanilla_sz;
+    if (enable) {
+        uint32_t scaled = static_cast<uint32_t>(std::lround(vanilla_sz * std::clamp(res_scale, 1.0f, 4.0f)));
+        scaled = std::clamp((scaled + 31u) & ~63u, 256u, 4096u);
+        target_sz = static_cast<float>(scaled);
+    }
+    if (std::fabs(cur_sz - target_sz) < 0.5f) return;
+
+    auto fn_destroy = nxrt::fn_lookup(g_csm_main_base + 0x8df5a0ull);
+    auto fn_create = nxrt::fn_lookup(g_csm_main_base + 0x8df5b0ull);
+    if (!fn_destroy || !fn_create) return;
+    if (!nxrt::mem::is_mapped(g_csm_main_base + 0xe70970ull, 8)) return;
+    uint64_t fmt_ptr = 0;
+    std::memcpy(&fmt_ptr, reinterpret_cast<const void*>(g_csm_main_base + 0xe70970ull), 8);
+    if (!fmt_ptr || !nxrt::mem::is_mapped(fmt_ptr, 4)) return;
+    uint32_t fmt = 0;
+    std::memcpy(&fmt, reinterpret_cast<const void*>(fmt_ptr), 4);
+
+    ::Ctx saved = *c;
+    c->x[0] = rt;
+    fn_destroy(c);
+    *c = saved;
+    c->x[0] = rt;
+    c->x[1] = fmt;
+    c->x[2] = 0;
+    c->x[3] = 0;
+    c->v[0].f[0] = target_sz;
+    c->v[1].f[0] = target_sz;
+    fn_create(c);
+    *c = saved;
+    std::memcpy(reinterpret_cast<void*>(rt + 2160ull), &target_sz, 4);
+    NXLOG_I("xc2-csm", "DrPixlShadowObjDir (character/dynamic shadow) live resize: %.0f -> %.0f", cur_sz, target_sz);
+}
+
+static void compute_sim_sun_dir_301(float tod, float azim_offset_deg, float min_pitch_deg, float out_dir[3]) {
+    constexpr float kDegToRad = 3.14159265f / 180.0f;
+    float t = std::fmod(tod, 1.0f);
+    if (t < 0.0f) t += 1.0f;
+    const float hour = t * 24.0f;
+    const float min_y = std::sin(std::clamp(min_pitch_deg, 10.0f, 75.0f) * kDegToRad);
+
+    auto smoothstep_h = [](float e0, float e1, float x) -> float {
+        const float v = std::clamp((x - e0) / (e1 - e0), 0.0f, 1.0f);
+        return v * v * (3.0f - 2.0f * v);
+    };
+    auto eval_day = [&](float h, float& lx, float& ly, float& lz) {
+        const float u = std::clamp((h - 5.25f) / 14.0f, 0.0f, 1.0f);
+        const float theta = u * 3.14159265f;
+        const float tilt = 24.0f * kDegToRad;
+        lx = std::cos(theta);
+        ly = (std::max)(std::sin(theta) * std::cos(tilt), min_y);
+        lz = std::sin(theta) * std::sin(tilt);
+    };
+    auto eval_night = [&](float h, float& lx, float& ly, float& lz) {
+        const float night_h = (h >= 18.75f) ? (h - 18.75f) : (h + 5.25f);
+        const float u = std::clamp(night_h / 11.0f, 0.0f, 1.0f);
+        const float theta = u * 3.14159265f;
+        const float tilt = 32.0f * kDegToRad;
+        lx = -std::cos(theta);
+        ly = (std::max)(std::sin(theta) * std::cos(tilt), (std::max)(min_y, 0.2588f));
+        lz = -std::sin(theta) * std::sin(tilt);
+    };
+
+    float lx = 0.0f, ly = 1.0f, lz = 0.0f;
+    if (hour >= 5.25f && hour < 5.75f) {
+        float nx = 0.0f, ny = 1.0f, nz = 0.0f, dx = 0.0f, dy = 1.0f, dz = 0.0f;
+        eval_night(hour, nx, ny, nz);
+        eval_day(hour, dx, dy, dz);
+        const float w = smoothstep_h(5.25f, 5.75f, hour);
+        lx = nx + (dx - nx) * w;
+        ly = ny + (dy - ny) * w;
+        lz = nz + (dz - nz) * w;
+    } else if (hour >= 5.75f && hour < 18.75f) {
+        eval_day(hour, lx, ly, lz);
+    } else if (hour >= 18.75f && hour < 19.25f) {
+        float dx = 0.0f, dy = 1.0f, dz = 0.0f, nx = 0.0f, ny = 1.0f, nz = 0.0f;
+        eval_day(hour, dx, dy, dz);
+        eval_night(hour, nx, ny, nz);
+        const float w = smoothstep_h(18.75f, 19.25f, hour);
+        lx = dx + (nx - dx) * w;
+        ly = dy + (ny - dy) * w;
+        lz = dz + (nz - dz) * w;
+    } else {
+        eval_night(hour, lx, ly, lz);
+    }
+
+    const float base_azim = (143.0f + azim_offset_deg) * kDegToRad;
+    const float ca = std::cos(base_azim);
+    const float sa = std::sin(base_azim);
+    const float rx = lx * ca - lz * sa;
+    const float rz = lx * sa + lz * ca;
+    const float len = std::sqrt(rx * rx + ly * ly + rz * rz);
+    const float inv = (len > 1e-5f) ? (1.0f / len) : 1.0f;
+    out_dir[0] = rx * inv;
+    out_dir[1] = ly * inv;
+    out_dir[2] = rz * inv;
+}
+
+static void sample_xc2_light_snapshot_301(uint64_t main_base) {
+    // One-time: the official toon gradient LUTs go from the player's own bf2 archive to the PBR composite (XC2 toon_grad).
+    xc2::toon_grad::ensure_loaded();
+    auto read_t = [](uint64_t addr, auto& out) -> bool {
+        if (addr < 0x10000ull || addr > (UINT64_MAX - sizeof(out))) return false;
+        if (!nxrt::mem::is_mapped(addr, sizeof(out))) return false;
+        std::memcpy(&out, reinterpret_cast<const void*>(addr), sizeof(out));
+        return true;
+    };
+    {
+        float v_mat[16] = {}, vp_mat[16] = {};
+        if (read_t(main_base + 0x11a9a60ull, v_mat) && read_t(main_base + 0x11a9ae0ull, vp_mat)) {
+            nxrt::extras::pbr_set_camera_matrices(v_mat, vp_mat);
+        }
+    }
+    auto norm3 = [](const float v[3], float out[3], float sign) -> bool {
+        if (!std::isfinite(v[0]) || !std::isfinite(v[1]) || !std::isfinite(v[2])) return false;
+        const float len = std::sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]);
+        if (len < 1e-5f) return false;
+        const float inv = sign / len;
+        out[0] = v[0] * inv;
+        out[1] = v[1] * inv;
+        out[2] = v[2] * inv;
+        return true;
+    };
+    auto finite3 = [](const float v[3]) -> bool {
+        return std::isfinite(v[0]) && std::isfinite(v[1]) && std::isfinite(v[2]) &&
+               std::fabs(v[0]) < 1e6f && std::fabs(v[1]) < 1e6f && std::fabs(v[2]) < 1e6f;
+    };
+
+    uint64_t ctx = 0;
+    if (!read_t(main_base + 0x11c4090ull, ctx) || !ctx) return;
+    uint64_t light_man = 0;
+    if (!read_t(ctx + 1456ull, light_man) || !light_man) return;
+
+    // Verify core DrLightMan span is mapped before reading fields.
+    if (light_man < 0x10000ull || !nxrt::mem::is_mapped(light_man, 448)) return;
+
+    nxrt::extras::PbrLightSnapshot snap{};
+
+    float sun_travel[3] = {}, sun_col[3] = {}, amb_col[3] = {}, char_travel[3] = {};
+    float sun_int = 0.0f;
+    int32_t dir_count = 0;
+    if (!read_t(light_man + 272ull, sun_travel) ||
+        !read_t(light_man + 288ull, sun_col) ||
+        !read_t(light_man + 300ull, amb_col) ||
+        !read_t(light_man + 336ull, char_travel) ||
+        !read_t(light_man + 352ull, sun_int) ||
+        !read_t(light_man + 360ull, dir_count)) {
+        return;
+    }
+
+    if (!norm3(sun_travel, snap.sun_dir_ws, -1.0f)) {
+        snap.sun_dir_ws[0] = 0.0f; snap.sun_dir_ws[1] = 1.0f; snap.sun_dir_ws[2] = 0.0f;
+    }
+    if (finite3(sun_col)) {
+        snap.sun_color[0] = (std::max)(0.0f, sun_col[0]);
+        snap.sun_color[1] = (std::max)(0.0f, sun_col[1]);
+        snap.sun_color[2] = (std::max)(0.0f, sun_col[2]);
+    }
+    snap.sun_intensity = std::isfinite(sun_int) ? (std::max)(0.0f, sun_int) : 0.0f;
+
+    float tod = -1.0f;
+    if (read_t(ctx + 7520ull, tod) && std::isfinite(tod) && tod >= 0.0f && tod <= 2.0f) {
+        tod = std::fmod(tod, 1.0f);
+        if (tod < 0.0f) tod += 1.0f;
+        snap.has_time_of_day = true;
+        snap.time_of_day = tod;
+    }
+
+    const auto wcfg = nxrt::extras::world_override_live();
+    const auto dbg_cfg = nxrt::extras::pbr_debug_live();
+    if (dbg_cfg.sim_sun_arc && snap.has_time_of_day) {
+        const float min_pitch = wcfg.csm_enable ? wcfg.csm_min_sun_pitch : 12.0f;
+        compute_sim_sun_dir_301(snap.time_of_day, dbg_cfg.sim_sun_azim_offset, min_pitch, snap.sun_dir_ws);
+        snap.sun_simulated = true;
+    }
+
+    if (finite3(amb_col)) {
+        snap.ambient_color[0] = (std::max)(0.0f, amb_col[0]);
+        snap.ambient_color[1] = (std::max)(0.0f, amb_col[1]);
+        snap.ambient_color[2] = (std::max)(0.0f, amb_col[2]);
+    }
+    if (!norm3(char_travel, snap.char_dir_ws, -1.0f)) {
+        snap.char_dir_ws[0] = snap.sun_dir_ws[0];
+        snap.char_dir_ws[1] = snap.sun_dir_ws[1];
+        snap.char_dir_ws[2] = snap.sun_dir_ws[2];
+    }
+
+    if (dir_count >= 2) {
+        float sec_col[3] = {}, sec_travel[3] = {};
+        if (read_t(light_man + 376ull, sec_col) && read_t(light_man + 416ull, sec_travel) &&
+            finite3(sec_col) && norm3(sec_travel, snap.sec_dir_ws, -1.0f)) {
+            snap.has_secondary_dir = true;
+            snap.sec_color[0] = (std::max)(0.0f, sec_col[0]);
+            snap.sec_color[1] = (std::max)(0.0f, sec_col[1]);
+            snap.sec_color[2] = (std::max)(0.0f, sec_col[2]);
+        }
+    }
+
+    float cam_pos[3] = {};
+    const bool have_cam = read_t(main_base + 0x11a9b20ull, cam_pos) && finite3(cam_pos);
+
+    auto smoothstep_f = [](float e0, float e1, float x) -> float {
+        const float v = std::clamp((x - e0) / (e1 - e0), 0.0f, 1.0f);
+        return v * v * (3.0f - 2.0f * v);
+    };
+    const float sun_luma = 0.2126f * snap.sun_color[0] + 0.7152f * snap.sun_color[1] + 0.0722f * snap.sun_color[2];
+    const float raw_sun_weight = smoothstep_f(0.02f, 0.35f, snap.sun_intensity) *
+                                 smoothstep_f(0.08f, 0.65f, sun_luma);
+
+    {
+        static std::mutex s_smooth_mu;
+        static struct {
+            bool initialized = false;
+            std::chrono::steady_clock::time_point last_tp{};
+            bool prev_has_tod = false;
+            float prev_tod = 0.0f;
+            bool prev_sim = false;
+            bool prev_have_cam = false;
+            float prev_cam_pos[3] = {};
+            float sun_weight = 0.0f;
+            float sun_intensity = 0.0f;
+            float sun_color[3] = {1.0f, 1.0f, 1.0f};
+            float sun_dir_ws[3] = {0.0f, 1.0f, 0.0f};
+        } s_smooth;
+
+        const auto now_tp = std::chrono::steady_clock::now();
+        std::lock_guard<std::mutex> lk(s_smooth_mu);
+        const float dt = s_smooth.initialized
+            ? std::chrono::duration<float>(now_tp - s_smooth.last_tp).count()
+            : 0.0f;
+
+        if (s_smooth.initialized && dt < 1e-4f) {
+            snap.sun_weight = s_smooth.sun_weight;
+            snap.sun_intensity = s_smooth.sun_intensity;
+            for (int i = 0; i < 3; ++i) {
+                snap.sun_color[i] = s_smooth.sun_color[i];
+                snap.sun_dir_ws[i] = s_smooth.sun_dir_ws[i];
+            }
+        } else {
+            bool hard_reset = !s_smooth.initialized || (wcfg.sun_smooth_time <= 0.01f) || (dt > 0.5f);
+            if (!hard_reset && have_cam && s_smooth.prev_have_cam) {
+                const float dx = cam_pos[0] - s_smooth.prev_cam_pos[0];
+                const float dy = cam_pos[1] - s_smooth.prev_cam_pos[1];
+                const float dz = cam_pos[2] - s_smooth.prev_cam_pos[2];
+                if (dx * dx + dy * dy + dz * dz > 50.0f * 50.0f) {
+                    hard_reset = true;
+                }
+            }
+
+            if (hard_reset) {
+                s_smooth.initialized = true;
+                s_smooth.sun_weight = raw_sun_weight;
+                s_smooth.sun_intensity = snap.sun_intensity;
+                for (int i = 0; i < 3; ++i) {
+                    s_smooth.sun_color[i] = snap.sun_color[i];
+                    s_smooth.sun_dir_ws[i] = snap.sun_dir_ws[i];
+                }
+            } else {
+                float tau_w = std::clamp(wcfg.sun_smooth_time, 0.05f, 4.0f);
+                float tau_dir = (std::max)(0.25f, tau_w * 0.5f);
+                if (snap.has_time_of_day && s_smooth.prev_has_tod) {
+                    float tod_delta = std::fabs(snap.time_of_day - s_smooth.prev_tod);
+                    if (tod_delta > 0.5f) tod_delta = 1.0f - tod_delta;
+                    if (tod_delta > 0.04f || (dt > 1e-4f && (tod_delta / dt) > 0.03f)) {
+                        tau_w = (std::min)(tau_w, 0.12f);
+                        tau_dir = (std::min)(tau_dir, 0.12f);
+                    }
+                }
+                if (snap.sun_simulated != s_smooth.prev_sim) {
+                    tau_w = (std::min)(tau_w, 0.12f);
+                    tau_dir = (std::min)(tau_dir, 0.12f);
+                }
+
+                const float dt_clamped = std::clamp(dt, 1e-4f, 0.1f);
+                const float alpha_w = 1.0f - std::exp(-dt_clamped / tau_w);
+                const float alpha_dir = 1.0f - std::exp(-dt_clamped / tau_dir);
+
+                s_smooth.sun_weight += (raw_sun_weight - s_smooth.sun_weight) * alpha_w;
+                s_smooth.sun_intensity += (snap.sun_intensity - s_smooth.sun_intensity) * alpha_w;
+                for (int i = 0; i < 3; ++i) {
+                    s_smooth.sun_color[i] += (snap.sun_color[i] - s_smooth.sun_color[i]) * alpha_w;
+                }
+
+                const float dot = s_smooth.sun_dir_ws[0] * snap.sun_dir_ws[0] +
+                                  s_smooth.sun_dir_ws[1] * snap.sun_dir_ws[1] +
+                                  s_smooth.sun_dir_ws[2] * snap.sun_dir_ws[2];
+                if (dot < -0.95f) {
+                    for (int i = 0; i < 3; ++i) s_smooth.sun_dir_ws[i] = snap.sun_dir_ws[i];
+                } else {
+                    float bx = s_smooth.sun_dir_ws[0] + (snap.sun_dir_ws[0] - s_smooth.sun_dir_ws[0]) * alpha_dir;
+                    float by = s_smooth.sun_dir_ws[1] + (snap.sun_dir_ws[1] - s_smooth.sun_dir_ws[1]) * alpha_dir;
+                    float bz = s_smooth.sun_dir_ws[2] + (snap.sun_dir_ws[2] - s_smooth.sun_dir_ws[2]) * alpha_dir;
+                    const float blen = std::sqrt(bx * bx + by * by + bz * bz);
+                    if (blen > 1e-5f) {
+                        const float inv = 1.0f / blen;
+                        s_smooth.sun_dir_ws[0] = bx * inv;
+                        s_smooth.sun_dir_ws[1] = by * inv;
+                        s_smooth.sun_dir_ws[2] = bz * inv;
+                    } else {
+                        for (int i = 0; i < 3; ++i) s_smooth.sun_dir_ws[i] = snap.sun_dir_ws[i];
+                    }
+                }
+            }
+
+            s_smooth.last_tp = now_tp;
+            s_smooth.prev_has_tod = snap.has_time_of_day;
+            s_smooth.prev_tod = snap.time_of_day;
+            s_smooth.prev_sim = snap.sun_simulated;
+            s_smooth.prev_have_cam = have_cam;
+            if (have_cam) {
+                for (int i = 0; i < 3; ++i) s_smooth.prev_cam_pos[i] = cam_pos[i];
+            }
+
+            snap.sun_weight = s_smooth.sun_weight;
+            snap.sun_intensity = s_smooth.sun_intensity;
+            for (int i = 0; i < 3; ++i) {
+                snap.sun_color[i] = s_smooth.sun_color[i];
+                snap.sun_dir_ws[i] = s_smooth.sun_dir_ws[i];
+            }
+        }
+    }
+    snap.sun_active = (snap.sun_weight > 0.05f);
+
+    struct RankedLight {
+        nxrt::extras::PbrPointLight pt;
+        float score = 0.0f;
+    };
+    RankedLight cands[512];
+    uint32_t cand_count = 0;
+
+    auto push_candidate = [&](const float pos[3], const float col[3], float rad) {
+        if (!finite3(pos) || !finite3(col) || !std::isfinite(rad) || rad <= 0.05f || rad >= 5000.0f) return;
+        const float r = (std::max)(0.0f, col[0]);
+        const float g = (std::max)(0.0f, col[1]);
+        const float b = (std::max)(0.0f, col[2]);
+        const float max_c = (std::max)({r, g, b});
+        if (max_c <= 1e-4f) return;
+        ++snap.visible_point_lights;
+        const float luma = 0.2126f * r + 0.7152f * g + 0.0722f * b;
+        float score = luma * rad;
+        if (have_cam) {
+            const float dx = pos[0] - cam_pos[0];
+            const float dy = pos[1] - cam_pos[1];
+            const float dz = pos[2] - cam_pos[2];
+            const float dist_sq = dx * dx + dy * dy + dz * dz;
+            score = (luma * rad * rad) / (dist_sq + rad * rad + 1.0f);
+        }
+        if (cand_count < std::size(cands)) {
+            RankedLight& rl = cands[cand_count++];
+            rl.pt.pos_ws[0] = pos[0];
+            rl.pt.pos_ws[1] = pos[1];
+            rl.pt.pos_ws[2] = pos[2];
+            rl.pt.radius = rad;
+            rl.pt.color[0] = r;
+            rl.pt.color[1] = g;
+            rl.pt.color[2] = b;
+            rl.pt.intensity = luma;
+            rl.score = score;
+        }
+    };
+
+    auto sample_tiled_collector = [&]() {
+        uint64_t dr_draw = 0, dr_light_pass = 0, pos_collector = 0, tiled = 0;
+        if (!read_t(ctx + 128ull, dr_draw) || !dr_draw) return;
+        if (!read_t(dr_draw + 24ull, dr_light_pass) || !dr_light_pass) return;
+        if (!read_t(dr_light_pass + 80ull, pos_collector) || !pos_collector) return;
+        if (!read_t(pos_collector + 32ull, tiled) || tiled < 0x10000ull) return;
+        if (!nxrt::mem::is_mapped(tiled, 928)) return;
+
+        int32_t ring_idx = -1;
+        if (!read_t(main_base + 0x11c4f40ull, ring_idx) || ring_idx < 0 || ring_idx >= 4) return;
+
+        uint64_t cam_man = 0, cam = 0;
+        if (!read_t(ctx + 1448ull, cam_man) || !cam_man) return;
+        if (!read_t(cam_man + 16ull, cam) || cam < 0x10000ull) return;
+        if (!nxrt::mem::is_mapped(cam, 128)) return;
+
+        float m0[3] = {}, m1[3] = {}, m2[3] = {}, tv[3] = {};
+        if (!read_t(cam + 64ull, m0) ||
+            !read_t(cam + 80ull, m1) ||
+            !read_t(cam + 96ull, m2) ||
+            !read_t(cam + 112ull, tv)) {
+            return;
+        }
+        if (!finite3(m0) || !finite3(m1) || !finite3(m2) || !finite3(tv)) return;
+        auto len_sq_ok = [](const float v[3]) {
+            const float ls = v[0] * v[0] + v[1] * v[1] + v[2] * v[2];
+            return ls >= 0.5f && ls <= 2.0f;
+        };
+        if (!len_sq_ok(m0) || !len_sq_ok(m1) || !len_sq_ok(m2)) return;
+
+        auto vs_to_ws = [&](const float v[3], float out[3]) {
+            const float dx = v[0] - tv[0];
+            const float dy = v[1] - tv[1];
+            const float dz = v[2] - tv[2];
+            out[0] = dx * m0[0] + dy * m0[1] + dz * m0[2];
+            out[1] = dx * m1[0] + dy * m1[1] + dz * m1[2];
+            out[2] = dx * m2[0] + dy * m2[1] + dz * m2[2];
+        };
+
+        uint32_t pt_count = 0, sp_count = 0;
+        if (!read_t(tiled + 232ull, pt_count)) pt_count = 0;
+        if (!read_t(tiled + 236ull, sp_count)) sp_count = 0;
+        if (pt_count > 256u) pt_count = 256u;
+        if (sp_count > 256u) sp_count = 256u;
+
+        uint64_t pt_buf = 0, sp_buf = 0;
+        read_t(tiled + 24ull + static_cast<uint64_t>(ring_idx) * 8ull, pt_buf);
+        read_t(tiled + 80ull + static_cast<uint64_t>(ring_idx) * 8ull, sp_buf);
+
+        auto ingest_tiled_buf = [&](uint64_t buf, uint32_t count, uint64_t stride) {
+            if (buf < 0x10000ull || count == 0) return;
+            if (!nxrt::mem::is_mapped(buf, static_cast<size_t>(count) * stride)) return;
+            for (uint32_t i = 0; i < count; ++i) {
+                const uint64_t entry = buf + static_cast<uint64_t>(i) * stride;
+                float col[3] = {}, pos_vs[3] = {}, rad = 0.0f;
+                if (!read_t(entry + 0ull, col) ||
+                    !read_t(entry + 16ull, pos_vs) ||
+                    !read_t(entry + 28ull, rad)) {
+                    break;
+                }
+                ++snap.total_point_lights;
+                if (!finite3(pos_vs)) continue;
+                float pos[3] = {};
+                vs_to_ws(pos_vs, pos);
+                push_candidate(pos, col, rad);
+            }
+        };
+
+        ingest_tiled_buf(pt_buf, pt_count, 48ull);
+        ingest_tiled_buf(sp_buf, sp_count, 64ull);
+    };
+
+    auto walk_list = [&](uint64_t head_off, uint32_t max_nodes, uint64_t col_off, uint64_t rad_off) {
+        uint64_t node = 0;
+        if (!read_t(light_man + head_off, node)) return;
+        for (uint32_t i = 0; i < max_nodes && node >= 0x10000ull; ++i) {
+            if (!nxrt::mem::is_mapped(node, rad_off + 4ull)) break;
+            ++snap.total_point_lights;
+            uint64_t next = 0;
+            uint32_t flags = 0;
+            float pos[3] = {}, col[3] = {}, rad = 0.0f;
+            if (!read_t(node + 16ull, next) ||
+                !read_t(node + 28ull, flags) ||
+                !read_t(node + 112ull, pos) ||
+                !read_t(node + col_off, col) ||
+                !read_t(node + rad_off, rad)) {
+                break;
+            }
+            if ((flags & 0x40800001u) == 0u) {
+                push_candidate(pos, col, rad);
+            }
+            if (next == node) break;
+            node = next;
+        }
+    };
+
+    sample_tiled_collector();
+    if (snap.total_point_lights == 0) {
+        walk_list(32ull, 256u, 144ull, 156ull);  // DrPointLight list (0xc0 stride)
+        walk_list(48ull, 128u, 176ull, 192ull);  // DrSpotLight list (0xf0 stride)
+    }
+
+    if (cand_count > nxrt::extras::PbrLightSnapshot::kMaxPointLights) {
+        std::partial_sort(cands, cands + nxrt::extras::PbrLightSnapshot::kMaxPointLights, cands + cand_count,
+                          [](const RankedLight& a, const RankedLight& b) { return a.score > b.score; });
+    } else if (cand_count > 1) {
+        std::sort(cands, cands + cand_count,
+                  [](const RankedLight& a, const RankedLight& b) { return a.score > b.score; });
+    }
+    snap.point_light_count = (std::min)(cand_count, nxrt::extras::PbrLightSnapshot::kMaxPointLights);
+    for (uint32_t i = 0; i < snap.point_light_count; ++i) {
+        snap.point_lights[i] = cands[i].pt;
+    }
+
+    snap.valid = true;
+    nxrt::extras::pbr_set_light_snapshot(snap);
+
+    static std::mutex s_log_mu;
+    static struct {
+        bool initialized = false;
+        int last_sun_flag = -1;
+        bool last_has_sec = false;
+        float last_sun_dir[3] = {0.0f, 1.0f, 0.0f};
+        float last_sec_dir[3] = {0.0f, 1.0f, 0.0f};
+        float last_sun_col[3] = {0.0f, 0.0f, 0.0f};
+        int64_t last_log_ms = 0;
+    } s_log;
+
+    const int sun_flag = snap.sun_active ? 1 : 0;
+    bool should_log = false;
+    {
+        const auto now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count();
+        std::lock_guard<std::mutex> lk(s_log_mu);
+        const bool first = !s_log.initialized;
+        const bool sun_flipped = (s_log.last_sun_flag != sun_flag);
+        const float sun_dot = snap.sun_dir_ws[0] * s_log.last_sun_dir[0] +
+                              snap.sun_dir_ws[1] * s_log.last_sun_dir[1] +
+                              snap.sun_dir_ws[2] * s_log.last_sun_dir[2];
+        const bool sun_dir_changed = (sun_dot < 0.9994f);
+        bool sec_dir_changed = (snap.has_secondary_dir != s_log.last_has_sec);
+        if (snap.has_secondary_dir && s_log.last_has_sec) {
+            const float sec_dot = snap.sec_dir_ws[0] * s_log.last_sec_dir[0] +
+                                  snap.sec_dir_ws[1] * s_log.last_sec_dir[1] +
+                                  snap.sec_dir_ws[2] * s_log.last_sec_dir[2];
+            if (sec_dot < 0.9994f) sec_dir_changed = true;
+        }
+        const bool col_changed =
+            (std::fabs(snap.sun_color[0] - s_log.last_sun_col[0]) > 0.25f) ||
+            (std::fabs(snap.sun_color[1] - s_log.last_sun_col[1]) > 0.25f) ||
+            (std::fabs(snap.sun_color[2] - s_log.last_sun_col[2]) > 0.25f);
+        const int64_t elapsed = now_ms - s_log.last_log_ms;
+        if (first || sun_flipped || elapsed >= 10000 ||
+            ((sun_dir_changed || sec_dir_changed || col_changed) && elapsed >= 1000)) {
+            should_log = true;
+            s_log.initialized = true;
+            s_log.last_sun_flag = sun_flag;
+            s_log.last_has_sec = snap.has_secondary_dir;
+            for (int i = 0; i < 3; ++i) {
+                s_log.last_sun_dir[i] = snap.sun_dir_ws[i];
+                s_log.last_sec_dir[i] = snap.sec_dir_ws[i];
+                s_log.last_sun_col[i] = snap.sun_color[i];
+            }
+            s_log.last_log_ms = now_ms;
+        }
+    }
+
+    if (should_log) {
+        const int tod_mins = snap.has_time_of_day ? (static_cast<int>(snap.time_of_day * 1440.0f) % 1440) : 0;
+        const int tod_hh = tod_mins / 60;
+        const int tod_mm = tod_mins % 60;
+        const float tod_raw = snap.has_time_of_day ? snap.time_of_day : -1.0f;
+        const int sim_flag = snap.sun_simulated ? 1 : 0;
+        if (snap.has_secondary_dir) {
+            NXLOG_I("xc2-light",
+                    "snapshot: sun=%d w=%.2f dc=%d tod=%02d:%02d(%.3f) sim=%d dir=(%.2f,%.2f,%.2f) col=(%.2f,%.2f,%.2f) int=%.2f "
+                    "amb=(%.2f,%.2f,%.2f) chr=(%.2f,%.2f,%.2f) sec=(%.2f,%.2f,%.2f) "
+                    "scol=(%.2f,%.2f,%.2f) pts=%u/%u/%u",
+                    sun_flag, snap.sun_weight, dir_count, tod_hh, tod_mm, tod_raw, sim_flag,
+                    snap.sun_dir_ws[0], snap.sun_dir_ws[1], snap.sun_dir_ws[2],
+                    snap.sun_color[0], snap.sun_color[1], snap.sun_color[2], snap.sun_intensity,
+                    snap.ambient_color[0], snap.ambient_color[1], snap.ambient_color[2],
+                    snap.char_dir_ws[0], snap.char_dir_ws[1], snap.char_dir_ws[2],
+                    snap.sec_dir_ws[0], snap.sec_dir_ws[1], snap.sec_dir_ws[2],
+                    snap.sec_color[0], snap.sec_color[1], snap.sec_color[2],
+                    snap.point_light_count, snap.visible_point_lights, snap.total_point_lights);
+        } else {
+            NXLOG_I("xc2-light",
+                    "snapshot: sun=%d w=%.2f dc=%d tod=%02d:%02d(%.3f) sim=%d dir=(%.2f,%.2f,%.2f) col=(%.2f,%.2f,%.2f) int=%.2f "
+                    "amb=(%.2f,%.2f,%.2f) chr=(%.2f,%.2f,%.2f) pts=%u/%u/%u",
+                    sun_flag, snap.sun_weight, dir_count, tod_hh, tod_mm, tod_raw, sim_flag,
+                    snap.sun_dir_ws[0], snap.sun_dir_ws[1], snap.sun_dir_ws[2],
+                    snap.sun_color[0], snap.sun_color[1], snap.sun_color[2], snap.sun_intensity,
+                    snap.ambient_color[0], snap.ambient_color[1], snap.ambient_color[2],
+                    snap.char_dir_ws[0], snap.char_dir_ws[1], snap.char_dir_ws[2],
+                    snap.point_light_count, snap.visible_point_lights, snap.total_point_lights);
+        }
+
+        uint64_t dl_node = 0;
+        if (read_t(light_man + 16ull, dl_node)) {
+            for (uint32_t i = 0; i < 6u && dl_node >= 0x10000ull; ++i) {
+                if (!nxrt::mem::is_mapped(dl_node, 152ull)) break;
+                uint64_t next = 0;
+                uint32_t flags = 0;
+                float dl_dir[3] = {}, dl_col[3] = {}, dl_int = 0.0f;
+                if (!read_t(dl_node + 16ull, next) ||
+                    !read_t(dl_node + 28ull, flags) ||
+                    !read_t(dl_node + 112ull, dl_dir) ||
+                    !read_t(dl_node + 128ull, dl_col) ||
+                    !read_t(dl_node + 144ull, dl_int)) {
+                    break;
+                }
+                NXLOG_I("xc2-light",
+                        "dir_list[%u]: fl=0x%x dir=(%.2f,%.2f,%.2f) col=(%.2f,%.2f,%.2f) int=%.2f",
+                        i, flags, dl_dir[0], dl_dir[1], dl_dir[2],
+                        dl_col[0], dl_col[1], dl_col[2], dl_int);
+                if (next == dl_node) break;
+                dl_node = next;
+            }
+        }
+    }
+}
+
+static void arm_csm_shadow_hooks_301(uint64_t main_base) {
+    static std::atomic<bool> s_armed{false};
+    if (s_armed.exchange(true, std::memory_order_relaxed)) return;
+    g_csm_main_base = main_base;
+
+    // Cascade 0/1/2 resolution, split distances (env[908/912/916] = 16/80/434m), and per-cascade depth bias in DrPixlShadowCacheMan::update (0x7100845f20)
+    nxrt::hook_add_inline(main_base + 0x846078ull, [](::Ctx* c, uint64_t, void*) { csm_scale_res(c, 0); });
+    nxrt::hook_add_inline(main_base + 0x846158ull, [](::Ctx* c, uint64_t, void*) { csm_scale_res(c, 1); });
+    nxrt::hook_add_inline(main_base + 0x846244ull, [](::Ctx* c, uint64_t, void*) { csm_scale_res(c, 2); });
+
+    nxrt::hook_add_inline(main_base + 0x84609cull, [](::Ctx* c, uint64_t, void*) { csm_scale_dist(c, 0); });
+    nxrt::hook_add_inline(main_base + 0x846180ull, [](::Ctx* c, uint64_t, void*) { csm_scale_dist(c, 1); });
+    nxrt::hook_add_inline(main_base + 0x84626cull, [](::Ctx* c, uint64_t, void*) { csm_scale_dist(c, 2); });
+
+    nxrt::hook_add_inline(main_base + 0x84610cull, [](::Ctx* c, uint64_t, void*) { csm_scale_bias(c, 2.5e-5f); });
+    nxrt::hook_add_inline(main_base + 0x8461f8ull, [](::Ctx* c, uint64_t, void*) { csm_scale_bias(c, 1.2e-4f); });
+    nxrt::hook_add_inline(main_base + 0x8462ccull, [](::Ctx* c, uint64_t, void*) { csm_scale_bias(c, 5.0e-4f); });
+
+    // DrPixlShadowCacheMan::update (0x7100845f20): override baked overhead env[892] shadow pitch with true or simulated sun elevation
+    nxrt::hook_add_inline(main_base + 0x8463a8ull, [](::Ctx* c, uint64_t, void*) {
+        if (!c) return;
+        const auto cfg = nxrt::extras::world_override_live();
+        const auto dbg = nxrt::extras::pbr_debug_live();
+        if (!cfg.csm_enable || (!cfg.csm_true_sun_angle && !dbg.sim_sun_arc)) return;
+        const float orig_zenith = c->v[2].f[0];
+        float sx = c->v[0].f[0];
+        float sz = c->v[1].f[0];
+        float sy = 0.0f;
+        bool use_sim = false;
+        if (dbg.sim_sun_arc) {
+            const auto snap = nxrt::extras::pbr_light_snapshot();
+            if (snap.valid && snap.sun_simulated) {
+                sx = -snap.sun_dir_ws[0];
+                sy = -snap.sun_dir_ws[1];
+                sz = -snap.sun_dir_ws[2];
+                c->v[0].f[0] = sx;
+                c->v[1].f[0] = sz;
+                use_sim = true;
+            }
+        }
+        if (!use_sim) {
+            if (!cfg.csm_true_sun_angle) return;
+            const uint64_t sun_ptr = c->x[8];
+            if (!sun_ptr || !nxrt::mem::is_mapped(sun_ptr + 272ull, 12)) return;
+            std::memcpy(&sy, reinterpret_cast<const void*>(sun_ptr + 276ull), 4);
+        }
+        if (!std::isfinite(sx) || !std::isfinite(sy) || !std::isfinite(sz)) return;
+        const float horiz = std::hypot(sx, sz);
+        if (horiz < 1e-4f && std::fabs(sy) < 1e-4f) return;
+        const float true_pitch = std::atan2(std::fabs(sy), horiz) * 57.2957795f;
+        const float min_p = std::clamp(cfg.csm_min_sun_pitch, 10.0f, 75.0f);
+        const float applied = std::clamp(true_pitch, min_p, 85.0f);
+        // env[892] is zenith angle (y = -cos(theta), xz = sin(theta)*horiz)
+        const float applied_zenith = 90.0f - applied;
+        static std::atomic<float> s_last_logged{-999.0f};
+        const float prev = s_last_logged.load(std::memory_order_relaxed);
+        if (prev < -100.0f || std::fabs(applied - prev) >= 2.0f) {
+            s_last_logged.store(applied, std::memory_order_relaxed);
+            NXLOG_I("xc2-csm", "shadow pitch override (%s): env_zenith=%.1f deg (elev=%.1f), sun=(%.3f,%.3f,%.3f) true_elev=%.1f deg -> elev=%.1f deg (zenith=%.1f, min=%.0f)",
+                    use_sim ? "sim" : "engine", orig_zenith, 90.0f - orig_zenith, sx, sy, sz, true_pitch, applied, applied_zenith, min_p);
+        }
+        c->v[2].f[0] = applied_zenith;
+    });
+
+    // SunShadowMask pass (0x7100841b30): capture CSM cascades 0..2 matrices + keep gDistAlpha[0] in lockstep with csm_char_dist
+    nxrt::hook_add_inline(main_base + 0x8422b8ull, [](::Ctx* c, uint64_t, void*) {
+        if (!c) return;
+        const uint64_t sman = c->x[23];
+        if (sman && nxrt::mem::is_mapped(sman + 0x5c50ull, 0x12830ull - 0x5c50ull)) {
+            static constexpr uint64_t kCascBase[3] = {0x5c50ull, 0xc1f0ull, 0x12790ull};
+            static constexpr uint64_t kMatOff[3]   = {0x5cb0ull, 0xc250ull, 0x127f0ull};
+            static std::atomic<uint64_t> s_csm_serial{0};
+            nxrt::extras::PbrCsmSnapshot snap;
+            bool ok = true;
+            for (int i = 0; i < 3; ++i) {
+                float hdr[4] = {};
+                std::memcpy(hdr, reinterpret_cast<const void*>(sman + kCascBase[i]), sizeof hdr);
+                snap.dist[i] = hdr[0];
+                snap.bias[i] = hdr[2];
+                snap.zdepth[i] = hdr[3];
+                std::memcpy(snap.mat[i], reinterpret_cast<const void*>(sman + kMatOff[i]), sizeof(snap.mat[i]));
+                if (!std::isfinite(snap.dist[i]) || !std::isfinite(snap.bias[i]) || !std::isfinite(snap.zdepth[i])) {
+                    ok = false;
+                }
+                for (float v : snap.mat[i]) {
+                    if (!std::isfinite(v)) ok = false;
+                }
+            }
+            if (ok) {
+                snap.valid = true;
+                snap.serial = s_csm_serial.fetch_add(1, std::memory_order_relaxed) + 1;
+                nxrt::extras::pbr_set_csm_snapshot(snap);
+                static bool s_logged_csm_mat = false;
+                if (!s_logged_csm_mat) {
+                    s_logged_csm_mat = true;
+                    const float* m = snap.mat[0];
+                    NXLOG_I("xc2-csm",
+                            "captured CSM0..2 mats: dist=(%.2f,%.2f,%.2f) bias=(%.6g,%.6g,%.6g) zdepth=(%.1f,%.1f,%.1f) "
+                            "gMat1=[%.5f,%.5f,%.5f,%.5f | %.5f,%.5f,%.5f,%.5f | %.5f,%.5f,%.5f,%.5f | %.5f,%.5f,%.5f,%.5f]",
+                            snap.dist[0], snap.dist[1], snap.dist[2],
+                            snap.bias[0], snap.bias[1], snap.bias[2],
+                            snap.zdepth[0], snap.zdepth[1], snap.zdepth[2],
+                            m[0], m[1], m[2], m[3], m[4], m[5], m[6], m[7],
+                            m[8], m[9], m[10], m[11], m[12], m[13], m[14], m[15]);
+                }
+            }
+        }
+        if (!c->x[2]) return;
+        const auto cfg = nxrt::extras::world_override_live();
+        if (!cfg.csm_enable) return;
+        const float char_scale = std::clamp(cfg.csm_char_dist, 10.0f, 100.0f) / 100.0f;
+        if (std::fabs(char_scale - 1.0f) <= 1e-4f) return;
+        const uint64_t buf = c->x[2];
+        if (!nxrt::mem::is_mapped(buf, 16)) return;
+        float vals[4];
+        std::memcpy(vals, reinterpret_cast<const void*>(buf), sizeof vals);
+        vals[0] *= char_scale;
+        vals[1] *= char_scale;
+        std::memcpy(reinterpret_cast<void*>(buf), vals, sizeof vals);
+    });
+
+    // SunShadowMask pass (0x7100841b30): soften & slow native cloud shadow (shadowCloudSize / shadowCloudStr / shadowCloudScrollSpeed)
+    nxrt::hook_add_inline(main_base + 0x8429bcull, [](::Ctx* c, uint64_t, void*) {
+        if (!c) return;
+        const auto cfg = nxrt::extras::world_override_live();
+        if (!cfg.cloud_shadow_override) return;
+        const float orig = c->v[0].f[0];
+        if (!std::isfinite(orig) || orig <= 1e-3f) return;
+        const float scl = std::clamp(cfg.cloud_shadow_scale, 0.5f, 3.0f);
+        c->v[0].f[0] = (std::max)(1.0f, orig * scl);
+    });
+    nxrt::hook_add_inline(main_base + 0x842a64ull, [](::Ctx* c, uint64_t, void*) {
+        if (!c) return;
+        const auto cfg = nxrt::extras::world_override_live();
+        if (!cfg.cloud_shadow_override) return;
+        const float orig = c->v[1].f[0];
+        if (!std::isfinite(orig)) return;
+        const float mult = std::clamp(cfg.cloud_shadow_strength, 0.0f, 1.5f);
+        c->v[1].f[0] = std::clamp(orig * mult, 0.0f, 1.0f);
+    });
+    nxrt::hook_add_inline(main_base + 0x842a80ull, [](::Ctx* c, uint64_t, void*) {
+        if (!c) return;
+        const auto cfg = nxrt::extras::world_override_live();
+        if (!cfg.cloud_shadow_override) return;
+        const float orig = c->v[0].f[0];
+        if (!std::isfinite(orig)) return;
+        const float mult = std::clamp(cfg.cloud_shadow_speed, 0.0f, 2.0f);
+        const float applied = orig * mult;
+        c->v[0].f[0] = applied;
+
+        static std::mutex s_cloud_log_mu;
+        static float s_last_orig = -1.0f;
+        static float s_last_mult = -1.0f;
+        static float s_last_str = -1.0f;
+        static float s_last_scl = -1.0f;
+        bool log_now = false;
+        {
+            std::lock_guard<std::mutex> lk(s_cloud_log_mu);
+            if (s_last_orig < 0.0f ||
+                std::fabs(orig - s_last_orig) > 0.05f ||
+                std::fabs(mult - s_last_mult) > 0.02f ||
+                std::fabs(cfg.cloud_shadow_strength - s_last_str) > 0.02f ||
+                std::fabs(cfg.cloud_shadow_scale - s_last_scl) > 0.05f) {
+                log_now = true;
+                s_last_orig = orig;
+                s_last_mult = mult;
+                s_last_str = cfg.cloud_shadow_strength;
+                s_last_scl = cfg.cloud_shadow_scale;
+            }
+        }
+        if (log_now) {
+            NXLOG_I("xc2-cloud", "cloud shadow override: speed %.2f -> %.2f (%.2fx), str_mul=%.2fx, scale=%.2fx",
+                    orig, applied, mult, cfg.cloud_shadow_strength, cfg.cloud_shadow_scale);
+        }
+    });
+
+    // DrPixlShadowObjDir::update (0x7100861230): live-resize character/dynamic shadow RT + focus DIRSHW_FARMAX (100m -> csm_char_dist) + bias
+    nxrt::hook_add_inline(main_base + 0x861448ull, [](::Ctx* c, uint64_t, void*) {
+        if (!c) return;
+        const auto cfg = nxrt::extras::world_override_live();
+        const uint64_t obj = c->x[20];
+        csm_maybe_resize_char_shadow_rt(c, obj, cfg.csm_enable, cfg.csm_res_scale);
+        if (!cfg.csm_enable) {
+            if (obj && nxrt::mem::is_mapped(obj + 372ull, 4)) {
+                const float vanilla_bias = 1.0e-4f;
+                std::memcpy(reinterpret_cast<void*>(obj + 372ull), &vanilla_bias, 4);
+            }
+            return;
+        }
+        const float char_dist = std::clamp(cfg.csm_char_dist, 10.0f, 100.0f);
+        const float char_scale = char_dist / 100.0f;
+        const float rs = std::clamp(cfg.csm_res_scale, 1.0f, 4.0f);
+        const float bs = std::clamp(cfg.csm_depth_bias, 0.25f, 3.0f);
+        c->v[3].f[0] = char_dist;
+        if (obj && nxrt::mem::is_mapped(obj + 372ull, 4)) {
+            const float d32_mul = cfg.csm_d32_depth ? 0.65f : 1.0f;
+            const float d32_floor = cfg.csm_d32_depth ? 6.0e-6f : 1.5e-5f;
+            const float new_bias = (std::max)(d32_floor, 1.0e-4f * (char_scale / rs) * bs * d32_mul);
+            std::memcpy(reinterpret_cast<void*>(obj + 372ull), &new_bias, 4);
+        }
+    });
+
+    // Sample DrLightMan (sun/moon, ambient, char light, top-8 point/spot lights) on main renderSyncSys (0xb8eaa0)
+    // and at deferred light pass entry (0x841120) right after DrEnv + DrLightMan lights are submitted to tiled collector.
+    nxrt::hook_add_entry(main_base + 0xb8eaa0ull, [](::Ctx*, uint64_t, void*) -> int {
+        if (g_csm_main_base) sample_xc2_light_snapshot_301(g_csm_main_base);
+        return 0;
+    });
+    nxrt::hook_add_entry(main_base + 0x841120ull, [](::Ctx*, uint64_t, void*) -> int {
+        if (g_csm_main_base) sample_xc2_light_snapshot_301(g_csm_main_base);
+        return 0;
+    });
+
+    NXLOG_I("xc2-csm", "hooked CSM res/splits/bias (0x846078..0x8462cc) + true sun pitch (0x8463a8) + gDistAlpha[0] (0x8422b8) + cloud shadow (0x8429bc/a64/a80) + DrPixlShadowObjDir live resize (0x861448) + DrLightMan snapshot (0xb8eaa0, 0x841120)");
+}
+
 static void arm_teardown_cadence_301(uint64_t main_base, int64_t fps) {
     if (fps <= 60) return;
     g_teardown_fps.store(fps, std::memory_order_relaxed);
-    g_orig_821b40 = nxrt::fn_lookup(main_base + 0x821b40ull);
+    arm_seam_grass_hook_301(main_base);
     g_orig_822570 = nxrt::fn_lookup(main_base + 0x822570ull);
     g_orig_822600 = nxrt::fn_lookup(main_base + 0x822600ull);
-    if (g_orig_821b40) nxrt::fn_register(main_base + 0x821b40ull, wrap_teardown_821b40);
     if (g_orig_822570) nxrt::fn_register(main_base + 0x822570ull, wrap_teardown_822570);
     if (g_orig_822600) nxrt::fn_register(main_base + 0x822600ull, wrap_teardown_822600);
     NXLOG_I("xc2", "teardown cadence: wrapped indirect dispatch 821b40=%d 822570=%d 822600=%d for >60 fps safety (target %lld fps, scale %lldx)",
@@ -1531,6 +2982,11 @@ static void arm_frame_rate(uint64_t main_base) {
     float old = 0.0f;
     const bool has_300_slot = nxrt::mem::is_mapped(period_addr, 4) &&
                               (std::memcpy(&old, reinterpret_cast<const void*>(period_addr), 4), std::fabs(old - (1.0f / 60.0f)) <= 1e-4f);
+    if (!has_300_slot) {
+        arm_seam_grass_hook_301(main_base);
+        arm_csm_shadow_hooks_301(main_base);
+    }
+    if (fps <= 0) return;
     if (!has_300_slot) {
         arm_manual_exposure_ring_fix_301(main_base);
     }

@@ -108,6 +108,35 @@ midhook 7100028eb8     # f_7100028200 reload: null model-table guard so a wardro
 entryhook 7100859f80   # DoF hexagonal bokeh blur pass (enable 12-tap and scale DofPixel above 720p)
 entryhook 710085a830   # DoF composite pass (restore saved DoF params immediately after blur pass)
 
+# Open-world MPF grass seam streaming distance (3.0.1)
+entryhook 7100892790   # DrMdoCtlSeamMpf::checkRead (scale SEAM_MPFMAP_READ_CHECK unload distance at 0x7100e8ecd0)
+inline 710082a928      # DrMdoCtlSeamAll::reqReadMpf after w25=+40.0f/w26=-40.0f (scale MPF chunk stream-in distance)
+inline 7100832528      # DrMdoCtlMpfAutoMgr::init before alloc(0x2e5a20) (add 12 MB extra grass instance pool)
+inline 7100832578      # DrMdoCtlMpfAutoMgr::init after w10=0x2c0000 (redirect [mgr+232] to +0x2e5a20, size=12 MB)
+inline 71007fdc70      # DrMdoCtlMpf::uploadFadeUbo after ldp s0,s1,[x23,#0x18] (scale GPU grass fade_start/fade_end)
+inline 7100802a94      # DrMdoCtlMpfAuto::updateGrid10m after s0=-30.0f (scale dense grass inner radius 30m * gs)
+inline 7100892408      # DrMdoCtlSeamMpf::init before alloc (add 0x8300 bytes for 256-slot subtile pool)
+inline 710089263c      # DrMdoCtlSeamMpf::init before epilogue ldp (repoint node+0x98/0xa8/0xb0/0xb8 to 256-slot pool)
+inline 7100893d1c      # DrMdoCtlSeamMpf::reqSubTiles after fadd s3,s0,s0 (scale +-60m subtile active box)
+inline 7100893f10      # DrMdoCtlSeamMpf::reqSubTiles before cmp w19,#0; ccmp w20,#9 (raise subtile cap 10 -> 255)
+entryhook 71007fedc0   # DrMdoCtlMpfAuto::invalidatePosCache (evict count==0 placeholder chunks on subtile load)
+
+# Cascaded Shadow Map (CSM) upgrade hooks (3.0.1)
+inline 7100846078      # DrPixlShadowCacheMan::update C0 resolution before cmp w9,w8
+inline 710084609c      # DrPixlShadowCacheMan::update C0 split dist after ldr s0,[x22,#908]
+inline 710084610c      # DrPixlShadowCacheMan::update C0 depth bias before str w8,[x20,#8]
+inline 7100846158      # DrPixlShadowCacheMan::update C1 resolution before cmp w9,w8
+inline 7100846180      # DrPixlShadowCacheMan::update C1 split dist after ldr s0,[x22,#912]
+inline 71008461f8      # DrPixlShadowCacheMan::update C1 depth bias before str w8,[x24,#8]
+inline 7100846244      # DrPixlShadowCacheMan::update C2 resolution before cmp w9,w8
+inline 710084626c      # DrPixlShadowCacheMan::update C2 split dist after ldr s0,[x22,#916]
+inline 71008462cc      # DrPixlShadowCacheMan::update C2 depth bias before str w8,[x20,#8]
+inline 71008422b8      # SunShadowMask pass before gDistAlpha[0..3] upload (sync entry 0 with DIRSHW_FARMAX)
+inline 7100861448      # DrPixlShadowObjDir::update after fmov s3,#100.0f (live RT resize + DIRSHW_FARMAX + bias)
+inline 71008463a8      # DrPixlShadowCacheMan::update before deg2rad load (override baked env[892] shadow pitch with true sun elevation)
+inline 71008429bc      # SunShadowMask pass after ldr s0,[x28,#940] (scale shadowCloudSize)
+inline 7100842a64      # SunShadowMask pass after ldr s1,[x28,#936] (scale shadowCloudStr)
+inline 7100842a80      # SunShadowMask pass after ldr s0,[x28,#948] (scale shadowCloudScrollSpeed)
 # Model / Prop / Map LOD distance enhancements (3.0.1, optional via [xc2] draw_distance)
 inline 7100817270   # SIMD octree node max_dist^2 cull (main pass, fcmp s1, s2 -> scale s2 by m^2)
 inline 7100819210   # SIMD octree node max_dist^2 cull (secondary pass, fcmp s1, s2 -> scale s2 by m^2)

@@ -294,4 +294,163 @@ void hdr_resolve_levels(const HdrSettings& s, bool display_hdr, float display_pe
     if (peak) *peak = pk;
 }
 
+namespace {
+std::once_flag g_pbr_init_once;
+
+std::mutex g_world_ovr_mu;
+std::atomic<uint32_t> g_world_ovr_seq{0};
+WorldOverrideLive g_world_override_live;
+
+std::mutex g_lookdev_mu;
+std::atomic<uint32_t> g_lookdev_seq{0};
+PbrLookDevLive g_pbr_lookdev_live;
+
+std::mutex g_pbr_dbg_mu;
+std::atomic<uint32_t> g_pbr_dbg_seq{0};
+PbrDebugLive g_pbr_debug_live;
+
+// Master-switch sync for the F1 > Graphics toggles (`[pbr] lighting`, `[pbr] world`). -1 = not applied yet, so the
+// first frame always applies the value read from nxrt.ini. Edge-triggered: a value change from the panel is kept until
+// the ini switch itself changes again.
+int g_sync_lighting_last = -1;
+int g_sync_world_last = -1;
+bool g_sync_lighting_env_locked = false;
+bool g_sync_world_env_locked = false;
+
+void apply_world_master(WorldOverrideLive& w, bool on) {
+    w.lod_enable = on;
+    w.shadow_dist_enable = on;
+    w.csm_enable = on;
+    w.csm_d32_depth = on;
+    w.shadow_soft_filter = on;
+    w.csm_true_sun_angle = on;
+    w.cloud_shadow_override = on;
+}
+
+template <typename T>
+T seqlock_read(const std::atomic<uint32_t>& seq, const T& src) {
+    for (;;) {
+        const uint32_t a = seq.load(std::memory_order_acquire);
+        if (a & 1u) continue;
+        T copy = src;
+        std::atomic_thread_fence(std::memory_order_acquire);
+        if (seq.load(std::memory_order_relaxed) == a) return copy;
+    }
+}
+
+template <typename T>
+void seqlock_write(std::mutex& mu, std::atomic<uint32_t>& seq, T& dst, const T& val) {
+    std::lock_guard<std::mutex> lk(mu);
+    const uint32_t a = seq.load(std::memory_order_relaxed);
+    seq.store(a + 1, std::memory_order_relaxed);
+    std::atomic_thread_fence(std::memory_order_release);
+    dst = val;
+    seq.store(a + 2, std::memory_order_release);
+}
+
+void init_pbr_live_once() {
+    const char* pbr_env = std::getenv("NXRT_PBR_FORCE_ENABLE");
+    const bool force_on = config_get_bool("pbr", "force_enable", false);
+    const char* csm_env = std::getenv("NXRT_CSM_FORCE_ENABLE");
+    const bool force_csm = csm_env && csm_env[0] && csm_env[0] != '0';
+    const char* csm_res_env = std::getenv("NXRT_CSM_FORCE_RES");
+    const float force_csm_res = csm_res_env ? std::clamp(static_cast<float>(std::atof(csm_res_env)), 1.0f, 4.0f) : 0.0f;
+    const char* relink_env = std::getenv("NXRT_PBR_FORCE_RELINK");
+    const bool force_relink = relink_env && relink_env[0] && relink_env[0] != '0';
+    // Scripted capture overrides (tools\run\play.ps1 -Env @{...}) for headless observation without the End page.
+    const char* hist_env = std::getenv("NXRT_PBR_FLAGS_HIST");
+    const bool force_hist = hist_env && hist_env[0] && hist_env[0] != '0';
+    const char* view_env = std::getenv("NXRT_PBR_DEBUG_VIEW");
+    const char* eye_env = std::getenv("NXRT_PBR_EYE");
+    const char* eye_str_env = std::getenv("NXRT_PBR_EYE_STR");
+
+    {
+        std::lock_guard<std::mutex> lk(g_world_ovr_mu);
+        if (force_csm) g_world_override_live.csm_enable = true;
+        if (force_csm_res >= 1.0f) g_world_override_live.csm_res_scale = force_csm_res;
+    }
+    {
+        std::lock_guard<std::mutex> lk(g_lookdev_mu);
+        if (pbr_env && pbr_env[0]) {
+            const std::string v = lower(pbr_env);
+            g_pbr_lookdev_live.enabled = !(v == "0" || v == "false" || v == "off");
+        } else if (force_on) {
+            g_pbr_lookdev_live.enabled = true;
+        }
+        if (force_relink) g_pbr_lookdev_live.relink_mode = true;
+        if (eye_env && eye_env[0]) {
+            const std::string v = lower(eye_env);
+            g_pbr_lookdev_live.eye_enable = !(v == "0" || v == "false" || v == "off");
+        }
+        if (eye_str_env && eye_str_env[0]) {
+            g_pbr_lookdev_live.eye_strength = std::clamp(static_cast<float>(std::atof(eye_str_env)), 0.0f, 1.5f);
+        }
+    }
+    {
+        std::lock_guard<std::mutex> lk(g_pbr_dbg_mu);
+        if (force_hist) g_pbr_debug_live.flags_hist = true;
+        if (view_env && view_env[0]) {
+            g_pbr_debug_live.debug_view = std::clamp(static_cast<int>(std::atoi(view_env)), 0, 21);
+        }
+    }
+    // A headless run sets these through the environment; then the F1 switches must not fight them.
+    g_sync_lighting_env_locked = (pbr_env && pbr_env[0]) || force_on;
+    g_sync_world_env_locked = (csm_env && csm_env[0]) || force_csm;
+}
+}  // namespace
+
+WorldOverrideLive world_override_live() {
+    std::call_once(g_pbr_init_once, init_pbr_live_once);
+    return seqlock_read(g_world_ovr_seq, g_world_override_live);
+}
+
+void set_world_override_live(const WorldOverrideLive& s) {
+    std::call_once(g_pbr_init_once, init_pbr_live_once);
+    seqlock_write(g_world_ovr_mu, g_world_ovr_seq, g_world_override_live, s);
+}
+
+PbrLookDevLive pbr_lookdev_live() {
+    std::call_once(g_pbr_init_once, init_pbr_live_once);
+    return seqlock_read(g_lookdev_seq, g_pbr_lookdev_live);
+}
+
+void set_pbr_lookdev_live(const PbrLookDevLive& s) {
+    std::call_once(g_pbr_init_once, init_pbr_live_once);
+    seqlock_write(g_lookdev_mu, g_lookdev_seq, g_pbr_lookdev_live, s);
+}
+
+PbrDebugLive pbr_debug_live() {
+    std::call_once(g_pbr_init_once, init_pbr_live_once);
+    return seqlock_read(g_pbr_dbg_seq, g_pbr_debug_live);
+}
+
+void set_pbr_debug_live(const PbrDebugLive& s) {
+    std::call_once(g_pbr_init_once, init_pbr_live_once);
+    seqlock_write(g_pbr_dbg_mu, g_pbr_dbg_seq, g_pbr_debug_live, s);
+}
+
+void pbr_sync_toggles() {
+    std::call_once(g_pbr_init_once, init_pbr_live_once);
+    if (!g_sync_lighting_env_locked) {
+        const bool want = config_get_bool("pbr", "lighting", false);
+        const int v = want ? 1 : 0;
+        if (v != g_sync_lighting_last) {
+            g_sync_lighting_last = v;
+            PbrLookDevLive s = seqlock_read(g_lookdev_seq, g_pbr_lookdev_live);
+            s.enabled = want;
+            seqlock_write(g_lookdev_mu, g_lookdev_seq, g_pbr_lookdev_live, s);
+        }
+    }
+    if (!g_sync_world_env_locked) {
+        const bool want = config_get_bool("pbr", "world", false);
+        const int v = want ? 1 : 0;
+        if (v != g_sync_world_last) {
+            g_sync_world_last = v;
+            WorldOverrideLive w = seqlock_read(g_world_ovr_seq, g_world_override_live);
+            apply_world_master(w, want);
+            seqlock_write(g_world_ovr_mu, g_world_ovr_seq, g_world_override_live, w);
+        }
+    }
+}
+
 }  // namespace nxrt::extras

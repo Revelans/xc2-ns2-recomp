@@ -1259,15 +1259,13 @@ int update_hook(::Ctx*, uint64_t, void*) {
     }
 
     const bool overlay_visible = st.overlay && st.overlay->blocks_game();
+    const bool cursor_wanted = st.overlay && st.overlay->wants_cursor();
     if (overlay_visible && !st.overlay_was_visible) st.engine->release_all(now);
     st.overlay_was_visible = overlay_visible;
 
     if (st.window) {
-        // Typed text for the on-screen keyboard and the navigator picker's search box: the picker wants
-        // SDL_EVENT_TEXT_INPUT too, and without it its box showed a caret that never received a character
-        // (issue #211). Overlay::toggle_picker does not touch text input any more; this loop owns it.
-        platform::set_text_input(st.overlay && (st.overlay->keyboard_open() || st.overlay->picker_open()));
-        const bool want = st.capture_mouse && platform::focused() && !platform::minimized() && !overlay_visible && playing &&
+        platform::set_text_input(st.overlay && st.overlay->wants_text_input());
+        const bool want = st.capture_mouse && platform::focused() && !platform::minimized() && !cursor_wanted && playing &&
                           st.capture_state.load() == 0 && !hid::jc2_mouse_wants_pointer() &&
                           !g_external_mouse.load(std::memory_order_relaxed);
         if (want != platform::relative_mouse()) {
@@ -1320,15 +1318,15 @@ int update_hook(::Ctx*, uint64_t, void*) {
         if (const Act a = gp && gp->menu_frame ? gp->menu_frame(menu_up, geo) : Act::None; a != Act::None) st.engine->pulse(a, now);
         if (st.overlay && st.pointer_draw) st.overlay->set_pointer(menu_up && ptr.enabled() && ptr.cursor_visible(menu_up), ptr.x(), ptr.y(), true);
         // In play with the Joy-Con 2 mouse on its surface the game draws its own cursor: the OS cursor is hidden (unless the overlay is up).
-        const bool game_cursor = playing && !overlay_visible && hid::jc2_mouse_active();
-        const bool auto_hide = should_autohide_fullscreen_cursor(now, overlay_visible);
+        const bool game_cursor = playing && !cursor_wanted && hid::jc2_mouse_active();
+        const bool auto_hide = should_autohide_fullscreen_cursor(now, cursor_wanted);
         if (st.window && !platform::relative_mouse())
-            platform::set_cursor_visible(!auto_hide && !game_cursor && (overlay_visible || !(ptr.enabled() && menu_up) || ptr.cursor_visible(menu_up)));
+            platform::set_cursor_visible(!auto_hide && !game_cursor && (cursor_wanted || !(ptr.enabled() && menu_up) || ptr.cursor_visible(menu_up)));
         if (st.window) {   // the Joy-Con 2 mouse (hid): the pointer on the picture, the buttons and the wheel
             hid::HostMouse hm;
             bool inside = false;
             mm::window_to_picture(geo, st.mouse_x, st.mouse_y, &hm.u, &hm.v, &inside);
-            hm.buttons = overlay_visible ? 0u : st.jc2_buttons;
+            hm.buttons = (overlay_visible || (st.overlay && st.overlay->wants_mouse())) ? 0u : st.jc2_buttons;
             hm.wheel_x = st.jc2_wheel_x;
             hm.wheel_y = st.jc2_wheel_y;
             hm.focused = (platform::focused() || tt::enabled()) && !platform::minimized() && !overlay_visible;
@@ -1383,8 +1381,8 @@ void keyboard_service() {
             if (platform::relative_mouse()) platform::set_relative_mouse(false);
             platform::set_cursor_visible(true);
         } else if (st.overlay) {
-            platform::set_text_input(false);
-            if (st.overlay->blocks_game()) {
+            platform::set_text_input(st.overlay->wants_text_input());
+            if (st.overlay->wants_cursor()) {
                 if (platform::relative_mouse()) platform::set_relative_mouse(false);
                 platform::set_cursor_visible(true);
             }
@@ -1397,7 +1395,7 @@ void keyboard_service() {
         for (size_t i = 0; i < got; ++i) handle_event(buf[i], now);
     }
     if (st.window && !platform::relative_mouse()) {
-        const bool overlay_blocks = swkbd || (st.overlay && st.overlay->blocks_game());
+        const bool overlay_blocks = swkbd || (st.overlay && st.overlay->wants_cursor());
         platform::set_cursor_visible(!should_autohide_fullscreen_cursor(now, overlay_blocks));
     }
     if (swkbd) {
