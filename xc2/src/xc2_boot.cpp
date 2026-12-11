@@ -1956,6 +1956,9 @@ static void arm_seam_grass_hook_301(uint64_t main_base) {
 
 static void csm_scale_res(::Ctx* c, int cascade_idx) {
     if (!c) return;
+    static std::atomic<bool> s_csm_casc3_dirty{false};
+    const bool restore_casc3 = cascade_idx == 2 && s_csm_casc3_dirty.load(std::memory_order_relaxed);
+    if (!nxrt::extras::world_csm_enabled() && !restore_casc3) return;
     const auto cfg = nxrt::extras::world_override_live();
     if (!cfg.csm_enable) {
         if (cascade_idx == 2 && c->x[19] && nxrt::mem::is_mapped(c->x[19] + 0x18d34ull, 4)) {
@@ -1966,6 +1969,7 @@ static void csm_scale_res(::Ctx* c, int cascade_idx) {
                 std::memcpy(reinterpret_cast<void*>(c->x[19] + 0x18d34ull), &v, 4);
                 c->x[23] = 1u;
             }
+            s_csm_casc3_dirty.store(false, std::memory_order_relaxed);
         }
         return;
     }
@@ -1986,6 +1990,7 @@ static void csm_scale_res(::Ctx* c, int cascade_idx) {
             std::memcpy(reinterpret_cast<void*>(c->x[19] + 0x18d34ull), &tgt3, 4);
             c->x[23] = 1u;
         }
+        if (tgt3 != 256u) s_csm_casc3_dirty.store(true, std::memory_order_relaxed);
     }
 
     static std::atomic<uint32_t> s_last_logged_res{0};
@@ -1998,7 +2003,7 @@ static void csm_scale_res(::Ctx* c, int cascade_idx) {
 static uint64_t g_csm_main_base = 0;
 
 static void csm_scale_dist(::Ctx* c, int cascade_idx) {
-    if (!c) return;
+    if (!c || !nxrt::extras::world_csm_enabled()) return;
     const auto cfg = nxrt::extras::world_override_live();
     if (!cfg.csm_enable) return;
     const float d = c->v[0].f[0];
@@ -2011,7 +2016,7 @@ static void csm_scale_dist(::Ctx* c, int cascade_idx) {
 }
 
 static void csm_scale_bias(::Ctx* c, float floor_bias) {
-    if (!c) return;
+    if (!c || !nxrt::extras::world_csm_enabled()) return;
     const auto cfg = nxrt::extras::world_override_live();
     if (!cfg.csm_enable) return;
     uint32_t bits = static_cast<uint32_t>(c->x[8]);
@@ -2141,6 +2146,7 @@ static void compute_sim_sun_dir_301(float tod, float azim_offset_deg, float min_
 }
 
 static void sample_xc2_light_snapshot_301(uint64_t main_base) {
+    if (!nxrt::extras::pbr_lighting_enabled() && !nxrt::extras::pbr_sim_sun_enabled()) return;
     // One-time: the official toon gradient LUTs go from the player's own bf2 archive to the PBR composite (XC2 toon_grad).
     xc2::toon_grad::ensure_loaded();
     auto read_t = [](uint64_t addr, auto& out) -> bool {
@@ -2646,7 +2652,7 @@ static void arm_csm_shadow_hooks_301(uint64_t main_base) {
 
     // DrPixlShadowCacheMan::update (0x7100845f20): override baked overhead env[892] shadow pitch with true or simulated sun elevation
     nxrt::hook_add_inline(main_base + 0x8463a8ull, [](::Ctx* c, uint64_t, void*) {
-        if (!c) return;
+        if (!c || !nxrt::extras::world_csm_enabled()) return;
         const auto cfg = nxrt::extras::world_override_live();
         const auto dbg = nxrt::extras::pbr_debug_live();
         if (!cfg.csm_enable || (!cfg.csm_true_sun_angle && !dbg.sim_sun_arc)) return;
@@ -2693,8 +2699,11 @@ static void arm_csm_shadow_hooks_301(uint64_t main_base) {
     // SunShadowMask pass (0x7100841b30): capture CSM cascades 0..2 matrices + keep gDistAlpha[0] in lockstep with csm_char_dist
     nxrt::hook_add_inline(main_base + 0x8422b8ull, [](::Ctx* c, uint64_t, void*) {
         if (!c) return;
+        const bool want_pbr = nxrt::extras::pbr_lighting_enabled();
+        const bool want_csm = nxrt::extras::world_csm_enabled();
+        if (!want_pbr && !want_csm) return;
         const uint64_t sman = c->x[23];
-        if (sman && nxrt::mem::is_mapped(sman + 0x5c50ull, 0x12830ull - 0x5c50ull)) {
+        if (want_pbr && sman && nxrt::mem::is_mapped(sman + 0x5c50ull, 0x12830ull - 0x5c50ull)) {
             static constexpr uint64_t kCascBase[3] = {0x5c50ull, 0xc1f0ull, 0x12790ull};
             static constexpr uint64_t kMatOff[3]   = {0x5cb0ull, 0xc250ull, 0x127f0ull};
             static std::atomic<uint64_t> s_csm_serial{0};
@@ -2733,7 +2742,7 @@ static void arm_csm_shadow_hooks_301(uint64_t main_base) {
                 }
             }
         }
-        if (!c->x[2]) return;
+        if (!want_csm || !c->x[2]) return;
         const auto cfg = nxrt::extras::world_override_live();
         if (!cfg.csm_enable) return;
         const float char_scale = std::clamp(cfg.csm_char_dist, 10.0f, 100.0f) / 100.0f;
@@ -2749,7 +2758,7 @@ static void arm_csm_shadow_hooks_301(uint64_t main_base) {
 
     // SunShadowMask pass (0x7100841b30): soften & slow native cloud shadow (shadowCloudSize / shadowCloudStr / shadowCloudScrollSpeed)
     nxrt::hook_add_inline(main_base + 0x8429bcull, [](::Ctx* c, uint64_t, void*) {
-        if (!c) return;
+        if (!c || !nxrt::extras::world_cloud_enabled()) return;
         const auto cfg = nxrt::extras::world_override_live();
         if (!cfg.cloud_shadow_override) return;
         const float orig = c->v[0].f[0];
@@ -2758,7 +2767,7 @@ static void arm_csm_shadow_hooks_301(uint64_t main_base) {
         c->v[0].f[0] = (std::max)(1.0f, orig * scl);
     });
     nxrt::hook_add_inline(main_base + 0x842a64ull, [](::Ctx* c, uint64_t, void*) {
-        if (!c) return;
+        if (!c || !nxrt::extras::world_cloud_enabled()) return;
         const auto cfg = nxrt::extras::world_override_live();
         if (!cfg.cloud_shadow_override) return;
         const float orig = c->v[1].f[0];
@@ -2767,7 +2776,7 @@ static void arm_csm_shadow_hooks_301(uint64_t main_base) {
         c->v[1].f[0] = std::clamp(orig * mult, 0.0f, 1.0f);
     });
     nxrt::hook_add_inline(main_base + 0x842a80ull, [](::Ctx* c, uint64_t, void*) {
-        if (!c) return;
+        if (!c || !nxrt::extras::world_cloud_enabled()) return;
         const auto cfg = nxrt::extras::world_override_live();
         if (!cfg.cloud_shadow_override) return;
         const float orig = c->v[0].f[0];
@@ -2805,6 +2814,11 @@ static void arm_csm_shadow_hooks_301(uint64_t main_base) {
     // DrPixlShadowObjDir::update (0x7100861230): live-resize character/dynamic shadow RT + focus DIRSHW_FARMAX (100m -> csm_char_dist) + bias
     nxrt::hook_add_inline(main_base + 0x861448ull, [](::Ctx* c, uint64_t, void*) {
         if (!c) return;
+        // Keep restoring stock values for a while after CSM goes off (several objects, retries).
+        static constexpr int kRestoreCalls = 600;
+        static std::atomic<int> s_csm_char_restore{0};
+        const bool csm_on = nxrt::extras::world_csm_enabled();
+        if (!csm_on && s_csm_char_restore.load(std::memory_order_relaxed) <= 0) return;
         const auto cfg = nxrt::extras::world_override_live();
         const uint64_t obj = c->x[20];
         csm_maybe_resize_char_shadow_rt(c, obj, cfg.csm_enable, cfg.csm_res_scale);
@@ -2813,8 +2827,10 @@ static void arm_csm_shadow_hooks_301(uint64_t main_base) {
                 const float vanilla_bias = 1.0e-4f;
                 std::memcpy(reinterpret_cast<void*>(obj + 372ull), &vanilla_bias, 4);
             }
+            s_csm_char_restore.fetch_sub(1, std::memory_order_relaxed);
             return;
         }
+        s_csm_char_restore.store(kRestoreCalls, std::memory_order_relaxed);
         const float char_dist = std::clamp(cfg.csm_char_dist, 10.0f, 100.0f);
         const float char_scale = char_dist / 100.0f;
         const float rs = std::clamp(cfg.csm_res_scale, 1.0f, 4.0f);

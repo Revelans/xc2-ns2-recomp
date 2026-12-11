@@ -2113,9 +2113,14 @@ void draw(const nxrt::gfx::HudCanvas& c) {
     draw_toast(c, scale);
     const uint64_t mb_base = g_main_base.load(std::memory_order_relaxed);
     if (mb_base) {
-        const auto world_cfg = nxrt::extras::world_override_live();
-        apply_world_lod_overrides(mb_base, world_cfg);
-        if (nxrt::extras::pbr_lookdev_live().enabled) {
+        static bool s_world_was_on = false;
+        const bool world_on = nxrt::extras::world_any_override_enabled();
+        if (world_on || s_world_was_on) {
+            const auto world_cfg = nxrt::extras::world_override_live();
+            apply_world_lod_overrides(mb_base, world_cfg);
+            s_world_was_on = world_on;
+        }
+        if (nxrt::extras::pbr_lighting_enabled()) {
             float v_pbr[16] = {}, vp_pbr[16] = {};
             if (safe_read_bytes(mb_base + off301::kGfInfoViewMat, v_pbr, sizeof v_pbr) &&
                 safe_read_bytes(mb_base + off301::kGfInfoViewProj, vp_pbr, sizeof vp_pbr)) {
