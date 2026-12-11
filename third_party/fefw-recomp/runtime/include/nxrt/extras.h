@@ -181,28 +181,30 @@ void hdr_resolve_levels(const HdrSettings& s, bool display_hdr, float display_pe
 //   2) PbrLookDevLive    : PBR composite lighting & stylization (presets serialize only this struct).
 //   3) PbrDebugLive      : transient inspection, A/B split, and experimental overrides (never saved in look-dev presets).
 struct WorldOverrideLive {
+    // Off by default: `[pbr] world` (F1 > Graphics) is the master switch; every field below is applied only while one
+    // of the booleans is on, so the stock frame is unchanged when the switch is off.
     // LOD & draw distances (5)
-    bool lod_enable = true;
+    bool lod_enable = false;
     float grass_dist_scale = 1.6f;
     float world_lod_scale = 2.0f;
-    bool shadow_dist_enable = true;
+    bool shadow_dist_enable = false;
     float shadow_dist_scale = 1.0f;
 
     // Cascaded shadow maps & SunShadowMask bilateral filter (11)
-    bool csm_enable = true;
-    bool csm_d32_depth = true;
-    bool shadow_soft_filter = true;
+    bool csm_enable = false;
+    bool csm_d32_depth = false;
+    bool shadow_soft_filter = false;
     float shadow_soft_radius = 1.75f;
     float csm_res_scale = 2.0f;
     float csm_dist_scale = 1.5f;
     float csm_depth_bias = 1.0f;
     float csm_normal_bias = 1.25f;
     float csm_char_dist = 25.0f;
-    bool csm_true_sun_angle = true;
+    bool csm_true_sun_angle = false;
     float csm_min_sun_pitch = 18.0f;
 
     // Native cloud shadows & sun direction smoothing (5)
-    bool cloud_shadow_override = true;
+    bool cloud_shadow_override = false;
     float cloud_shadow_speed = 0.25f;
     float cloud_shadow_strength = 0.60f;
     float cloud_shadow_scale = 1.50f;
@@ -212,7 +214,8 @@ WorldOverrideLive world_override_live();
 void set_world_override_live(const WorldOverrideLive& s);
 
 struct PbrLookDevLive {
-    bool enabled = true;
+    // Off by default: `[pbr] lighting` (F1 > Graphics) is the master switch.
+    bool enabled = false;
 
     // Indirect lighting, occlusion & temporal denoise (16)
     bool gtao_enable = true;
@@ -297,6 +300,9 @@ struct PbrLookDevLive {
 };
 PbrLookDevLive pbr_lookdev_live();
 void set_pbr_lookdev_live(const PbrLookDevLive& s);
+// Once per frame: apply the `[pbr] lighting` / `[pbr] world` ini switches (written by the F1 > Graphics toggles) to
+// the live structs on a value change. Panel edits made between changes are preserved (edge-triggered).
+void pbr_sync_toggles();
 
 struct PbrDebugLive {
     int debug_view = 0;   // 0=Final .. 13=Clay, 14=Lights, 15=ShadowMask, 16=PtLight, 17=CSM, 18=Froxel, 19=ToonGrad, 20=EtcFlags, 21=EyeMask

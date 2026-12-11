@@ -495,6 +495,9 @@ void LiveInput::write_raw_frame() {
 
 void LiveInput::live(nxrt::hid::InputSnapshot &out) {
     using namespace nxrt::hid;
+    // Apply the PBR master switches ([pbr] lighting / [pbr] world, F1 > Graphics) before any input work, so a headless
+    // run applies them too. Edge-triggered, so panel edits between switch changes are kept.
+    nxrt::extras::pbr_sync_toggles();
     static const bool off = std::getenv("XC2_NO_INPUT") != nullptr;
     if (off) return;
     int kx = 0, ky = 0, klx = 0, kly = 0;       // keyboard sticks (full deflection)
