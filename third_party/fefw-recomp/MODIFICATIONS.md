@@ -559,3 +559,4 @@ git log --oneline 6f1d964..HEAD -- third_party/fefw-recomp
 - Synchronize shared HDR, World, lighting and debug state and preserve concurrent master toggle changes.
 - Require successful G-buffer capture for compositing. Retire histogram copies against the submission timeline.
 - Validate complete local and portable lighting presets before applying them and preserve the previous file on save failure.
+- runtime/include/nxrt/extras.h and runtime/src/gfx/extras/pbr_overlay.cpp use a narrower standard Relink rim and leave the official toon gradient off for Relink styles.

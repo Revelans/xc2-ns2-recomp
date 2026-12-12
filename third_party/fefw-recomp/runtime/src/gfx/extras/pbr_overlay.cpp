@@ -205,6 +205,7 @@ PbrLookDevLive make_vivid_preset() {
     PbrLookDevLive s;
     s.enabled = true;
     s.relink_mode = false;
+    s.toon_grad_enable = true;
     s.auto_sun = true;
     s.ibl_enable = true;
     s.ibl_strength = 1.25f;
@@ -236,6 +237,7 @@ PbrLookDevLive make_soft_preset() {
     PbrLookDevLive s;
     s.enabled = true;
     s.relink_mode = false;
+    s.toon_grad_enable = true;
     s.auto_sun = true;
     s.ibl_enable = true;
     s.ibl_strength = 0.70f;
@@ -296,7 +298,6 @@ PbrLookDevLive make_relink_preset() {
     s.relink_shadow_sat = 1.18f;
     s.relink_terminator_sss = 0.55f;
     s.relink_rim_strength = 0.60f;
-    s.relink_rim_width = 2.0f;
     s.relink_rough_floor = 0.38f;
     s.relink_metal_boost = 1.40f;
     s.relink_black_lift = 0.0f;
@@ -317,6 +318,7 @@ PbrLookDevLive make_relink_daylight_preset() {
     s.relink_shadow_sat = 1.24f;
     s.relink_terminator_sss = 0.68f;
     s.relink_rim_strength = 0.78f;
+    s.relink_rim_width = 2.0f;
     s.relink_black_lift = 0.001f;
     return s;
 }
@@ -836,7 +838,7 @@ void draw_tab_character(PbrLookDevLive& look, bool& look_chg, float s, float alp
         if (ue_slider("rl_sh_sat", "暗部饱和度补偿", &look.relink_shadow_sat, 0.80f, 1.60f, 1.18f, "%.2f")) look_chg = true;
         if (ue_slider("rl_term_sss", "角色交界线暖 SSS", &look.relink_terminator_sss, 0.0f, 1.50f, 0.55f, "%.2f")) look_chg = true;
         if (ue_slider("rl_rim_str", "角色深度边缘光强度", &look.relink_rim_strength, 0.0f, 1.50f, 0.60f, "%.2f")) look_chg = true;
-        if (ue_slider("rl_rim_w", "边缘光基准宽度", &look.relink_rim_width, 0.5f, 4.0f, 2.0f, "%.1f px")) look_chg = true;
+        if (ue_slider("rl_rim_w", "边缘光基准宽度", &look.relink_rim_width, 0.5f, 4.0f, PbrLookDevLive{}.relink_rim_width, "%.1f px")) look_chg = true;
         if (ue_slider("rl_rough_fl", "非金属粗糙度下限", &look.relink_rough_floor, 0.04f, 0.75f, 0.38f, "%.2f")) look_chg = true;
         if (ue_slider("rl_metal", "脆金属镜面/IBL 增益", &look.relink_metal_boost, 0.50f, 2.50f, 1.40f, "%.2f")) look_chg = true;
         if (ue_slider("rl_black", "插画空气感黑位抬升", &look.relink_black_lift, 0.0f, 0.010f, 0.0f, "%.4f")) look_chg = true;
