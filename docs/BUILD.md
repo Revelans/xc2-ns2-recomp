@@ -156,6 +156,25 @@ map travels with it, because a player's crash report is where those names are ne
 `tools\run\play-301.cmd` runs it from the checkout: the dev profile points at this tree, so the everyday loop and the
 player's program are the same binary.
 
+#### Verifying a release candidate
+
+Use a fresh output directory for every candidate. The embedded interpreter and Windows
+wheels are pinned in [python-lock.json](../tools/build/python-lock.json). Builds verify
+their SHA-256 values before extraction and validate the new interpreter before switching
+directories. The Capstone 5.0.9 wheel reports 5.0.7 from its module. Both values are
+checked, along with the installed RECORD hashes. A failed Python build leaves the
+previous interpreter in place. The staging directory also retains the previous copy
+after a successful replacement.
+
+Pass an absolute `-PythonDir` to `make-package.ps1` to use a separate, verified
+interpreter tree. Supply `-ZipPath` outside `-Out` for a release build. The script
+checks the directory, creates a new flat archive, compares every archived file with
+the directory and prints the SHA-256. Keep the previous release and checksum until
+the new candidate passes. To repeat the check, pass the same directory, ZIP and target
+version to `verify-package.ps1` with `-Path`, `-Archive`, `-Mode package` and
+`-ExpectedVersion`. The target must match the launcher's product version (an extra
+trailing zero component is accepted), the payload marker, and the release documents.
+
 ### 4.4 the monolithic exe (diagnostics only)
 
 ```powershell

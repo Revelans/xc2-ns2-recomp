@@ -1,0 +1,23 @@
+{
+  "python": {
+    "version": "3.13.17",
+    "file": "python-3.13.17-embed-amd64.zip",
+    "sha256": "9e35319bffedab8b36ad44d8f377cb4f1733bcec257a0b6d04d94f01486ddb38"
+  },
+  "capstone": {
+    "version": "5.0.9",
+    "runtime": "5.0.7",
+    "file": "capstone-5.0.9-py3-none-win_amd64.whl",
+    "sha256": "732cedbbb56d42e723f14d7af6387f1454194a820b4b96b56d1e53f865ef85d0"
+  },
+  "lz4": {
+    "version": "4.4.5",
+    "file": "lz4-4.4.5-cp313-cp313-win_amd64.whl",
+    "sha256": "da68497f78953017deb20edff0dba95641cc86e7423dfadf7c0264e1ac60dc22"
+  },
+  "zstandard": {
+    "version": "0.26.0",
+    "file": "zstandard-0.26.0-cp313-cp313-win_amd64.whl",
+    "sha256": "48e60b83d172f2f47223d906937d8a82e59c03cee79edea749e2cd90cb679f9d"
+  }
+}
