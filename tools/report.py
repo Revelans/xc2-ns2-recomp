@@ -106,6 +106,27 @@ def signature(path):
         return None
 
 
+def finish_frame_csv(path):
+    """A timed stop can interrupt a buffered write mid-row. Only touch this run's CSV."""
+    if not path.is_file():
+        return ""
+    with path.open("r+b") as stream:
+        size = stream.seek(0, os.SEEK_END)
+        if size:
+            stream.seek(max(0, size - 1024))
+            tail = stream.read()
+            if tail.endswith(b"\n"):
+                return ""
+            # The runtime writes five bounded numeric fields followed by a newline.
+            # A complete row is much shorter than this window.
+            end = tail.rfind(b"\n")
+            if end >= 0:
+                stream.truncate(size - len(tail) + end + 1)
+                return "Timing CSV: omitted an unfinished final line after the run stopped."
+    path.unlink()
+    return "Timing CSV: no complete lines recorded."
+
+
 def run_game(args, out_dir):
     exe = args.exe or os.path.join(ROOT, "xc2_boot.exe")
     if not os.path.isfile(exe):
@@ -246,6 +267,9 @@ def main():
         env_lines = ["Historical log only. Original settings and environment unknown."]
     else:
         log, env_lines = run_game(args, out_dir)
+        note = finish_frame_csv(Path(out_dir) / "frame-times.csv")
+        if note:
+            env_lines.append(note)
     if not os.path.isfile(log):
         sys.exit("no log at %s; refusing to substitute another session" % log)
     with open(log, encoding="utf-8", errors="ignore") as f:

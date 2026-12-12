@@ -70,13 +70,24 @@ class Reports(unittest.TestCase):
         original = self.intercept
 
         def with_csv(argv, cwd, env):
-            Path(env["NXRT_NVN_FRAME_CSV"]).write_bytes(b"current")
+            Path(env["NXRT_NVN_FRAME_CSV"]).write_bytes(b"current\n")
             return original(argv, cwd, env)
 
         self.intercept = with_csv
-        self.assertEqual(self.collect()["frame-times.csv"], b"current")
+        self.assertEqual(self.collect()["frame-times.csv"], b"current\n")
         self.assertEqual(self.calls[0][0], Path("chosen"))
         self.assertNotIn("XC2_REPORT_INPUTS", self.calls[0][1])
+
+    def test_interrupted_frame_csv(self):
+        path = self.root / "this-run.csv"
+        rows = b"present,start_ms,end_ms,wait_ms,game_fps\r\n1,1.000,2.000,0.000,60.00\r\n"
+        path.write_bytes(rows + b"2,3.000,4.000,0.00")
+        self.assertIn("unfinished", report.finish_frame_csv(path))
+        self.assertEqual(path.read_bytes(), rows)
+        self.assertEqual(report.finish_frame_csv(path), "")
+        path.write_bytes(b"")
+        self.assertTrue(report.finish_frame_csv(path))
+        self.assertFalse(path.exists())
 
     def test_historical(self):
         old = self.root / "old.log"
