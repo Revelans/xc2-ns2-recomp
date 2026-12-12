@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Settings and runtime state of the display extras (include/nxrt/extras.h).
 #include "nxrt/extras.h"
+#include "live_snapshot.h"
 
 #include <algorithm>
 #include <atomic>
@@ -30,9 +31,8 @@ std::atomic<int> g_upscale_quality{static_cast<int>(UpscaleQuality::Quality)};
 std::atomic<float> g_pic_contrast{1.0f}, g_pic_saturation{1.0f}, g_pic_black{0.0f}, g_pic_gamma{1.0f};
 std::atomic<bool> g_pic_active{false};
 
-// The state is a handful of floats read by the render thread, the guest threads (hooks) and the UI. A seqlock keeps readers lock-free
-// and consistent without a mutex on the hot path.
-std::atomic<uint32_t> g_seq{0};
+std::mutex g_hdr_mu;
+std::atomic<uint64_t> g_seq{0};
 HdrState g_state;
 
 }  // namespace
@@ -192,22 +192,13 @@ int quality_percent(UpscaleQuality q) {
 }
 
 HdrState hdr_state() {
-    for (;;) {
-        const uint32_t a = g_seq.load(std::memory_order_acquire);
-        if (a & 1u) continue;
-        const HdrState copy = g_state;
-        std::atomic_thread_fence(std::memory_order_acquire);
-        if (g_seq.load(std::memory_order_relaxed) == a) return copy;
-    }
+    return live_snapshot<g_state, g_hdr_mu, g_seq>();
 }
 
 void hdr_set_state(const HdrState& s) {
-    std::lock_guard<std::mutex> lk(g_mu);   // one writer at a time
-    const uint32_t a = g_seq.load(std::memory_order_relaxed);
-    g_seq.store(a + 1, std::memory_order_relaxed);
-    std::atomic_thread_fence(std::memory_order_release);
+    std::lock_guard lock(g_hdr_mu);
     g_state = s;
-    g_seq.store(a + 2, std::memory_order_release);
+    g_seq.fetch_add(1, std::memory_order_release);
 }
 
 void hdr_refresh_levels() {
@@ -298,15 +289,15 @@ namespace {
 std::once_flag g_pbr_init_once;
 
 std::mutex g_world_ovr_mu;
-std::atomic<uint32_t> g_world_ovr_seq{0};
+std::atomic<uint64_t> g_world_ovr_seq{0};
 WorldOverrideLive g_world_override_live;
 
 std::mutex g_lookdev_mu;
-std::atomic<uint32_t> g_lookdev_seq{0};
+std::atomic<uint64_t> g_lookdev_seq{0};
 PbrLookDevLive g_pbr_lookdev_live;
 
 std::mutex g_pbr_dbg_mu;
-std::atomic<uint32_t> g_pbr_dbg_seq{0};
+std::atomic<uint64_t> g_pbr_dbg_seq{0};
 PbrDebugLive g_pbr_debug_live;
 
 // Master-switch sync for the F1 > Graphics toggles (`[pbr] lighting`, `[pbr] world`). -1 = not applied yet, so the
@@ -325,27 +316,6 @@ void apply_world_master(WorldOverrideLive& w, bool on) {
     w.shadow_soft_filter = on;
     w.csm_true_sun_angle = on;
     w.cloud_shadow_override = on;
-}
-
-template <typename T>
-T seqlock_read(const std::atomic<uint32_t>& seq, const T& src) {
-    for (;;) {
-        const uint32_t a = seq.load(std::memory_order_acquire);
-        if (a & 1u) continue;
-        T copy = src;
-        std::atomic_thread_fence(std::memory_order_acquire);
-        if (seq.load(std::memory_order_relaxed) == a) return copy;
-    }
-}
-
-template <typename T>
-void seqlock_write(std::mutex& mu, std::atomic<uint32_t>& seq, T& dst, const T& val) {
-    std::lock_guard<std::mutex> lk(mu);
-    const uint32_t a = seq.load(std::memory_order_relaxed);
-    seq.store(a + 1, std::memory_order_relaxed);
-    std::atomic_thread_fence(std::memory_order_release);
-    dst = val;
-    seq.store(a + 2, std::memory_order_release);
 }
 
 void init_pbr_live_once() {
@@ -401,44 +371,66 @@ void init_pbr_live_once() {
 
 WorldOverrideLive world_override_live() {
     std::call_once(g_pbr_init_once, init_pbr_live_once);
-    return seqlock_read(g_world_ovr_seq, g_world_override_live);
+    return live_snapshot<g_world_override_live, g_world_ovr_mu, g_world_ovr_seq>();
 }
 
-void set_world_override_live(const WorldOverrideLive& s) {
+void set_world_override_live(const WorldOverrideLive& s, const WorldOverrideLive* before) {
     std::call_once(g_pbr_init_once, init_pbr_live_once);
-    seqlock_write(g_world_ovr_mu, g_world_ovr_seq, g_world_override_live, s);
+    std::lock_guard lock(g_world_ovr_mu);
+    auto next = s;
+    if (before) {
+        if (s.lod_enable == before->lod_enable) next.lod_enable = g_world_override_live.lod_enable;
+        if (s.shadow_dist_enable == before->shadow_dist_enable) next.shadow_dist_enable = g_world_override_live.shadow_dist_enable;
+        if (s.csm_enable == before->csm_enable) next.csm_enable = g_world_override_live.csm_enable;
+        if (s.csm_d32_depth == before->csm_d32_depth) next.csm_d32_depth = g_world_override_live.csm_d32_depth;
+        if (s.shadow_soft_filter == before->shadow_soft_filter) next.shadow_soft_filter = g_world_override_live.shadow_soft_filter;
+        if (s.csm_true_sun_angle == before->csm_true_sun_angle) next.csm_true_sun_angle = g_world_override_live.csm_true_sun_angle;
+        if (s.cloud_shadow_override == before->cloud_shadow_override) next.cloud_shadow_override = g_world_override_live.cloud_shadow_override;
+    }
+    g_world_override_live = next;
+    g_world_ovr_seq.fetch_add(1, std::memory_order_release);
 }
 
 PbrLookDevLive pbr_lookdev_live() {
     std::call_once(g_pbr_init_once, init_pbr_live_once);
-    return seqlock_read(g_lookdev_seq, g_pbr_lookdev_live);
+    return live_snapshot<g_pbr_lookdev_live, g_lookdev_mu, g_lookdev_seq>();
 }
 
-void set_pbr_lookdev_live(const PbrLookDevLive& s) {
+void set_pbr_lookdev_live(const PbrLookDevLive& s, const PbrLookDevLive* before) {
     std::call_once(g_pbr_init_once, init_pbr_live_once);
-    seqlock_write(g_lookdev_mu, g_lookdev_seq, g_pbr_lookdev_live, s);
+    std::lock_guard lock(g_lookdev_mu);
+    auto next = s;
+    if (before) {
+        if (s.enabled == before->enabled) next.enabled = g_pbr_lookdev_live.enabled;
+    }
+    g_pbr_lookdev_live = next;
+    g_lookdev_seq.fetch_add(1, std::memory_order_release);
 }
 
 PbrDebugLive pbr_debug_live() {
     std::call_once(g_pbr_init_once, init_pbr_live_once);
-    return seqlock_read(g_pbr_dbg_seq, g_pbr_debug_live);
+    return live_snapshot<g_pbr_debug_live, g_pbr_dbg_mu, g_pbr_dbg_seq>();
 }
 
 void set_pbr_debug_live(const PbrDebugLive& s) {
     std::call_once(g_pbr_init_once, init_pbr_live_once);
-    seqlock_write(g_pbr_dbg_mu, g_pbr_dbg_seq, g_pbr_debug_live, s);
+    std::lock_guard lock(g_pbr_dbg_mu);
+    g_pbr_debug_live = s;
+    g_pbr_dbg_seq.fetch_add(1, std::memory_order_release);
 }
 
 void pbr_sync_toggles() {
+    static std::mutex sync_mu;
+    std::lock_guard sync(sync_mu);
     std::call_once(g_pbr_init_once, init_pbr_live_once);
     if (!g_sync_lighting_env_locked) {
         const bool want = config_get_bool("pbr", "lighting", false);
         const int v = want ? 1 : 0;
         if (v != g_sync_lighting_last) {
             g_sync_lighting_last = v;
-            PbrLookDevLive s = seqlock_read(g_lookdev_seq, g_pbr_lookdev_live);
-            s.enabled = want;
-            seqlock_write(g_lookdev_mu, g_lookdev_seq, g_pbr_lookdev_live, s);
+            std::lock_guard lock(g_lookdev_mu);
+            g_pbr_lookdev_live.enabled = want;
+            g_lookdev_seq.fetch_add(1, std::memory_order_release);
         }
     }
     if (!g_sync_world_env_locked) {
@@ -446,9 +438,9 @@ void pbr_sync_toggles() {
         const int v = want ? 1 : 0;
         if (v != g_sync_world_last) {
             g_sync_world_last = v;
-            WorldOverrideLive w = seqlock_read(g_world_ovr_seq, g_world_override_live);
-            apply_world_master(w, want);
-            seqlock_write(g_world_ovr_mu, g_world_ovr_seq, g_world_override_live, w);
+            std::lock_guard lock(g_world_ovr_mu);
+            apply_world_master(g_world_override_live, want);
+            g_world_ovr_seq.fetch_add(1, std::memory_order_release);
         }
     }
 }

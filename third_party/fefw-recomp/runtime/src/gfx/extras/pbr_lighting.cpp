@@ -2,6 +2,7 @@
 // Phase 1 PBR & screen-space lighting pass: G-Buffer capture, depth linearization,
 // half-res XeGTAO, half-res screen-space contact shadows, and bilateral composite.
 #include "extras/pbr_lighting.h"
+#include "live_snapshot.h"
 
 #include <algorithm>
 #include <chrono>
@@ -283,8 +284,7 @@ struct TargetEntry {
     // Material flags histogram: gbuf_etc is copied into this host-visible buffer and read back a few frames later.
     gfx::Buffer etc_readback;
     uint32_t etc_readback_w = 0, etc_readback_h = 0;
-    bool etc_hist_armed = false;    // a copy was recorded into some frame's command buffer
-    uint32_t etc_hist_wait = 0;     // frames still to wait before that copy may be read on the CPU
+    PendingReadback histogram;
     CameraInfo prev_cam;
     uint64_t last_used = 0;
 
@@ -325,8 +325,7 @@ struct TargetEntry {
             etc_readback = gfx::Buffer{};
         }
         etc_readback_w = etc_readback_h = 0;
-        etc_hist_armed = false;
-        etc_hist_wait = 0;
+        histogram = {};
     }
 };
 
@@ -1162,27 +1161,27 @@ PbrCsmSnapshot pbr_csm_snapshot() {
     return s.csm_snap;
 }
 
-void pbr_capture_gbuffer(void* gfx_device, VkCommandBuffer cb,
+bool pbr_capture_gbuffer(void* gfx_device, VkCommandBuffer cb,
                          VkImage col, VkFormat col_fmt,
                          VkImage etc, VkFormat etc_fmt,
                          VkImage nom, VkFormat nom_fmt,
                          VkImageView depth_view, VkImageLayout depth_layout,
                          VkExtent2D extent, int depth_mode,
                          VkImage vel, VkFormat vel_fmt) {
+    st().last_captured = nullptr;
     auto* dev = static_cast<gfx::Device*>(gfx_device);
     if (!ensure_init(dev) || !cb || !col || !etc || !nom || !depth_view || extent.width < 16 || extent.height < 16) {
         pbr_note_diag_skip("capture_bad_args");
-        return;
+        return false;
     }
 
     TargetEntry* e = get_or_create_entry(*dev, extent.width, extent.height, col_fmt, etc_fmt, nom_fmt);
     if (!e) {
         pbr_note_diag_skip("capture_alloc_fail");
-        return;
+        return false;
     }
 
     State& s = st();
-    s.last_captured = e;
     s.last_w = extent.width;
     s.last_h = extent.height;
 
@@ -1282,7 +1281,9 @@ void pbr_capture_gbuffer(void* gfx_device, VkCommandBuffer cb,
         s.diag.cam_p22 = static_cast<float>(cam.p22);
         s.diag.cam_p23 = static_cast<float>(cam.p23);
     }
+    s.last_captured = e;
     maybe_write_diag_json();
+    return true;
 }
 
 bool pbr_capture_shadow_mask(void* gfx_device, VkCommandBuffer cb,
@@ -1478,10 +1479,6 @@ void pbr_capture_csm_cascades(void* gfx_device, VkCommandBuffer cb,
 // honest way to learn what the values mean is to measure a real frame. While the End page switch is on, this copies that target
 // back every couple of seconds and publishes the distribution in pbr_diag.json. It observes; it does not change the picture.
 constexpr uint32_t kFlagsHistIntervalMs = 2000;
-// The copy is recorded into frame N's command buffer and the CPU may run two frames ahead of the GPU, so wait until frame N has
-// certainly completed before reading the mapped buffer (frames in flight is 3; 4 leaves a frame of slack).
-constexpr uint32_t kFlagsHistDelayFrames = 4;
-
 void flags_hist_publish(gfx::Device& dev, TargetEntry* e) {
     if (!e->etc_readback || !e->etc_readback.mapped || e->etc_readback_w == 0 || e->etc_readback_h == 0) return;
     dev.invalidate_buffer(e->etc_readback);
@@ -1618,20 +1615,16 @@ void flags_hist_publish(gfx::Device& dev, TargetEntry* e) {
     maybe_write_diag_json(true);
 }
 
-void flags_hist_tick(gfx::Device& dev, VkCommandBuffer cb, TargetEntry* e, const PbrDebugLive& dbg) {
+void flags_hist_tick(gfx::Device& dev, VkCommandBuffer cb, TargetEntry* e, const PbrDebugLive& dbg,
+                     uint64_t serial, uint64_t completed) {
     if (!e || !cb) return;
     State& s = st();
-
-    // 1) A copy recorded a few frames ago is complete by now: read it and publish the histogram.
-    if (e->etc_hist_armed) {
-        if (e->etc_hist_wait > 0) --e->etc_hist_wait;
-        if (e->etc_hist_wait == 0) {
-            e->etc_hist_armed = false;
-            flags_hist_publish(dev, e);
-        }
-    }
-    if (!dbg.flags_hist) return;
-    if (e->etc_hist_armed) return;   // one copy in flight is enough
+    if (dev.device_lost()) return;
+    if (e->histogram.retire(completed) && dbg.flags_hist) flags_hist_publish(dev, e);
+    if (!dbg.flags_hist || e->histogram.serial || !serial) return;
+    // Publication decodes bytes 2 and 3 of tightly packed RGBA8 texels.
+    if (e->etc_fmt != VK_FORMAT_R8G8B8A8_UNORM && e->etc_fmt != VK_FORMAT_R8G8B8A8_SRGB &&
+        e->etc_fmt != VK_FORMAT_R8G8B8A8_UINT) return;
 
     const auto now = std::chrono::steady_clock::now();
     if (s.has_flags_hist_req &&
@@ -1667,8 +1660,12 @@ void flags_hist_tick(gfx::Device& dev, VkCommandBuffer cb, TargetEntry* e, const
 
     e->etc_readback_w = e->w;
     e->etc_readback_h = e->h;
-    e->etc_hist_armed = true;
-    e->etc_hist_wait = kFlagsHistDelayFrames;
+    VkMemoryBarrier host{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+    host.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    host.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
+    vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0,
+                         1, &host, 0, nullptr, 0, nullptr);
+    e->histogram.serial = serial;
     s.last_flags_hist_req = now;
     s.has_flags_hist_req = true;
 }
@@ -1676,6 +1673,7 @@ void flags_hist_tick(gfx::Device& dev, VkCommandBuffer cb, TargetEntry* e, const
 VkImageView pbr_evaluate(void* gfx_device, VkCommandBuffer cb,
                          VkImageView scene_color, VkImageLayout scene_layout,
                          VkExtent2D scene_extent, uint32_t frame_index,
+                         uint64_t serial, uint64_t completed,
                          VkImage* out_image) {
     auto* dev = static_cast<gfx::Device*>(gfx_device);
     State& s = st();
@@ -1691,7 +1689,7 @@ VkImageView pbr_evaluate(void* gfx_device, VkCommandBuffer cb,
     if (!cfg.enabled) return VK_NULL_HANDLE;
 
     // Debug observation only: copy the Etc target back now and then so the flags byte can be counted for real.
-    flags_hist_tick(*dev, cb, e, dbg);
+    flags_hist_tick(*dev, cb, e, dbg, serial, completed);
 
     OutEntry* oe = get_or_create_out_entry(*dev, scene_extent.width, scene_extent.height);
     if (!oe) {

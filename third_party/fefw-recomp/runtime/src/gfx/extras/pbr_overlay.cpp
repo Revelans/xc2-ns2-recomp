@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Standalone translucent UE-style enhancement & PBR tuning overlay (End hotkey) with 5-Tab adaptive cards.
 #include "extras/pbr_overlay.h"
+#include "pbr_preset.h"
 
 #include <imgui.h>
 #include <imgui_internal.h>
@@ -68,33 +69,6 @@ std::string sanitize_preset_name(const char* raw) {
     return clean;
 }
 
-bool parse_json_bool(const std::string& json, const char* key, bool& out) {
-    const std::string pat = std::string("\"") + key + "\"";
-    size_t pos = json.find(pat);
-    if (pos == std::string::npos) return false;
-    pos = json.find(':', pos + pat.size());
-    if (pos == std::string::npos) return false;
-    ++pos;
-    while (pos < json.size() && std::isspace(static_cast<unsigned char>(json[pos]))) ++pos;
-    if (json.compare(pos, 4, "true") == 0) { out = true; return true; }
-    if (json.compare(pos, 5, "false") == 0) { out = false; return true; }
-    return false;
-}
-
-bool parse_json_float(const std::string& json, const char* key, float& out) {
-    const std::string pat = std::string("\"") + key + "\"";
-    size_t pos = json.find(pat);
-    if (pos == std::string::npos) return false;
-    pos = json.find(':', pos + pat.size());
-    if (pos == std::string::npos) return false;
-    ++pos;
-    char* endp = nullptr;
-    float v = std::strtof(json.c_str() + pos, &endp);
-    if (endp == json.c_str() + pos) return false;
-    out = v;
-    return true;
-}
-
 WorldOverrideLive clamped_world(WorldOverrideLive s) {
     s.grass_dist_scale = std::clamp(s.grass_dist_scale, 0.5f, 4.0f);
     s.world_lod_scale = std::clamp(s.world_lod_scale, 1.0f, 4.0f);
@@ -113,59 +87,7 @@ WorldOverrideLive clamped_world(WorldOverrideLive s) {
     return s;
 }
 
-PbrLookDevLive clamped_lookdev(PbrLookDevLive s) {
-    s.gtao_strength = std::clamp(s.gtao_strength, 0.0f, 2.0f);
-    s.gtao_radius = std::clamp(s.gtao_radius, 0.2f, 4.0f);
-    s.contact_shadows_strength = std::clamp(s.contact_shadows_strength, 0.0f, 1.0f);
-    s.contact_shadows_length = std::clamp(s.contact_shadows_length, 0.02f, 0.25f);
-    s.ssgi_strength = std::clamp(s.ssgi_strength, 0.0f, 3.0f);
-    s.ssgi_saturation = std::clamp(s.ssgi_saturation, 0.0f, 2.0f);
-    s.ssgi_emissive_boost = std::clamp(s.ssgi_emissive_boost, 0.0f, 2.5f);
-    s.ssr_strength = std::clamp(s.ssr_strength, 0.0f, 2.0f);
-    s.ssr_max_roughness = std::clamp(s.ssr_max_roughness, 0.10f, 0.95f);
-    s.ibl_strength = std::clamp(s.ibl_strength, 0.0f, 2.5f);
-    s.wetness = std::clamp(s.wetness, 0.0f, 1.0f);
-    s.point_light_pbr_strength = std::clamp(s.point_light_pbr_strength, 0.0f, 2.5f);
-    s.moon_strength = std::clamp(s.moon_strength, 0.0f, 2.0f);
-    s.skylight_strength = std::clamp(s.skylight_strength, 0.0f, 2.0f);
-    s.shadow_contrast = std::clamp(s.shadow_contrast, 0.0f, 1.0f);
-    s.atmo_strength = std::clamp(s.atmo_strength, 0.0f, 1.5f);
-    s.atmo_density = std::clamp(s.atmo_density, 0.05f, 3.0f);
-    s.atmo_sun_halo = std::clamp(s.atmo_sun_halo, 0.0f, 2.5f);
-    s.atmo_start_dist = std::clamp(s.atmo_start_dist, 10.0f, 200.0f);
-    s.atmo_height_fog = std::clamp(s.atmo_height_fog, 0.0f, 2.0f);
-    s.volumetric_strength = std::clamp(s.volumetric_strength, 0.0f, 2.0f);
-    s.volumetric_density = std::clamp(s.volumetric_density, 0.05f, 2.0f);
-    s.volumetric_anisotropy = std::clamp(s.volumetric_anisotropy, 0.10f, 0.92f);
-    s.volumetric_pt_boost = std::clamp(s.volumetric_pt_boost, 0.0f, 2.5f);
-    s.volumetric_height_falloff = std::clamp(s.volumetric_height_falloff, 0.0f, 0.15f);
-    s.macro_variation = std::clamp(s.macro_variation, 0.0f, 1.5f);
-    s.micro_normal_strength = std::clamp(s.micro_normal_strength, 0.0f, 1.5f);
-    s.delight_strength = std::clamp(s.delight_strength, 0.0f, 1.0f);
-    s.crystal_refract_strength = std::clamp(s.crystal_refract_strength, 0.0f, 1.5f);
-    s.relink_ao_tint = std::clamp(s.relink_ao_tint, 0.0f, 1.0f);
-    s.relink_shadow_tint = std::clamp(s.relink_shadow_tint, 0.0f, 1.0f);
-    s.relink_shadow_sat = std::clamp(s.relink_shadow_sat, 0.8f, 1.6f);
-    s.relink_terminator_sss = std::clamp(s.relink_terminator_sss, 0.0f, 1.5f);
-    s.relink_rim_strength = std::clamp(s.relink_rim_strength, 0.0f, 1.5f);
-    s.relink_rim_width = std::clamp(s.relink_rim_width, 0.5f, 4.0f);
-    s.relink_rough_floor = std::clamp(s.relink_rough_floor, 0.04f, 0.75f);
-    s.relink_metal_boost = std::clamp(s.relink_metal_boost, 0.5f, 2.5f);
-    s.relink_black_lift = std::clamp(s.relink_black_lift, 0.0f, 0.01f);
-    s.relink_char_light_couple = std::clamp(s.relink_char_light_couple, 0.0f, 1.5f);
-    s.toon_protection = std::clamp(s.toon_protection, 0.0f, 1.0f);
-    s.char_shadow_weight = std::clamp(s.char_shadow_weight, 0.0f, 1.0f);
-    s.char_armor_spec = std::clamp(s.char_armor_spec, 0.5f, 2.0f);
-    s.toon_grad_strength = std::clamp(s.toon_grad_strength, 0.0f, 1.0f);
-    s.eye_strength = std::clamp(s.eye_strength, 0.0f, 1.5f);
-    s.eye_ssr_strength = std::clamp(s.eye_ssr_strength, 0.0f, 2.0f);
-    s.eye_depth_strength = std::clamp(s.eye_depth_strength, 0.0f, 2.0f);
-    s.eye_lid_strength = std::clamp(s.eye_lid_strength, 0.0f, 2.0f);
-    s.eye_sky_strength = std::clamp(s.eye_sky_strength, 0.0f, 2.0f);
-    s.eye_layer_strength = std::clamp(s.eye_layer_strength, 0.0f, 2.0f);
-    s.eye_highlight_strength = std::clamp(s.eye_highlight_strength, 0.0f, 2.0f);
-    return s;
-}
+
 
 PbrDebugLive clamped_debug(PbrDebugLive s) {
     s.debug_view = std::clamp(s.debug_view, 0, 21);
@@ -175,206 +97,6 @@ PbrDebugLive clamped_debug(PbrDebugLive s) {
     s.sun_elevation = std::clamp(s.sun_elevation, 0.05f, 1.50f);
     s.toon_grad_day_override = std::clamp(s.toon_grad_day_override, -1.0f, 1.0f);
     return s;
-}
-
-// Look-dev presets serialize ONLY PbrLookDevLive (no legacy compat, no debug state, no WorldOverrideLive).
-bool read_preset_file(const std::filesystem::path& path, PbrLookDevLive& out) {
-    std::ifstream ifs(path, std::ios::binary);
-    if (!ifs) return false;
-    std::ostringstream ss;
-    ss << ifs.rdbuf();
-    const std::string text = ss.str();
-    if (text.empty()) return false;
-
-    PbrLookDevLive tmp = out;
-    bool any = false;
-    any |= parse_json_bool(text, "enabled", tmp.enabled);
-    any |= parse_json_bool(text, "gtao_enable", tmp.gtao_enable);
-    any |= parse_json_float(text, "gtao_strength", tmp.gtao_strength);
-    any |= parse_json_float(text, "gtao_radius", tmp.gtao_radius);
-    any |= parse_json_bool(text, "contact_shadows_enable", tmp.contact_shadows_enable);
-    any |= parse_json_bool(text, "contact_shadows_full_res", tmp.contact_shadows_full_res);
-    any |= parse_json_float(text, "contact_shadows_strength", tmp.contact_shadows_strength);
-    any |= parse_json_float(text, "contact_shadows_length", tmp.contact_shadows_length);
-    any |= parse_json_bool(text, "ssgi_enable", tmp.ssgi_enable);
-    any |= parse_json_float(text, "ssgi_strength", tmp.ssgi_strength);
-    any |= parse_json_float(text, "ssgi_saturation", tmp.ssgi_saturation);
-    any |= parse_json_float(text, "ssgi_emissive_boost", tmp.ssgi_emissive_boost);
-    any |= parse_json_bool(text, "ssr_enable", tmp.ssr_enable);
-    any |= parse_json_float(text, "ssr_strength", tmp.ssr_strength);
-    any |= parse_json_float(text, "ssr_max_roughness", tmp.ssr_max_roughness);
-    any |= parse_json_bool(text, "temporal_denoise", tmp.temporal_denoise);
-    any |= parse_json_bool(text, "temporal_motion_vectors", tmp.temporal_motion_vectors);
-    any |= parse_json_bool(text, "auto_sun", tmp.auto_sun);
-    any |= parse_json_bool(text, "ibl_enable", tmp.ibl_enable);
-    any |= parse_json_float(text, "ibl_strength", tmp.ibl_strength);
-    any |= parse_json_float(text, "wetness", tmp.wetness);
-    any |= parse_json_bool(text, "point_light_pbr_enable", tmp.point_light_pbr_enable);
-    any |= parse_json_float(text, "point_light_pbr_strength", tmp.point_light_pbr_strength);
-    any |= parse_json_bool(text, "moon_enable", tmp.moon_enable);
-    any |= parse_json_float(text, "moon_strength", tmp.moon_strength);
-    any |= parse_json_bool(text, "skylight_enable", tmp.skylight_enable);
-    any |= parse_json_float(text, "skylight_strength", tmp.skylight_strength);
-    any |= parse_json_float(text, "shadow_contrast", tmp.shadow_contrast);
-    any |= parse_json_bool(text, "atmo_enable", tmp.atmo_enable);
-    any |= parse_json_float(text, "atmo_strength", tmp.atmo_strength);
-    any |= parse_json_float(text, "atmo_density", tmp.atmo_density);
-    any |= parse_json_float(text, "atmo_sun_halo", tmp.atmo_sun_halo);
-    any |= parse_json_float(text, "atmo_start_dist", tmp.atmo_start_dist);
-    any |= parse_json_float(text, "atmo_height_fog", tmp.atmo_height_fog);
-    any |= parse_json_bool(text, "volumetric_enable", tmp.volumetric_enable);
-    any |= parse_json_float(text, "volumetric_strength", tmp.volumetric_strength);
-    any |= parse_json_float(text, "volumetric_density", tmp.volumetric_density);
-    any |= parse_json_float(text, "volumetric_anisotropy", tmp.volumetric_anisotropy);
-    any |= parse_json_float(text, "volumetric_pt_boost", tmp.volumetric_pt_boost);
-    any |= parse_json_float(text, "volumetric_height_falloff", tmp.volumetric_height_falloff);
-    any |= parse_json_bool(text, "world_detail_enable", tmp.world_detail_enable);
-    any |= parse_json_float(text, "macro_variation", tmp.macro_variation);
-    any |= parse_json_float(text, "micro_normal_strength", tmp.micro_normal_strength);
-    any |= parse_json_float(text, "delight_strength", tmp.delight_strength);
-    any |= parse_json_float(text, "crystal_refract_strength", tmp.crystal_refract_strength);
-    any |= parse_json_bool(text, "relink_mode", tmp.relink_mode);
-    any |= parse_json_float(text, "relink_ao_tint", tmp.relink_ao_tint);
-    any |= parse_json_float(text, "relink_shadow_tint", tmp.relink_shadow_tint);
-    any |= parse_json_float(text, "relink_shadow_sat", tmp.relink_shadow_sat);
-    any |= parse_json_float(text, "relink_terminator_sss", tmp.relink_terminator_sss);
-    any |= parse_json_float(text, "relink_rim_strength", tmp.relink_rim_strength);
-    any |= parse_json_float(text, "relink_rim_width", tmp.relink_rim_width);
-    any |= parse_json_float(text, "relink_rough_floor", tmp.relink_rough_floor);
-    any |= parse_json_float(text, "relink_metal_boost", tmp.relink_metal_boost);
-    any |= parse_json_float(text, "relink_black_lift", tmp.relink_black_lift);
-    any |= parse_json_float(text, "relink_char_light_couple", tmp.relink_char_light_couple);
-    any |= parse_json_float(text, "toon_protection", tmp.toon_protection);
-    any |= parse_json_float(text, "char_shadow_weight", tmp.char_shadow_weight);
-    any |= parse_json_float(text, "char_armor_spec", tmp.char_armor_spec);
-    any |= parse_json_bool(text, "toon_grad_enable", tmp.toon_grad_enable);
-    any |= parse_json_float(text, "toon_grad_strength", tmp.toon_grad_strength);
-    any |= parse_json_bool(text, "toon_grad_dlc", tmp.toon_grad_dlc);
-    any |= parse_json_bool(text, "eye_enable", tmp.eye_enable);
-    any |= parse_json_float(text, "eye_strength", tmp.eye_strength);
-    any |= parse_json_float(text, "eye_ssr_strength", tmp.eye_ssr_strength);
-    any |= parse_json_float(text, "eye_depth_strength", tmp.eye_depth_strength);
-    any |= parse_json_float(text, "eye_lid_strength", tmp.eye_lid_strength);
-    any |= parse_json_float(text, "eye_sky_strength", tmp.eye_sky_strength);
-    any |= parse_json_float(text, "eye_layer_strength", tmp.eye_layer_strength);
-    any |= parse_json_float(text, "eye_highlight_strength", tmp.eye_highlight_strength);
-    if (!any) return false;
-    out = clamped_lookdev(tmp);
-    return true;
-}
-
-bool write_preset_file(const std::filesystem::path& path, const PbrLookDevLive& s) {
-    std::error_code ec;
-    std::filesystem::create_directories(path.parent_path(), ec);
-    const std::filesystem::path tmp = path.string() + ".tmp";
-    FILE* f = std::fopen(tmp.string().c_str(), "w");
-    if (!f) return false;
-    std::fprintf(f,
-        "{\n"
-        "  \"enabled\": %s,\n"
-        "  \"gtao_enable\": %s,\n"
-        "  \"gtao_strength\": %.3f,\n"
-        "  \"gtao_radius\": %.3f,\n"
-        "  \"contact_shadows_enable\": %s,\n"
-        "  \"contact_shadows_full_res\": %s,\n"
-        "  \"contact_shadows_strength\": %.3f,\n"
-        "  \"contact_shadows_length\": %.3f,\n"
-        "  \"ssgi_enable\": %s,\n"
-        "  \"ssgi_strength\": %.3f,\n"
-        "  \"ssgi_saturation\": %.3f,\n"
-        "  \"ssgi_emissive_boost\": %.3f,\n"
-        "  \"ssr_enable\": %s,\n"
-        "  \"ssr_strength\": %.3f,\n"
-        "  \"ssr_max_roughness\": %.3f,\n"
-        "  \"temporal_denoise\": %s,\n"
-        "  \"temporal_motion_vectors\": %s,\n"
-        "  \"auto_sun\": %s,\n"
-        "  \"ibl_enable\": %s,\n"
-        "  \"ibl_strength\": %.3f,\n"
-        "  \"wetness\": %.3f,\n"
-        "  \"point_light_pbr_enable\": %s,\n"
-        "  \"point_light_pbr_strength\": %.3f,\n"
-        "  \"moon_enable\": %s,\n"
-        "  \"moon_strength\": %.3f,\n"
-        "  \"skylight_enable\": %s,\n"
-        "  \"skylight_strength\": %.3f,\n"
-        "  \"shadow_contrast\": %.3f,\n"
-        "  \"atmo_enable\": %s,\n"
-        "  \"atmo_strength\": %.3f,\n"
-        "  \"atmo_density\": %.3f,\n"
-        "  \"atmo_sun_halo\": %.3f,\n"
-        "  \"atmo_start_dist\": %.1f,\n"
-        "  \"atmo_height_fog\": %.3f,\n"
-        "  \"volumetric_enable\": %s,\n"
-        "  \"volumetric_strength\": %.3f,\n"
-        "  \"volumetric_density\": %.3f,\n"
-        "  \"volumetric_anisotropy\": %.3f,\n"
-        "  \"volumetric_pt_boost\": %.3f,\n"
-        "  \"volumetric_height_falloff\": %.4f,\n"
-        "  \"world_detail_enable\": %s,\n"
-        "  \"macro_variation\": %.3f,\n"
-        "  \"micro_normal_strength\": %.3f,\n"
-        "  \"delight_strength\": %.3f,\n"
-        "  \"crystal_refract_strength\": %.3f,\n"
-        "  \"relink_mode\": %s,\n"
-        "  \"relink_ao_tint\": %.3f,\n"
-        "  \"relink_shadow_tint\": %.3f,\n"
-        "  \"relink_shadow_sat\": %.3f,\n"
-        "  \"relink_terminator_sss\": %.3f,\n"
-        "  \"relink_rim_strength\": %.3f,\n"
-        "  \"relink_rim_width\": %.3f,\n"
-        "  \"relink_rough_floor\": %.3f,\n"
-        "  \"relink_metal_boost\": %.3f,\n"
-        "  \"relink_black_lift\": %.4f,\n"
-        "  \"relink_char_light_couple\": %.3f,\n"
-        "  \"toon_protection\": %.3f,\n"
-        "  \"char_shadow_weight\": %.3f,\n"
-        "  \"char_armor_spec\": %.3f,\n"
-        "  \"toon_grad_enable\": %s,\n"
-        "  \"toon_grad_strength\": %.3f,\n"
-        "  \"toon_grad_dlc\": %s,\n"
-        "  \"eye_enable\": %s,\n"
-        "  \"eye_strength\": %.3f,\n"
-        "  \"eye_ssr_strength\": %.3f,\n"
-        "  \"eye_depth_strength\": %.3f,\n"
-        "  \"eye_lid_strength\": %.3f,\n"
-        "  \"eye_sky_strength\": %.3f,\n"
-        "  \"eye_layer_strength\": %.3f,\n"
-        "  \"eye_highlight_strength\": %.3f\n"
-        "}\n",
-        s.enabled ? "true" : "false",
-        s.gtao_enable ? "true" : "false", s.gtao_strength, s.gtao_radius,
-        s.contact_shadows_enable ? "true" : "false", s.contact_shadows_full_res ? "true" : "false",
-        s.contact_shadows_strength, s.contact_shadows_length,
-        s.ssgi_enable ? "true" : "false", s.ssgi_strength, s.ssgi_saturation, s.ssgi_emissive_boost,
-        s.ssr_enable ? "true" : "false", s.ssr_strength, s.ssr_max_roughness,
-        s.temporal_denoise ? "true" : "false", s.temporal_motion_vectors ? "true" : "false",
-        s.auto_sun ? "true" : "false",
-        s.ibl_enable ? "true" : "false", s.ibl_strength, s.wetness,
-        s.point_light_pbr_enable ? "true" : "false", s.point_light_pbr_strength,
-        s.moon_enable ? "true" : "false", s.moon_strength,
-        s.skylight_enable ? "true" : "false", s.skylight_strength, s.shadow_contrast,
-        s.atmo_enable ? "true" : "false", s.atmo_strength, s.atmo_density, s.atmo_sun_halo,
-        s.atmo_start_dist, s.atmo_height_fog,
-        s.volumetric_enable ? "true" : "false", s.volumetric_strength, s.volumetric_density,
-        s.volumetric_anisotropy, s.volumetric_pt_boost, s.volumetric_height_falloff,
-        s.world_detail_enable ? "true" : "false", s.macro_variation, s.micro_normal_strength,
-        s.delight_strength, s.crystal_refract_strength,
-        s.relink_mode ? "true" : "false", s.relink_ao_tint, s.relink_shadow_tint, s.relink_shadow_sat,
-        s.relink_terminator_sss, s.relink_rim_strength, s.relink_rim_width,
-        s.relink_rough_floor, s.relink_metal_boost, s.relink_black_lift, s.relink_char_light_couple,
-        s.toon_protection, s.char_shadow_weight, s.char_armor_spec,
-        s.toon_grad_enable ? "true" : "false", s.toon_grad_strength, s.toon_grad_dlc ? "true" : "false",
-        s.eye_enable ? "true" : "false", s.eye_strength,
-        s.eye_ssr_strength, s.eye_depth_strength, s.eye_lid_strength, s.eye_sky_strength,
-        s.eye_layer_strength, s.eye_highlight_strength);
-    std::fclose(f);
-    std::filesystem::rename(tmp, path, ec);
-    if (ec) {
-        std::filesystem::remove(path, ec);
-        std::filesystem::rename(tmp, path, ec);
-    }
-    return !ec;
 }
 
 struct PresetState {
@@ -390,6 +112,10 @@ struct PresetState {
     std::vector<std::string> cached_files;
     double last_scan_s = -1e9;
     float bg_alpha = 0.72f;
+    bool save_style = false;
+    bool preview_ready = false;
+    bool preview_style = false;
+    PbrLookDevLive preview;
     char save_name[64] = "my_preset";
 };
 
@@ -440,7 +166,7 @@ std::filesystem::path active_preset_path() {
     return get_current_presets_dir() / "active.json";
 }
 
-void sync_active_json(const PbrLookDevLive& s) {
+bool sync_active_json(const PbrLookDevLive& s) {
     const std::filesystem::path p = active_preset_path();
     if (write_preset_file(p, s)) {
         std::error_code ec;
@@ -450,7 +176,9 @@ void sync_active_json(const PbrLookDevLive& s) {
             pst().last_mtime = mt;
             pst().have_mtime = true;
         }
+        return true;
     }
+    return false;
 }
 
 void refresh_preset_list(bool force) {
@@ -841,7 +569,7 @@ void draw_tab_overview(PbrLookDevLive& look, bool& look_chg, PresetState& ps, fl
                 ps.status_msg = "请输入有效预设名称";
             } else {
                 const std::filesystem::path dst = get_current_presets_dir() / (clean + ".json");
-                if (write_preset_file(dst, look)) {
+                if (write_preset_file(dst, look, ps.save_style)) {
                     std::snprintf(ps.save_name, sizeof ps.save_name, "%s", clean.c_str());
                     ps.status_err = false;
                     ps.status_msg = "已保存 " + clean + ".json";
@@ -860,12 +588,13 @@ void draw_tab_overview(PbrLookDevLive& look, bool& look_chg, PresetState& ps, fl
                 ps.status_msg = "请输入或点选要加载的预设名";
             } else {
                 const std::filesystem::path src = get_current_presets_dir() / (clean + ".json");
+                ps.preview_ready = false;
                 PbrLookDevLive loaded = look;
-                if (read_preset_file(src, loaded)) {
-                    look = loaded;
-                    look_chg = true;
+                if (read_preset_file(src, loaded, &ps.preview_style)) {
+                    ps.preview = loaded;
+                    ps.preview_ready = true;
                     ps.status_err = false;
-                    ps.status_msg = "已加载 " + clean + ".json";
+                    ps.status_msg = "待应用 " + clean + ".json";
                 } else {
                     ps.status_err = true;
                     ps.status_msg = "找不到或读取失败: " + clean + ".json";
@@ -892,22 +621,49 @@ void draw_tab_overview(PbrLookDevLive& look, bool& look_chg, PresetState& ps, fl
                     }
                 }
                 if (ImGui::SmallButton(name.c_str())) {
+                    ps.preview_ready = false;
                     PbrLookDevLive loaded = look;
-                    if (read_preset_file(get_current_presets_dir() / (name + ".json"), loaded)) {
-                        look = loaded;
-                        look_chg = true;
+                    if (read_preset_file(get_current_presets_dir() / (name + ".json"), loaded, &ps.preview_style)) {
+                        ps.preview = loaded;
+                        ps.preview_ready = true;
                         std::snprintf(ps.save_name, sizeof ps.save_name, "%s", name.c_str());
                         ps.status_err = false;
-                        ps.status_msg = "已加载 " + name + ".json";
+                        ps.status_msg = "待应用 " + name + ".json";
+                    } else {
+                        ps.status_err = true;
+                        ps.status_msg = "预设无效或无法读取";
                     }
                 }
             }
         }
 
+        ImGui::Checkbox("保存为可交换画风（不含总开关）", &ps.save_style);
+        if (ps.preview_ready) {
+            ImGui::TextUnformatted(ps.preview_style ? "画风预览（保留本机总开关）" : "本机预设预览");
+            if (ImGui::TreeNode("查看变更")) {
+                visit_lookdev(ps.preview, [&](const char* key, auto v, auto...) {
+                    if (ps.preview_style && std::strcmp(key, "enabled") == 0) return;
+                    ImGui::Text("%s = %.5g", key, static_cast<double>(v));
+                });
+                ImGui::TreePop();
+            }
+            if (ImGui::Button("应用预设")) {
+                if (ps.preview_style) ps.preview.enabled = look.enabled;
+                look = ps.preview;
+                look_chg = true;
+                ps.preview_ready = false;
+                ps.status_msg = "已应用预设";
+                ps.status_err = false;
+            }
+            ImGui::SameLine();
+            if (ImGui::Button("取消预览")) {
+                ps.preview_ready = false;
+                ps.status_msg.clear();
+            }
+        }
         if (ImGui::Button("导出当前到 active.json (供外部热编辑)", ImVec2(-1.0f, 0))) {
-            sync_active_json(look);
-            ps.status_err = false;
-            ps.status_msg = "已写入 active.json (修改即实时生效)";
+            ps.status_err = !sync_active_json(look);
+            ps.status_msg = ps.status_err ? "未保存，请检查 active.json 写入权限" : "已写入 active.json (修改即实时生效)";
         }
 
         if (!ps.status_msg.empty()) {
@@ -1315,8 +1071,9 @@ void pbr_overlay_tick_hotreload() {
     if (!should_load) return;
 
     PbrLookDevLive cur = pbr_lookdev_live();
+    const auto before = cur;
     if (read_preset_file(p, cur)) {
-        set_pbr_lookdev_live(cur);
+        set_pbr_lookdev_live(cur, &before);
         NXLOG_I(kTag, "hot-reloaded LookDev preset from %s", p.string().c_str());
     }
 }
@@ -1356,6 +1113,8 @@ void pbr_overlay_draw(bool* open, uint32_t viewport_w, uint32_t viewport_h, floa
     if (ImGui::Begin("画面增强与实时调光  [End]###pbr_tuner_overlay", &keep_open, wflags)) {
         PbrLookDevLive look = pbr_lookdev_live();
         WorldOverrideLive world = world_override_live();
+        const auto before_look = look;
+        const auto before_world = world;
         PbrDebugLive dbg = pbr_debug_live();
         const PbrDiagSnapshot diag = pbr_diag_snapshot();
         bool look_chg = false;
@@ -1430,8 +1189,8 @@ void pbr_overlay_draw(bool* open, uint32_t viewport_w, uint32_t viewport_h, floa
         ImGui::Separator();
         ImGui::TextDisabled("拖拽加宽自动双列 · 右键滑块重置 · Ctrl+点击输数字 · End 收起");
 
-        if (look_chg) set_pbr_lookdev_live(clamped_lookdev(look));
-        if (world_chg) set_world_override_live(clamped_world(world));
+        if (look_chg) set_pbr_lookdev_live(clamped_lookdev(look), &before_look);
+        if (world_chg) set_world_override_live(clamped_world(world), &before_world);
         if (dbg_chg) set_pbr_debug_live(clamped_debug(dbg));
     }
     ImGui::End();

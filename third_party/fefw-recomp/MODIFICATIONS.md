@@ -553,3 +553,9 @@ git log --oneline 6f1d964..HEAD -- third_party/fefw-recomp
 | `runtime/src/gfx/extras/pbr_shaders.inc` | 2026-12-08 | regenerated: COMPOSITE_COMP eye layer contrast + detail-gated environment reflection |
 - **2026-12-09 (prefer unclaimed stock shaders in `wismt_patch` best-match alignment):**
   - `runtime/src/services/wismt_patch.cpp`: `align_spch_best_match()` now prefers an unclaimed stock shader over an already-claimed one when two stock shaders tie on extra declared symbols, keeping 1-to-1 bijection when a Switch 1 mod swaps adjacent shaders that share an identical uniform/attribute/sampler signature (e.g. morph-target face shaders).
+
+## 2026-12-12 - runtime state, PBR capture and presets
+
+- Synchronize shared HDR, World, lighting and debug state and preserve concurrent master toggle changes.
+- Require successful G-buffer capture for compositing. Retire histogram copies against the submission timeline.
+- Validate complete local and portable lighting presets before applying them and preserve the previous file on save failure.

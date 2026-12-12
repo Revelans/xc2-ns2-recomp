@@ -213,7 +213,7 @@ struct WorldOverrideLive {
     float sun_smooth_time = 1.2f;
 };
 WorldOverrideLive world_override_live();
-void set_world_override_live(const WorldOverrideLive& s);
+void set_world_override_live(const WorldOverrideLive& s, const WorldOverrideLive* before = nullptr);
 
 struct PbrLookDevLive {
     // Off by default: `[pbr] lighting` (F1 > Graphics) is the master switch.
@@ -301,7 +301,7 @@ struct PbrLookDevLive {
     float eye_highlight_strength = 1.0f;
 };
 PbrLookDevLive pbr_lookdev_live();
-void set_pbr_lookdev_live(const PbrLookDevLive& s);
+void set_pbr_lookdev_live(const PbrLookDevLive& s, const PbrLookDevLive* before = nullptr);
 // Once per frame: apply the `[pbr] lighting` / `[pbr] world` ini switches (written by the F1 > Graphics toggles) to
 // the live structs on a value change. Panel edits made between changes are preserved (edge-triggered).
 void pbr_sync_toggles();

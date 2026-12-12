@@ -1792,7 +1792,7 @@ static void arm_seam_grass_hook_301(uint64_t main_base) {
         return 0;
     });
 
-    // Expand DrMdoCtlMpfAutoMgr grass instance pool (2.88 MB -> 64 MB) and visible-instance pointer list
+    // Expand DrMdoCtlMpfAutoMgr grass instance pool (add 96 MiB) and visible-instance pointer list
     // ([mgr+15632]: 128 KiB -> 2 MiB, 262k ptrs) without disturbing auxiliary offsets (+0x2e2000/+0x2e3e00).
     nxrt::hook_add_inline(main_base + 0x832528ull, [](::Ctx* c, uint64_t, void*) {
         if (c && static_cast<uint32_t>(c->x[1]) == kMpfOrigAllocSize) {
