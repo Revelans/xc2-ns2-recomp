@@ -2781,13 +2781,14 @@ void out_before_op(const RecordReader& r) {
         case Op::CopyBufferToTexture: case Op::CopyTextureToBuffer:    // do_copy_buffer_texture: its own range (it knows the size)
             return;
         case Op::DrawArrays:
-        case Op::DrawElements: {
             out_draw_bindings();
-            if (r.op() == Op::DrawElements) {
-                const auto& p = r.payload<P_DrawElements>();
-                const uint32_t isz = index_size_bytes(static_cast<int>(p.type));
-                out_draw_read(p.index_address, static_cast<uint64_t>(p.count) * (isz ? isz : 4), true, kOutDrawBuffer);
-            }
+            return;
+        case Op::DrawElements: {
+            const auto& p = r.payload<P_DrawElements>();
+            const uint64_t index_bytes = index_range_bytes(static_cast<int>(p.type), p.count);
+            if (!index_bytes) return;   // zero indices read nothing; do_draw_elements still sets state and counts the draw
+            out_draw_bindings();
+            out_draw_read(p.index_address, index_bytes, true, kOutDrawBuffer);
             return;
         }
         case Op::DrawIndirect: {
@@ -6713,7 +6714,7 @@ void do_draw_elements(const P_DrawElements& p) {
     } else if (p.count == 0) {
         // Zero indices draw nothing; resolving 0 bytes would mean the rest of the pool.
     } else {
-        BufRef br = resolve_read(p.index_address, static_cast<uint64_t>(p.count) * isz, kReadIndex);
+        BufRef br = resolve_read(p.index_address, index_range_bytes(static_cast<int>(p.type), p.count), kReadIndex);
         bind_index_buffer_cached(br.buffer, br.offset, vk_index_type(static_cast<int>(p.type)));
         const uint32_t inst = std::max<uint32_t>(1, p.instance_count);
         auto geo = [&] { vkCmdDrawIndexed(F->cb, p.count, inst, 0, p.base_vertex, p.base_instance); };
