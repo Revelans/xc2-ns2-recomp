@@ -50,6 +50,7 @@ void pbr_capture_csm_cascades(void* gfx_device, VkCommandBuffer cb,
 // Returns an RGBA16F VkImageView in VK_IMAGE_LAYOUT_GENERAL (or VK_NULL_HANDLE on failure / if G-Buffer wasn't captured).
 VkImageView pbr_evaluate(void* gfx_device, VkCommandBuffer cb,
                          VkImageView scene_color, VkImageLayout scene_layout,
+                         VkImageView late_depth, VkImageLayout late_layout,
                          VkExtent2D scene_extent, uint32_t frame_index,
                          uint64_t serial, uint64_t completed,
                          VkImage* out_image = nullptr);

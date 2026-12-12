@@ -1234,9 +1234,10 @@ layout(set = 0, binding = 10) uniform sampler2D u_csm0;
 layout(set = 0, binding = 11) uniform sampler2D u_csm1;
 layout(set = 0, binding = 12) uniform sampler2D u_csm2;
 layout(set = 0, binding = 13) uniform sampler3D u_froxel_acc;
-layout(set = 0, binding = 14, rgba16f) writeonly uniform image2D u_out;
+layout(set = 0, binding = 14) uniform sampler2D u_late_depth;
+layout(set = 0, binding = 15, rgba16f) writeonly uniform image2D u_out;
 
-layout(set = 0, binding = 15, std140) uniform CompUbo {
+layout(set = 0, binding = 16, std140) uniform CompUbo {
     vec4 dims;             // x: w, y: h, z: 1/w, w: 1/h
     vec4 proj_xy;          // x: |p32|/p00, y: |p32|/|p11|, z: jit_x, w: jit_y
     vec4 inv_v_row0;       // xyz: row 0 of inv(view) rotation, w: cam_valid
@@ -1269,12 +1270,13 @@ layout(set = 0, binding = 15, std140) uniform CompUbo {
     vec4 csm_bias;         // x: b0, y: b1, z: b2, w: convention_flags
     vec4 toon_cfg;         // x: ramp mode (0 off, 1 finished rgb, 2 base albedo), y: strength, z: DLC table, w: day-weight override (-1 = auto)
     vec4 eye_cfg2;         // x: environment colour (engine ambient + local GI), y: iris refraction/limbal, z: lid + sclera
+    vec4 late_depth; // rational depth transform, all zero when unavailable
     vec4 eye_cfg3;         // x: sky reflection, y: limbal/pupil layer contrast, z: highlight level
 } ubo;
 
 // The official XC2 toon gradient LUTs, uploaded once by the runtime: 4 tables (day / night / DLC day / DLC night) of
 // 512 columns (lighting u) x 256 rows (toon id) RGBA8, each texel one uint with R in the low byte.
-layout(set = 0, binding = 16, std430) readonly buffer ToonGradBuf {
+layout(set = 0, binding = 17, std430) readonly buffer ToonGradBuf {
     uint toon_grad_words[];
 } tgrad;
 
@@ -1547,6 +1549,19 @@ void main() {
         : normalize(ubo.manual_sun_ws.xyz);
 
     int dbg = int(ubo.cfg1.x + 0.5);
+    // The Cloud Sea is drawn after the opaque G-buffer. The scene already
+    // includes it, so only integrate light in front of the visible surface.
+    if (dbg == 0 && ubo.late_depth.x != 0.0 && center_z > 0.01) {
+        float d = textureLod(u_late_depth, uv, 0.0).r;
+        float denom = d * ubo.late_depth.y + ubo.late_depth.z;
+        if (abs(denom) > 1e-7) {
+            float visible_z = ubo.late_depth.x / denom;
+            if (visible_z > 0.01 && visible_z + max(0.01, center_z * 0.001) < center_z) {
+                imageStore(u_out, p, vec4(composite_volume(scene.rgb, uv, visible_z), scene.a));
+                return;
+            }
+        }
+    }
     if (dbg > 0 && dbg <= 10) {
         if (dbg == 9) {
             imageStore(u_out, p, vec4(hdr_debug_map(gi_sample.rgb * ubo.cfg2.x), 1.0));

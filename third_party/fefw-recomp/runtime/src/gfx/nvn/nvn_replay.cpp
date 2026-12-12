@@ -3015,6 +3015,7 @@ uint32_t g_pbr_csm_bindings[4] = {};
 uint32_t g_pbr_csm_count = 0;
 int g_pbr_depth_mode = 0;
 bool g_pbr_gbuf_seen = false;
+bool g_pbr_cloud_depth = false;
 extras::CaptureStatus g_pbr_capture;
 bool g_pbr_shadow_mask_seen = false;
 bool g_pbr_shadow_mask_captured = false;
@@ -5119,7 +5120,19 @@ void scene_upscale_for_draw(const ProgLayout& pl) {
                 if (!src) {
                     extras::pbr_note_diag_skip("tm_null_src_view");
                 } else {
+                    VkImageView late = VK_NULL_HANDLE;
+                    VkImageLayout layout = VK_IMAGE_LAYOUT_UNDEFINED;
+                    Texture* dep = g_pbr_depth.get();
+                    if (g_pbr_cloud_depth && dep && tex_gpu(dep) && !shares_image(dep, S.depth_tex.get())) {
+                        tex_ensure_current(dep, *F);
+                        layout = tex_sampled_layout(dep);
+                        tex_transition(dep, *F, layout);
+                        ViewRequest req;
+                        req.depth_aspect = true;
+                        late = tex_sampled_view(dep, req);
+                    }
                     pbr_view = extras::pbr_evaluate(&device(), F->cb, src, tex_sampled_layout(best_r.tex),
+                                                    late, layout,
                                                     VkExtent2D{se.width, se.height}, ++g_pbr_frame, F->serial, completed_serial(), &pbr_img);
                     g_dirty = kAllDirty;
                     if (pbr_view) {
@@ -5137,6 +5150,7 @@ void scene_upscale_for_draw(const ProgLayout& pl) {
     g_pbr_vel = Ref<Texture>{};
     g_pbr_gbuf_seen = false;
     g_pbr_capture = {};
+    g_pbr_cloud_depth = false;
     g_pbr_shadow_mask_seen = false;
     g_pbr_shadow_mask_captured = false;
     g_pbr_gbuf_draws = 0;
@@ -5348,6 +5362,12 @@ bool begin_draw(int mode, bool indexed, int index_type, VkPrimitiveTopology* top
         g_scene_depth_mode = (neg1 ? 2 : 0) + (rev ? 1 : 0);
     }
     if (extras::pbr_lighting_wanted()) {
+        // XC2 Cloud Sea composite. Only trust late depth when this draw writes
+        // the same attachment that supplied the opaque PBR capture.
+        if (g_pbr_gbuf_seen && S.ds.depth_write && S.ds.depth_test && S.stage[kFragment] &&
+            S.stage[kFragment]->hash == "f55686deaf0d98a0" && shares_image(S.depth_tex.get(), g_pbr_depth.get())) {
+            g_pbr_cloud_depth = true;
+        }
         const bool is_pbr_gbuf =
             (S.ncolor >= 4 && S.depth_tex && S.depth_tex->b.width >= 320 && S.ds.depth_test &&
              S.color_tex[0] && S.color_tex[1] && S.color_tex[2] &&
@@ -9242,6 +9262,7 @@ void replay_shutdown() {
     g_pbr_csm_count = 0;
     g_pbr_gbuf_seen = false;
     g_pbr_capture = {};
+    g_pbr_cloud_depth = false;
     g_pbr_shadow_mask_seen = false;
     g_pbr_shadow_mask_captured = false;
     g_pbr_gbuf_draws = 0;
@@ -9268,6 +9289,7 @@ Ref<Texture> take_scene_depth(int* out_depth_mode) {
     g_pbr_vel = Ref<Texture>{};
     g_pbr_gbuf_seen = false;
     g_pbr_capture = {};
+    g_pbr_cloud_depth = false;
     g_pbr_shadow_mask_seen = false;
     g_pbr_shadow_mask_captured = false;
     g_pbr_gbuf_draws = 0;

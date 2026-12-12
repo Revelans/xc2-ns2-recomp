@@ -246,9 +246,10 @@ struct CompUbo {
     float csm_bias[4];
     float toon_cfg[4];      // x: official toon ramp enabled, y: strength, z: DLC table, w: day-weight override (-1 = auto)
     float eye_cfg2[4];      // x: environment colour, y: iris refraction/limbal depth, z: lid + sclera warmth
+    float late_depth[4];
     float eye_cfg3[4];      // x: sky reflection on top of the environment colour
 };
-static_assert(sizeof(CompUbo) == 896);
+static_assert(sizeof(CompUbo) == 912);
 
 // ---- Vulkan resource management ----------------------------------------------------------------------------------------------------
 struct TrackedTex {
@@ -268,6 +269,7 @@ struct TargetEntry {
     VkFormat nom_fmt = VK_FORMAT_UNDEFINED;
     TrackedTex gbuf_col, gbuf_etc, gbuf_nom, gbuf_vel;
     bool gbuf_vel_valid = false;
+    float depth_transform[4] = {};
     TrackedTex lin_depth, shadow_raw, shadow_raw_full, shadow_mask, shadow_mask_raw;
     bool shadow_mask_valid = false;
     TrackedTex csm_depth[3];
@@ -799,7 +801,7 @@ bool ensure_init(gfx::Device* dev) {
         !make_pipe_obj(*dev, s.pool, 1, 1, 0, sizeof(CsmCopyPush), kPbrCsmCopyCs, sizeof(kPbrCsmCopyCs), s.p_csm_copy) ||
         !make_pipe_obj(*dev, s.pool, 5, 1, 1, sizeof(FroxelPush), kPbrFroxelInjectCs, sizeof(kPbrFroxelInjectCs), s.p_froxel_inject) ||
         !make_pipe_obj(*dev, s.pool, 1, 1, 0, sizeof(FroxelIntPush), kPbrFroxelIntegrateCs, sizeof(kPbrFroxelIntegrateCs), s.p_froxel_integrate) ||
-        !make_pipe_obj(*dev, s.pool, 14, 1, 1, 0, kPbrCompositeCs, sizeof(kPbrCompositeCs), s.p_comp, 1)) {
+        !make_pipe_obj(*dev, s.pool, 15, 1, 1, 0, kPbrCompositeCs, sizeof(kPbrCompositeCs), s.p_comp, 1)) {
         NXLOG_E(kTag, "pipeline creation failed");
         pbr_shutdown();
         return false;
@@ -1250,6 +1252,10 @@ bool pbr_capture_gbuffer(void* gfx_device, VkCommandBuffer cb,
     pc.zmap[1] = neg1 ? -1.0f : 0.0f;
     pc.zmap[2] = (cam.valid && std::fabs(cam.p23) > 1e-6) ? 1.0f : 0.0f;
     pc.zmap[3] = rev_z ? 1.0f : 0.0f;
+    // Keep the exact projection used for this opaque capture.
+    e->depth_transform[0] = pc.zmap[2] > 0.5f ? pc.proj_zw[3] * pc.proj_zw[1] : 0.0f;
+    e->depth_transform[1] = pc.zmap[0] * pc.proj_zw[2];
+    e->depth_transform[2] = pc.zmap[1] * pc.proj_zw[2] - pc.proj_zw[0];
     pc.fallback_nf[0] = 0.1f;
     pc.fallback_nf[1] = 5000.0f;
 
@@ -1672,6 +1678,7 @@ void flags_hist_tick(gfx::Device& dev, VkCommandBuffer cb, TargetEntry* e, const
 
 VkImageView pbr_evaluate(void* gfx_device, VkCommandBuffer cb,
                          VkImageView scene_color, VkImageLayout scene_layout,
+                         VkImageView late_depth, VkImageLayout late_layout,
                          VkExtent2D scene_extent, uint32_t frame_index,
                          uint64_t serial, uint64_t completed,
                          VkImage* out_image) {
@@ -1716,6 +1723,7 @@ VkImageView pbr_evaluate(void* gfx_device, VkCommandBuffer cb,
 
     const PbrLightSnapshot ls = pbr_light_snapshot();
     CompUbo ubo = {};
+    if (late_depth) std::copy_n(e->depth_transform, 4, ubo.late_depth);
     ubo.dims[0] = static_cast<float>(scene_extent.width);
     ubo.dims[1] = static_cast<float>(scene_extent.height);
     ubo.dims[2] = 1.0f / ubo.dims[0];
@@ -2380,6 +2388,8 @@ VkImageView pbr_evaluate(void* gfx_device, VkCommandBuffer cb,
         {s.nearest, {e->csm_depth[1].img.view, e->csm_depth[1].layout}},
         {s.nearest, {e->csm_depth[2].img.view, e->csm_depth[2].layout}},
         {s.linear, {e->froxel_acc.img.view, e->froxel_acc.layout}},
+        {s.nearest, {late_depth ? late_depth : e->lin_depth.img.view,
+                     late_depth ? late_layout : e->lin_depth.layout}},
     }, {oe->out_color.img.view}, s.comp_ubos[cslot].buffer, sizeof ubo,
        s.toon_grad_buf.buffer, s.toon_grad_buf.size);
 
