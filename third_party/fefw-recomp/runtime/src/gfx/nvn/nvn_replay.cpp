@@ -517,7 +517,6 @@ inline void flush_sub_counters() {
 }
 VkQueryPool g_xq_pool = VK_NULL_HANDLE;     // transform feedback stream queries (counters 13 and 14)
 bool g_trace = false;
-struct TraceSnap { int index; int draw; std::string name; std::string desc; };
 std::vector<TraceSnap> g_trace_snaps;
 std::vector<int> g_trace_snap_draws;   // [nvn] trace_snap: draw numbers after which the targets are copied
 int g_trace_snap_rt = 0;               // [nvn] trace_snap_rt: snapshot every draw that renders into this texture id (single value, kept)
@@ -9085,12 +9084,7 @@ void trace_dump_targets() {
         std::filesystem::create_directories("work/trace", ec);
     }
     if (!g_trace_snaps.empty()) finish();
-    for (const TraceSnap& sn : g_trace_snaps) {
-        std::string stats;
-        const bool ok = snapshot_write(sn.index, sn.name, &stats);
-        NXLOG_I("nvn.trace", "snapshot after draw %d: %s -> %s: %s", sn.draw, sn.desc.c_str(), ok ? sn.name.c_str() : "(not written)", ok ? stats.c_str() : "");
-    }
-    g_trace_snaps.clear();
+    snapshot_flush(g_trace_snaps, false);
     if (g_trace_targets.empty()) return;
     std::vector<Ref<Texture>> list;
     list.swap(g_trace_targets);
@@ -9199,6 +9193,8 @@ void replay_abort_submit() {
 }
 
 void replay_shutdown() {
+    // tear_down has waited for all submitted GPU work.
+    snapshot_flush(g_trace_snaps, true);
     g_tpool_snap.clear();
     g_spool_snap.clear();
     if (g_xfb_counter) device().destroy_buffer(g_xfb_counter);

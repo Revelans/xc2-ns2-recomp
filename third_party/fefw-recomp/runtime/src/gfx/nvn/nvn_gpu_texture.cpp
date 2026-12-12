@@ -9,12 +9,14 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <condition_variable>
 #include <cstring>
 #include <deque>
 #include <filesystem>
+#include <future>
 #include <thread>
 #include <unordered_map>
 #include <unordered_set>
@@ -130,7 +132,7 @@ constexpr const char* kTag = "nvn.tex";
 std::atomic<uint64_t> g_live_images{0};
 std::atomic<int64_t> g_scaled_tex_count{0};
 nxrt::GaugeCounter g_gauge_textures_live("nvn.textures_live");               // TexGpu objects alive (g_live_set)
-nxrt::GaugeCounter g_gauge_texture_snapshots("nvn.texture_snapshots");       // debug snapshots kept (g_snaps; the list never shrinks)
+nxrt::GaugeCounter g_gauge_texture_snapshots("nvn.texture_snapshots");       // snapshot readbacks awaiting export
 
 // Logs a message only the first time its key is seen (render thread only).
 bool first_time(const std::string& key) {
@@ -2949,20 +2951,15 @@ void trace_dump_prepared(Texture* t, const std::string& dir) {
     }
 }
 
-bool snapshot_write(int index, const std::string& path, std::string* stats) {
-    if (index < 0 || index >= static_cast<int>(g_snaps.size())) return false;
-    Snapshot& s = g_snaps[static_cast<size_t>(index)];
-    if (!s.buf) return false;
-    device().invalidate_buffer(s.buf);
+// Only CPU conversion and file I/O run on workers. No Vulkan calls or changes to the snapshot list.
+static bool write_snapshot_file(const Snapshot& s, const std::string& path, std::string* stats) {
     if (s.raw) {
         bool wrote = false;
         if (FILE* f = std::fopen(path.c_str(), "wb")) {
             wrote = std::fwrite(s.buf.mapped, 1, static_cast<size_t>(s.e.width), f) == s.e.width;   // e.width holds the byte count of a raw copy
-            std::fclose(f);
+            if (std::fclose(f) != 0) wrote = false;
         }
         if (stats) *stats = "raw " + std::to_string(s.e.width) + " bytes";
-        device().destroy_buffer(s.buf);
-        s.buf = gfx::Buffer();
         return wrote;
     }
     const size_t pixels = static_cast<size_t>(s.e.width) * s.e.height;
@@ -2988,9 +2985,63 @@ bool snapshot_write(int index, const std::string& path, std::string* stats) {
         // D32 has no spare byte. Keep the float file tightly packed.
         if (s.format == VK_FORMAT_D32_SFLOAT_S8_UINT && !write_plane(".stencil.u8", stencil, pixels)) ok = false;
     }
-    device().destroy_buffer(s.buf);
-    s.buf = gfx::Buffer();
     return ok;
+}
+
+void snapshot_flush(std::vector<TraceSnap>& ready, bool drain) {
+    static std::deque<TraceSnap> pending;
+    if (ready.empty() && pending.empty()) return;
+    // Consecutive traces need backpressure: never carry more than one capture's staging buffers
+    // over to the next present. An isolated trace can use the entire gap before the next capture.
+    const size_t carry_limit = ready.empty() ? pending.size() : ready.size();
+    for (auto& sn : ready) pending.push_back(std::move(sn));
+    ready.clear();
+
+    // One frame can produce hundreds of large PNGs. Limit both scratch memory and the time spent
+    // between presents. A wave always finishes before we release buffers or resume replay.
+    using Clock = std::chrono::steady_clock;
+    const auto start = Clock::now();
+    const size_t before = pending.size();
+    constexpr size_t max_jobs = 6;
+    const size_t jobs = std::clamp<size_t>(std::thread::hardware_concurrency() / 2, 1, max_jobs);
+    do {
+        struct Result { std::string stats; bool ok = false; };
+        std::array<Result, max_jobs> results;
+        std::array<std::future<void>, max_jobs> workers;
+        size_t count = 0;
+        while (count < jobs && count < pending.size()) {
+            const TraceSnap& sn = pending[count];
+            // A sampled texture can also be explicitly requested. Preserve last-writer order.
+            bool duplicate = false;
+            for (size_t j = 0; j < count; ++j) duplicate |= pending[j].name == sn.name;
+            if (duplicate) break;
+            Snapshot& s = g_snaps[static_cast<size_t>(sn.index)];
+            device().invalidate_buffer(s.buf);
+            auto write = [&s, &sn, &result = results[count]] {
+                result.ok = write_snapshot_file(s, sn.name, &result.stats);
+            };
+            if (count + 1 == jobs || count + 1 == pending.size()) write();
+            else workers[count] = std::async(std::launch::async | std::launch::deferred, write);
+            ++count;
+        }
+        for (size_t i = 0; i < count; ++i) {
+            if (workers[i].valid()) workers[i].get();
+        }
+        for (size_t i = 0; i < count; ++i) {
+            const TraceSnap& sn = pending.front();
+            const auto& result = results[i];
+            NXLOG_I("nvn.trace", "snapshot after draw %d: %s -> %s: %s", sn.draw, sn.desc.c_str(),
+                    result.ok ? sn.name.c_str() : "(not written)", result.ok ? result.stats.c_str() : "");
+            Snapshot& s = g_snaps[static_cast<size_t>(sn.index)];
+            device().destroy_buffer(s.buf);
+            s.buf = gfx::Buffer();
+            pending.pop_front();
+        }
+        g_gauge_texture_snapshots.sub(static_cast<int64_t>(count));
+    } while (!pending.empty() && (drain || pending.size() > carry_limit || Clock::now() - start < std::chrono::milliseconds(500)));
+    if (pending.empty()) g_snaps.clear();
+    const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - start).count();
+    NXLOG_I("nvn.trace", "snapshot export: %zu processed, %zu pending, %lld ms", before - pending.size(), pending.size(), static_cast<long long>(ms));
 }
 
 bool dump_texture(Texture* t, const std::string& path, std::string* stats) {

@@ -562,3 +562,4 @@ git log --oneline 6f1d964..HEAD -- third_party/fefw-recomp
 - runtime/include/nxrt/extras.h and runtime/src/gfx/extras/pbr_overlay.cpp use a narrower standard Relink rim and leave the official toon gradient off for Relink styles.
 - `runtime/src/gfx/nvn/nvn_replay.cpp`, `runtime/src/gfx/extras/pbr_lighting.{h,cpp}`, `runtime/scripts/gen_pbr_shaders.py` and generated `runtime/src/gfx/extras/pbr_shaders.inc` compare Cloud Sea depth with opaque depth to prevent relighting hidden surfaces while keeping foreground scattering.
 - `runtime/src/gfx/nvn/nvn_gpu_texture.cpp` copies depth and stencil into separate snapshot regions, preserves packed D24S8 dumps and writes D32S8 stencil alongside float depth.
+- `runtime/src/gfx/nvn/nvn_gpu_internal.h`, `nvn_gpu_texture.cpp` and `nvn_replay.cpp` split large trace snapshot exports across presents and encode independent images in parallel. GPU synchronization and buffer lifetime remain on the render thread.
