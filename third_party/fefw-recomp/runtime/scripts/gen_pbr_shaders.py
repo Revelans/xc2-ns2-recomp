@@ -1476,6 +1476,17 @@ vec4 sample_froxel(vec2 uv, float dist) {
     return textureLod(u_froxel_acc, vec3(uv, clamp(fz, 0.0, 1.0)), 0.0);
 }
 
+// Apply foreground scattering even where distant materials skip surface relighting.
+// Otherwise a far silhouette cuts a hole in a nearby light shaft.
+vec3 composite_volume(vec3 color, vec2 uv, float depth) {
+    if (ubo.cfg11.w <= 0.5 || ubo.cfg11.z <= 0.001) return color;
+    vec4 fvol = sample_froxel(uv, depth);
+    float strength = ubo.cfg11.z * smoothstep(0.35, 1.5, depth);
+    vec3 scatter = max(fvol.rgb * strength, vec3(0.0));
+    float trans = mix(1.0, fvol.a, clamp(strength * 0.15, 0.0, 0.28));
+    return color * trans + scatter / (vec3(1.0) + scatter * 1.4);
+}
+
 vec3 flags7_palette(uint v) {
     // Eight distinct colours for the low three bits of the material flags byte (debug view 20, middle band).
     if (v == 0u) return vec3(0.22, 0.22, 0.24);
@@ -1640,15 +1651,7 @@ void main() {
             imageStore(u_out, p, vec4(hdr_debug_map(fvol.rgb * 2.5), 1.0));
             return;
         }
-        vec3 sky_out = scene.rgb;
-        if (dbg == 0 && ubo.cfg11.w > 0.5 && ubo.cfg11.z > 0.001 && uv.x <= ubo.cfg0.w) {
-            vec4 fvol = sample_froxel(uv, 260.0);
-            float vol_str = ubo.cfg11.z;
-            vec3 vol_raw = max(fvol.rgb * vol_str, vec3(0.0));
-            vec3 vol_rgb = vol_raw / (vec3(1.0) + vol_raw * 1.4);
-            float vol_trans = mix(1.0, fvol.a, clamp(vol_str * 0.15, 0.0, 0.28));
-            sky_out = sky_out * vol_trans + vol_rgb;
-        }
+        vec3 sky_out = dbg == 0 ? composite_volume(scene.rgb, uv, 260.0) : scene.rgb;
         imageStore(u_out, p, vec4(max(sky_out, vec3(0.0)), scene.a));
         return;
     }
@@ -1759,7 +1762,9 @@ void main() {
         return;
     }
     if (mat_id == 0u && center_z > 120.0 && dbg != 11 && dbg != 12 && dbg != 19) {
-        imageStore(u_out, p, (dbg == 16) ? vec4(0.0, 0.0, 0.0, 1.0) : scene);
+        vec4 far_color = scene;
+        if (dbg == 0) far_color.rgb = composite_volume(scene.rgb, uv, center_z);
+        imageStore(u_out, p, (dbg == 16) ? vec4(0.0, 0.0, 0.0, 1.0) : far_color);
         return;
     }
     bool is_clay = (dbg == 13);
@@ -2336,7 +2341,10 @@ void main() {
             float head = mix(0.16, 0.30, max(day_b, smoothstep(0.08, 0.35, raw_scene_luma)));
             vec3 over = max(eye_add - vec3(knee), vec3(0.0));
             eye_add = min(eye_add, vec3(knee)) + over / (vec3(1.0) + over / max(head, 0.05));
-            out_rgb += eye_add * eye_str;
+            // The authored iris and sclera layers have no lighting term. Let them
+            // fade with the base shading at night while retaining small highlights.
+            float eye_light = max(day_b, smoothstep(0.0, 0.18, dot(max(out_rgb, vec3(0.0)), luma_w)));
+            out_rgb += eye_add * eye_str * mix(0.08, 1.0, eye_light);
         }
 
         // 4.5e) Anisotropic Hair Specular ("Angel Ring": Mythra=123, Pyra=4)
@@ -2453,14 +2461,7 @@ void main() {
         return;
     }
 
-    if (ubo.cfg11.w > 0.5 && ubo.cfg11.z > 0.001) {
-        vec4 fvol = sample_froxel(uv, center_z);
-        float vol_str = ubo.cfg11.z * smoothstep(0.35, 1.5, center_z);
-        vec3 vol_raw = max(fvol.rgb * vol_str, vec3(0.0));
-        vec3 vol_rgb = vol_raw / (vec3(1.0) + vol_raw * 1.4);
-        float vol_trans = mix(1.0, fvol.a, clamp(vol_str * 0.15, 0.0, 0.28));
-        out_rgb = out_rgb * vol_trans + vol_rgb;
-    }
+    out_rgb = composite_volume(out_rgb, uv, center_z);
 
     if (is_relink && ubo.cfg8.y > 0.0001) {
         float out_luma = dot(max(out_rgb, vec3(0.0)), luma_w);
