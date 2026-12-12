@@ -11,6 +11,8 @@ param(
     [ValidateSet('auto', 'package', 'installed')][string]$Mode = 'auto',
     [int]$ExpectedSpirv = 0,
     [string]$ExpectCommit = '',
+    [string]$ExpectedVersion = '',
+    [string]$Archive = '',
     [switch]$AllowNoFFmpeg    # make-package's own switch: a package built without the film decoders on purpose
 )
 $ErrorActionPreference = 'Stop'
@@ -126,8 +128,11 @@ if ($Mode -eq 'package') {
     # The version of this payload (#92 phase 2). The launcher compares it with the marker inside app/, which is how a
     # package unpacked by hand over an existing install replaces app/ instead of being silently ignored.
     Need 'PAYLOAD-VERSION'
-    $pv = (Get-Content -LiteralPath (Join-Path $Path 'PAYLOAD-VERSION') -Raw).Trim()
-    if ($pv) { Ok ('payload version ' + $pv) } else { Fail 'PAYLOAD-VERSION is empty' }
+    $launcherVersion = (Get-Item -LiteralPath (Join-Path $Path 'xc2-launcher.exe')).VersionInfo.ProductVersion
+    if (-not $ExpectedVersion) { $ExpectedVersion = $launcherVersion -replace '^(\d+\.\d+\.\d+)\.0$', '$1' }
+    if (-not $ExpectedVersion -or $launcherVersion -cnotin @($ExpectedVersion, "$ExpectedVersion.0")) {
+        Fail "launcher version $launcherVersion, expected $ExpectedVersion"
+    }
     # The demangler the setup runs over the lift's dynsym. Optional on purpose: without it the sidecar keeps mangled
     # names, which is still readable enough to search, so a package without it is not broken.
     if (Test-Path -LiteralPath (Join-Path $Path (P 'tools\cxxfilt\llvm-cxxfilt.exe'))) { Ok 'tools\cxxfilt\llvm-cxxfilt.exe' }
@@ -142,9 +147,11 @@ if ($Mode -eq 'package') {
     }
     $pyExe = Join-Path $Path (P 'tools\python\python.exe')
     if (Test-Path -LiteralPath $pyExe) {
-        & $pyExe -c "import capstone, lz4.block, zstandard, nxrecomp" 2>$null
-        if ($LASTEXITCODE -eq 0) { Ok 'tools\python imports capstone/lz4/zstandard/nxrecomp' }
-        else { Fail 'tools\python cannot import capstone/lz4/zstandard/nxrecomp' }
+        $checkArgs = @('--root', $Path, '--version', $ExpectedVersion)
+        if ($Archive) { $checkArgs += @('--archive', $Archive) }
+        & $pyExe -B (Join-Path $PSScriptRoot 'verify_payload.py') @checkArgs
+        if ($LASTEXITCODE -eq 0) { Ok 'payload version, tools, Python distributions and contents' }
+        else { Fail 'payload integrity check failed' }
     } else {
         Fail 'missing: tools\python\python.exe'
     }
@@ -154,6 +161,8 @@ if ($Mode -eq 'package') {
     foreach ($n in $ffDlls) { MaybeNeed $n }
 }
 Need (P (Join-Path 'engine' 'xc2_setup.py'))
+Need (P 'tools\report.py')
+if ($Archive -and $Mode -ne 'package') { Fail 'Archive requires package mode' }
 
 # ---- the runtime's linker map -------------------------------------------------------------------------------------
 # Nearly every frame of a freeze report is inside xc2_rt.dll, and the exe is Zig-linked with no map of its own: this is

@@ -107,6 +107,7 @@ class LinkStampTest(unittest.TestCase):
                 return ok
 
         runner = FakeRunner()
+        self.setup.COMPLETE_SHADER_CACHE = 1  # one-file synthetic archive
         orig_prefill = self.setup.prefill_package
         def fake_prefill(r, repo, inst, py, harness, sp, jobs=0):
             (inst / "build" / "prefilled").write_text("0 collected: nothing was missing\n", encoding="utf-8")

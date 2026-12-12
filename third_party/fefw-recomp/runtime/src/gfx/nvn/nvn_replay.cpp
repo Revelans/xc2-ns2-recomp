@@ -46,6 +46,7 @@
 #include "extras/hdr_nvn.h"
 #include "extras/fsr1_spatial.h"
 #include "extras/spatial_upscaler.h"
+#include "extras/live_snapshot.h"
 #include "extras/pbr_lighting.h"
 #include "extras/temporal.h"
 #include "nvn_pipeline.h"
@@ -516,7 +517,6 @@ inline void flush_sub_counters() {
 }
 VkQueryPool g_xq_pool = VK_NULL_HANDLE;     // transform feedback stream queries (counters 13 and 14)
 bool g_trace = false;
-struct TraceSnap { int index; int draw; std::string name; std::string desc; };
 std::vector<TraceSnap> g_trace_snaps;
 std::vector<int> g_trace_snap_draws;   // [nvn] trace_snap: draw numbers after which the targets are copied
 int g_trace_snap_rt = 0;               // [nvn] trace_snap_rt: snapshot every draw that renders into this texture id (single value, kept)
@@ -3016,7 +3016,8 @@ uint32_t g_pbr_csm_bindings[4] = {};
 uint32_t g_pbr_csm_count = 0;
 int g_pbr_depth_mode = 0;
 bool g_pbr_gbuf_seen = false;
-bool g_pbr_gbuf_captured = false;
+bool g_pbr_cloud_depth = false;
+extras::CaptureStatus g_pbr_capture;
 bool g_pbr_shadow_mask_seen = false;
 bool g_pbr_shadow_mask_captured = false;
 uint32_t g_pbr_frame = 0;
@@ -4857,7 +4858,7 @@ void temporal_gbuffer_note() {
 }
 
 void pbr_capture_now(const char* trigger) {
-    if (!g_pbr_gbuf_seen || g_pbr_gbuf_captured) return;
+    if (!g_pbr_gbuf_seen || !g_pbr_capture.begin()) return;
     Texture* col = g_pbr_col.get();
     Texture* etc = g_pbr_etc.get();
     Texture* nom = g_pbr_nom.get();
@@ -4913,7 +4914,7 @@ void pbr_capture_now(const char* trigger) {
                             nom->id, static_cast<int>(tex_vk_format(nom)),
                             vel_id, static_cast<int>(vel_fmt));
                 }
-                extras::pbr_capture_gbuffer(&device(), F->cb,
+                g_pbr_capture.valid = extras::pbr_capture_gbuffer(&device(), F->cb,
                                             tex_image(col), tex_vk_format(col),
                                             tex_image(etc), tex_vk_format(etc),
                                             tex_image(nom), tex_vk_format(nom),
@@ -4926,12 +4927,12 @@ void pbr_capture_now(const char* trigger) {
             }
         }
     }
-    g_pbr_gbuf_captured = true;
 }
 
 void pbr_capture_shadow_mask_now(const char* trigger) {
     if (!g_pbr_shadow_mask_seen || g_pbr_shadow_mask_captured) return;
-    if (g_pbr_gbuf_seen && !g_pbr_gbuf_captured) pbr_capture_now("before_shadow_mask");
+    if (g_pbr_gbuf_seen && !g_pbr_capture.attempted) pbr_capture_now("before_shadow_mask");
+    if (!g_pbr_capture.valid) return;
     Texture* sm = g_pbr_shadow_mask.get();
     if (!sm || !tex_gpu(sm) || !tex_copy_source_ok(sm)) return;
     const VkExtent3D se = tex_image_extent(sm, 0);
@@ -5083,14 +5084,14 @@ void scene_upscale_for_draw(const ProgLayout& pl) {
     VkImage pbr_img = VK_NULL_HANDLE;
     if (extras::pbr_lighting_wanted()) {
         extras::pbr_note_diag_tonemap(fs->hash.c_str());
-        if (g_pbr_gbuf_seen && !g_pbr_gbuf_captured) {
+        if (g_pbr_gbuf_seen && !g_pbr_capture.attempted) {
             pbr_capture_now("tonemap");
         }
         if (g_pbr_shadow_mask_seen && !g_pbr_shadow_mask_captured) {
             pbr_capture_shadow_mask_now("tonemap");
         }
-        if (!g_pbr_gbuf_captured) {
-            extras::pbr_note_diag_skip("tm_no_gbuf");
+        if (!g_pbr_capture.valid) {
+            if (!g_pbr_capture.attempted) extras::pbr_note_diag_skip("tm_no_gbuf");
         } else {
             TexResolved best_r{};
             const DescriptorBinding* best_b = nullptr;
@@ -5123,8 +5124,20 @@ void scene_upscale_for_draw(const ProgLayout& pl) {
                 if (!src) {
                     extras::pbr_note_diag_skip("tm_null_src_view");
                 } else {
+                    VkImageView late = VK_NULL_HANDLE;
+                    VkImageLayout layout = VK_IMAGE_LAYOUT_UNDEFINED;
+                    Texture* dep = g_pbr_depth.get();
+                    if (g_pbr_cloud_depth && dep && tex_gpu(dep) && !shares_image(dep, S.depth_tex.get())) {
+                        tex_ensure_current(dep, *F);
+                        layout = tex_sampled_layout(dep);
+                        tex_transition(dep, *F, layout);
+                        ViewRequest req;
+                        req.depth_aspect = true;
+                        late = tex_sampled_view(dep, req);
+                    }
                     pbr_view = extras::pbr_evaluate(&device(), F->cb, src, tex_sampled_layout(best_r.tex),
-                                                    VkExtent2D{se.width, se.height}, ++g_pbr_frame, &pbr_img);
+                                                    late, layout,
+                                                    VkExtent2D{se.width, se.height}, ++g_pbr_frame, F->serial, completed_serial(), &pbr_img);
                     g_dirty = kAllDirty;
                     if (pbr_view) {
                         pbr_tex = best_r.tex;
@@ -5140,7 +5153,8 @@ void scene_upscale_for_draw(const ProgLayout& pl) {
     g_pbr_csm_count = 0;
     g_pbr_vel = Ref<Texture>{};
     g_pbr_gbuf_seen = false;
-    g_pbr_gbuf_captured = false;
+    g_pbr_capture = {};
+    g_pbr_cloud_depth = false;
     g_pbr_shadow_mask_seen = false;
     g_pbr_shadow_mask_captured = false;
     g_pbr_gbuf_draws = 0;
@@ -5352,12 +5366,18 @@ bool begin_draw(int mode, bool indexed, int index_type, VkPrimitiveTopology* top
         g_scene_depth_mode = (neg1 ? 2 : 0) + (rev ? 1 : 0);
     }
     if (extras::pbr_lighting_wanted()) {
+        // XC2 Cloud Sea composite. Only trust late depth when this draw writes
+        // the same attachment that supplied the opaque PBR capture.
+        if (g_pbr_gbuf_seen && S.ds.depth_write && S.ds.depth_test && S.stage[kFragment] &&
+            S.stage[kFragment]->hash == "f55686deaf0d98a0" && shares_image(S.depth_tex.get(), g_pbr_depth.get())) {
+            g_pbr_cloud_depth = true;
+        }
         const bool is_pbr_gbuf =
             (S.ncolor >= 4 && S.depth_tex && S.depth_tex->b.width >= 320 && S.ds.depth_test &&
              S.color_tex[0] && S.color_tex[1] && S.color_tex[2] &&
              S.color_tex[0]->b.width == S.depth_tex->b.width && S.color_tex[0]->b.height == S.depth_tex->b.height);
         if (is_pbr_gbuf) {
-            if (!g_pbr_gbuf_captured) {
+            if (!g_pbr_capture.attempted) {
                 if (!g_pbr_gbuf_seen) extras::pbr_note_diag_gbuf_seen();
                 ++g_pbr_gbuf_draws;
                 g_pbr_col = S.color_tex[0];
@@ -5387,7 +5407,7 @@ bool begin_draw(int mode, bool indexed, int index_type, VkPrimitiveTopology* top
             } else {
                 ++g_pbr_gbuf_draws_after;
             }
-        } else if (g_pbr_gbuf_seen && !g_pbr_gbuf_captured) {
+        } else if (g_pbr_gbuf_seen && !g_pbr_capture.attempted) {
             const char* trig = nullptr;
             for (uint32_t i = 0; i < S.ncolor; ++i) {
                 Texture* ct = S.color_tex[i].get();
@@ -7486,7 +7506,7 @@ void do_clear_color(const P_ClearColor& p) {
     if (!S.render_enable) return;   // render enable gates clears as it gates draws (yuzu DrawManager::Clear)
     if (p.target >= 8 || !S.color_tex[p.target]) return;
     if (p.mask == 0) return;
-    if (g_pbr_gbuf_seen && !g_pbr_gbuf_captured && extras::pbr_lighting_wanted()) {
+    if (g_pbr_gbuf_seen && !g_pbr_capture.attempted && extras::pbr_lighting_wanted()) {
         Texture* ct = S.color_tex[p.target].get();
         if (ct == g_pbr_col.get() || ct == g_pbr_etc.get() || ct == g_pbr_nom.get() || ct == g_pbr_vel.get()) {
             pbr_capture_now("clear_color");
@@ -7586,7 +7606,7 @@ void do_clear_texture(const P_ClearTexture& p) {
         }
         TRACE("clear texture %s kind %u value %s", tex_desc(p.tex, a, sizeof a), p.kind, v);
     }
-    if (g_pbr_gbuf_seen && !g_pbr_gbuf_captured && extras::pbr_lighting_wanted()) {
+    if (g_pbr_gbuf_seen && !g_pbr_capture.attempted && extras::pbr_lighting_wanted()) {
         if (t == g_pbr_col.get() || t == g_pbr_etc.get() || t == g_pbr_nom.get() || t == g_pbr_vel.get()) {
             pbr_capture_now("clear_tex");
         }
@@ -9073,12 +9093,7 @@ void trace_dump_targets() {
         std::filesystem::create_directories("work/trace", ec);
     }
     if (!g_trace_snaps.empty()) finish();
-    for (const TraceSnap& sn : g_trace_snaps) {
-        std::string stats;
-        const bool ok = snapshot_write(sn.index, sn.name, &stats);
-        NXLOG_I("nvn.trace", "snapshot after draw %d: %s -> %s: %s", sn.draw, sn.desc.c_str(), ok ? sn.name.c_str() : "(not written)", ok ? stats.c_str() : "");
-    }
-    g_trace_snaps.clear();
+    snapshot_flush(g_trace_snaps, false);
     if (g_trace_targets.empty()) return;
     std::vector<Ref<Texture>> list;
     list.swap(g_trace_targets);
@@ -9187,6 +9202,8 @@ void replay_abort_submit() {
 }
 
 void replay_shutdown() {
+    // tear_down has waited for all submitted GPU work.
+    snapshot_flush(g_trace_snaps, true);
     g_tpool_snap.clear();
     g_spool_snap.clear();
     if (g_xfb_counter) device().destroy_buffer(g_xfb_counter);
@@ -9249,7 +9266,8 @@ void replay_shutdown() {
     for (auto& ct : g_pbr_csm_tex) ct = Ref<Texture>{};
     g_pbr_csm_count = 0;
     g_pbr_gbuf_seen = false;
-    g_pbr_gbuf_captured = false;
+    g_pbr_capture = {};
+    g_pbr_cloud_depth = false;
     g_pbr_shadow_mask_seen = false;
     g_pbr_shadow_mask_captured = false;
     g_pbr_gbuf_draws = 0;
@@ -9275,7 +9293,8 @@ Ref<Texture> take_scene_depth(int* out_depth_mode) {
     g_pbr_csm_count = 0;
     g_pbr_vel = Ref<Texture>{};
     g_pbr_gbuf_seen = false;
-    g_pbr_gbuf_captured = false;
+    g_pbr_capture = {};
+    g_pbr_cloud_depth = false;
     g_pbr_shadow_mask_seen = false;
     g_pbr_shadow_mask_captured = false;
     g_pbr_gbuf_draws = 0;

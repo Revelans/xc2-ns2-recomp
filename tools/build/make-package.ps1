@@ -8,6 +8,8 @@
 # point of the recompilation), and the shader cache is translated from their own shaders.
 param(
     [string]$Out = '',
+    [string]$PythonDir = '',  # optional validated, isolated interpreter build
+    [string]$ZipPath = '',  # optional final archive outside the package tree
     [string]$Launcher = '',   # default: <checkout>\launcher
     [string]$Zig = '',        # default: $env:XC2_ZIG, zig.exe on PATH, or sibling Tools\dev\zig
     [switch]$SkipHarness,
@@ -47,7 +49,7 @@ function Need($path, $what) { if (-not (Test-Path $path)) { throw "missing $what
 # robocopy, not Copy-Item: the Zig distribution carries symlinks and Copy-Item leaves a half-built tree behind.
 function CopyTree($src, $dst) {
     New-Item -ItemType Directory -Force (Split-Path $dst -Parent) | Out-Null
-    $null = robocopy $src $dst /E /SL /NFL /NDL /NJH /NJS /NP
+    $null = robocopy $src $dst /E /SL /XD __pycache__ /XF *.pyc /NFL /NDL /NJH /NJS /NP
     if ($LASTEXITCODE -ge 8) { throw ("robocopy failed ($($LASTEXITCODE)) copying " + $src) }
 }
 function RemoveTree($p) {
@@ -62,6 +64,12 @@ function Size($path) {
     return 0
 }
 
+$py = if ($PythonDir) { $PythonDir } else { Join-Path $root 'xc2\build\release\tools\python' }
+if (-not $SkipPython) {
+    Need (Join-Path $py 'python.exe') 'the embeddable Python'
+    & (Join-Path $py 'python.exe') -B (Join-Path $PSScriptRoot 'verify_payload.py')
+    if ($LASTEXITCODE -ne 0) { throw 'rebuild the embedded interpreter or supply a clean -PythonDir' }
+}
 Write-Host "package -> $Out"
 if (Test-Path $Out) { Say 'removing the previous one'; RemoveTree $Out }
 New-Item -ItemType Directory -Force $Out | Out-Null
@@ -91,7 +99,7 @@ $conf = Join-Path $Launcher 'src-tauri\tauri.conf.json'
 if (Test-Path $conf) {
     $want = (Get-Content -LiteralPath $conf -Raw | ConvertFrom-Json).version
     $have = (Get-Item $exe).VersionInfo.ProductVersion
-    if ($want -and $have -and ($have -notlike "$want*")) {
+    if ($want -and $have -and ($have -cnotin @($want, "$want.0"))) {
         throw "the launcher ($exe) reports $have while tauri.conf.json says $want - rebuild it with 'npm run tauri build -- --no-bundle', or the About page shows the wrong release"
     }
     Say ("launcher version {0} (tauri.conf.json {1})" -f $have, $want)
@@ -165,7 +173,6 @@ if ($ffmpeg) {
 }
 
 # --- 3. the tools: an embeddable Python with the lifter in it, the shader harness, Zig -----------------------------
-$py = Join-Path $root 'xc2\build\release\tools\python'
 if (-not $SkipPython) {
     Need (Join-Path $py 'python.exe') 'the embeddable Python (pwsh tools\build\build-release.ps1)'
     CopyTree $py (Join-Path $Out 'tools\python')
@@ -274,18 +281,11 @@ try {
 }
 
 # --- 3b. what this folder is, so a player who unzips it has somewhere to start --------------------------------
-Copy-Item (Join-Path $PSScriptRoot 'PACKAGE-README.txt') (Join-Path $Out 'README.txt') -Force
-$notes = ''
-if ($want) {
-    $cand = Join-Path $root ("docs\RELEASE-$want.md")
-    if (Test-Path $cand) { $notes = $cand }
-}
-if (-not $notes -or -not (Test-Path $notes)) {
-    $latestNotes = Get-ChildItem -LiteralPath (Join-Path $root 'docs') -Filter 'RELEASE-*.md' -File -ErrorAction SilentlyContinue |
-        Sort-Object Name -Descending | Select-Object -First 1
-    if ($latestNotes) { $notes = $latestNotes.FullName }
-}
-if ($notes -and (Test-Path $notes)) { Copy-Item $notes (Join-Path $Out 'RELEASE-NOTES.md') -Force }
+$template = Get-Content -LiteralPath (Join-Path $PSScriptRoot 'PACKAGE-README.txt') -Raw -Encoding UTF8
+Set-Content -LiteralPath (Join-Path $Out 'README.txt') -Value $template.Replace('@VERSION@', $payloadVersion) -Encoding utf8NoBOM -NoNewline
+$notes = Join-Path $root "docs\RELEASE-$payloadVersion.md"
+Need $notes 'release notes for the target version'
+Copy-Item -LiteralPath $notes -Destination (Join-Path $Out 'RELEASE-NOTES.md') -Force
 $whatsnew = Join-Path $root 'docs\WHATSNEW.txt'
 if (Test-Path $whatsnew) { Copy-Item $whatsnew (Join-Path $Out 'WHATSNEW.txt') -Force }
 
@@ -374,6 +374,15 @@ Say ("TOTAL         {0:N1} MB" -f (Size $Out))
 
 # --- 6. the tree just written, held to the same rules as a shipped one ---------------------------------------------------
 # In a child process: verify-package.ps1 exits with a status, which would otherwise end this script mid-way.
-& pwsh -NoProfile -File (Join-Path $PSScriptRoot 'verify-package.ps1') -Path $Out -AllowNoFFmpeg:$AllowNoFFmpeg
+& pwsh -NoProfile -File (Join-Path $PSScriptRoot 'verify-package.ps1') -Path $Out -Mode package -ExpectedVersion $payloadVersion -AllowNoFFmpeg:$AllowNoFFmpeg
 if ($LASTEXITCODE -ne 0) { throw "the package failed verify-package.ps1: $Out" }
+if ($ZipPath) {
+    if (-not [IO.Path]::IsPathFullyQualified($ZipPath) -or
+        [IO.Path]::GetFullPath($ZipPath).StartsWith([IO.Path]::GetFullPath($Out).TrimEnd('\') + '\', [StringComparison]::OrdinalIgnoreCase)) {
+        throw 'ZipPath must be absolute and outside the package folder'
+    }
+    [IO.Compression.ZipFile]::CreateFromDirectory($Out, $ZipPath)
+    & pwsh -NoProfile -File (Join-Path $PSScriptRoot 'verify-package.ps1') -Path $Out -Mode package -ExpectedVersion $payloadVersion -Archive $ZipPath -AllowNoFFmpeg:$AllowNoFFmpeg
+    if ($LASTEXITCODE -ne 0) { throw "final archive verification failed: $ZipPath" }
+}
 Write-Host "package ready: $Out"

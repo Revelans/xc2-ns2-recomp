@@ -215,7 +215,7 @@ struct WorldOverrideLive {
     float sun_smooth_time = 1.2f;
 };
 WorldOverrideLive world_override_live();
-void set_world_override_live(const WorldOverrideLive& s);
+void set_world_override_live(const WorldOverrideLive& s, const WorldOverrideLive* before = nullptr);
 
 // The World settings shown in F1, saved as [pbr] grass_distance / shadow_distance / shadow_quality.
 // F1, the Graphics Tuner and the hooks all use these ranges, so the panels cannot drift apart.
@@ -307,7 +307,7 @@ struct PbrLookDevLive {
     float relink_shadow_sat = 1.18f;
     float relink_terminator_sss = 0.55f;
     float relink_rim_strength = 0.60f;
-    float relink_rim_width = 2.0f;
+    float relink_rim_width = 1.0f;
     float relink_rough_floor = 0.38f;
     float relink_metal_boost = 1.40f;
     float relink_black_lift = 0.0f;
@@ -316,7 +316,7 @@ struct PbrLookDevLive {
     float char_shadow_weight = 0.70f;
     float char_armor_spec = 1.25f;
     // Official XC2 toon gradient ramp (toon_grad.witex): multiplies character (Mat=2) shading with the game's own table.
-    bool toon_grad_enable = true;
+    bool toon_grad_enable = false;
     float toon_grad_strength = 0.60f;
     bool toon_grad_dlc = false;          // sample toon_dlc_grad.witex instead (DLC Blades; the per-pixel choice is not in the G-buffer)
     // Character eye shading (4.5d): analytic stand-in for XC3's layered eye stack (iris/sclera/additive/highlight).
@@ -330,7 +330,7 @@ struct PbrLookDevLive {
     float eye_highlight_strength = 1.0f;
 };
 PbrLookDevLive pbr_lookdev_live();
-void set_pbr_lookdev_live(const PbrLookDevLive& s);
+void set_pbr_lookdev_live(const PbrLookDevLive& s, const PbrLookDevLive* before = nullptr);
 // Once per frame: apply the `[pbr] lighting` / `[pbr] world` ini switches (written by the F1 > Graphics toggles) to
 // the live structs on a value change. Panel edits made between changes are preserved (edge-triggered).
 void pbr_sync_toggles();

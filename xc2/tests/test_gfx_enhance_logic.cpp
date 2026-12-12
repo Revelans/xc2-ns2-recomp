@@ -2,6 +2,9 @@
 // Host unit tests for xc2/src/xc2_gfx_enhance_logic.h (no game data or runtime required).
 
 #include <cmath>
+#include <thread>
+#include "../../third_party/fefw-recomp/runtime/src/gfx/extras/live_snapshot.h"
+#include "../../third_party/fefw-recomp/runtime/src/gfx/extras/pbr_preset.h"
 #include <cstdio>
 #include <cstdint>
 #include <limits>
@@ -174,9 +177,94 @@ void test_shadow_resolution_and_pow2_invariant() {
     EXPECT_TRUE(!should_rebuild_char_shadow(4096.0f, 4096.0f));
 }
 
+struct Pair { int left = 0, right = 0; };
+Pair pair_state;
+std::mutex pair_mu;
+std::atomic<uint64_t> pair_seq{0};
+
+void test_snapshot_and_gpu_gates() {
+    using namespace nxrt::extras;
+    std::atomic<bool> failed{false};
+    auto write = [] {
+        for (int i = 0; i < 10000; ++i) {
+            std::lock_guard lock(pair_mu);
+            ++pair_state.left;
+            ++pair_state.right;
+            pair_seq.fetch_add(1, std::memory_order_release);
+        }
+    };
+    auto read = [&] {
+        for (int i = 0; i < 20000; ++i) {
+            auto copy = live_snapshot<pair_state, pair_mu, pair_seq>();
+            if (copy.left != copy.right) failed = true;
+        }
+    };
+    std::thread a(write), b(write), c(read), d(read);
+    a.join(); b.join(); c.join(); d.join();
+    EXPECT_TRUE(!failed && pair_state.left == 20000);
+
+    CaptureStatus capture;
+    EXPECT_TRUE(capture.begin());
+    EXPECT_TRUE(!capture.valid && !capture.begin());
+    capture = {};
+    EXPECT_TRUE(capture.begin());
+    capture.valid = true;
+    capture = {};
+    EXPECT_TRUE(!capture.valid && !capture.attempted);
+    PendingReadback pending{77};
+    for (int i = 0; i < 12; ++i) EXPECT_TRUE(!pending.retire(76));
+    EXPECT_TRUE(pending.retire(77));
+    EXPECT_TRUE(!pending.retire(78));
+}
+
+void test_preset_io() {
+    using namespace nxrt::extras;
+    namespace fs = std::filesystem;
+    const fs::path dir = fs::current_path() / "preset-fixture";
+    const auto path = dir / "test.json";
+    PbrLookDevLive src{}, dst{};
+    src.enabled = true;
+    dst.enabled = false;
+    src.gtao_strength = 1.25f;
+    bool portable = false;
+    EXPECT_TRUE(write_preset_file(path, src, true));
+    EXPECT_TRUE(read_preset_file(path, dst, &portable));
+    EXPECT_TRUE(portable && !dst.enabled && dst.gtao_strength == 1.25f);
+    EXPECT_TRUE(write_preset_file(path, src));
+    EXPECT_TRUE(read_preset_file(path, dst, &portable));
+    EXPECT_TRUE(!portable && dst.enabled);
+    std::ifstream in(path);
+    std::string text((std::istreambuf_iterator<char>(in)), {});
+    in.close();
+    dst.enabled = false;
+    EXPECT_TRUE(!parse_preset(text.substr(0, text.size()/2), dst));
+    EXPECT_TRUE(!parse_preset("{\"enabled\":true}", dst));
+    EXPECT_TRUE(!parse_preset("{\"enabled\":false," + text.substr(1), dst));
+    auto pos = text.find("1.25");
+    EXPECT_TRUE(pos != text.npos);
+    if (pos != text.npos) {
+        for (auto bad : {"null", "true", "1e999", "nan", "99", "01", "1.", "\"1\""}) {
+            auto corrupt = text;
+            corrupt.replace(pos, 4, bad);
+            EXPECT_TRUE(!parse_preset(corrupt, dst));
+        }
+    }
+    EXPECT_TRUE(!dst.enabled);
+    if (fs::create_directory(dir / "test.json.tmp")) {
+        EXPECT_TRUE(!write_preset_file(path, dst));
+        EXPECT_TRUE(read_preset_file(path, dst) && dst.enabled);
+        fs::remove(dir / "test.json.tmp");
+    }
+    fs::create_directory(dir / "occupied");
+    EXPECT_TRUE(!write_preset_file(dir / "occupied", src));
+    EXPECT_TRUE(fs::is_directory(dir / "occupied"));
+}
+
 }  // namespace
 
 int main() {
+    test_snapshot_and_gpu_gates();
+    test_preset_io();
     test_defaults_are_stock_no_ops();
     test_sanitize_bounds_and_nan();
     test_smart_lod_capping();

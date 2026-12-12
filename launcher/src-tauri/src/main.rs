@@ -1244,6 +1244,9 @@ fn start_report(app: AppHandle) -> Result<String, String> {
     fs::create_dir_all(&reports).map_err(|e| e.to_string())?;
     let mut c = std::process::Command::new(&py);
     c.arg(&script).current_dir(&dir);
+    if package_tools().is_some() {
+        c.env("XC2_REPORT_INPUTS", play::report_inputs(&dir, &exe_dir())?);
+    }
     setup::host_env(&mut c);
     c.spawn().map_err(|e| format!("cannot start {}: {e}", py.display()))?;
     Ok(reports.to_string_lossy().to_string())

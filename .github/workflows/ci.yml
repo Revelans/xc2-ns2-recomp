@@ -6,6 +6,22 @@ on:
   workflow_dispatch:
 
 jobs:
+  launcher-tests:
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Build the frontend and test Play, reports and mod order
+        working-directory: launcher
+        run: |
+          npm ci --ignore-scripts
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          npm run build
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          cargo test --locked --manifest-path "$PWD/src-tauri/Cargo.toml"
+
   tree-hygiene:
     runs-on: ubuntu-latest
     steps:

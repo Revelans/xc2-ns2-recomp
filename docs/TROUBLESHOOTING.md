@@ -149,3 +149,19 @@ from the setup.
 
 Open an issue with the log, your GPU and driver, and which build you ran. If you can, say whether it also happens
 with `[dlss] upscaler = taau` and with a 1280x720 window — that separates renderer problems from upscaler problems.
+
+## Recording a report or exchanging lighting settings
+
+After the launcher moves the payload into `app`, run
+`app\tools\python\python.exe app\tools\report.py --no-validation` from the
+install folder for a timing report. Before migration, omit both `app\` prefixes.
+The launcher passes the resolved Play settings directly to the recorder. Each
+recording gets a separate folder. `--from-log` packages only the requested log
+and information derived from it, without current settings or unrelated dumps.
+Check logs and paths for personal information before posting the ZIP.
+
+On the End panel, a local lighting preset includes the lighting switch. A portable
+style omits it and preserves the recipient's switch. Review the values and apply
+once. World, debug and wardrobe settings remain separate. A named file with missing
+fields, duplicates, invalid numbers or unknown keys will fail validation. Export
+a complete file before editing `active.json`, which still reloads automatically.

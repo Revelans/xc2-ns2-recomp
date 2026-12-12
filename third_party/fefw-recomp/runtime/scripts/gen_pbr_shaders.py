@@ -1234,9 +1234,10 @@ layout(set = 0, binding = 10) uniform sampler2D u_csm0;
 layout(set = 0, binding = 11) uniform sampler2D u_csm1;
 layout(set = 0, binding = 12) uniform sampler2D u_csm2;
 layout(set = 0, binding = 13) uniform sampler3D u_froxel_acc;
-layout(set = 0, binding = 14, rgba16f) writeonly uniform image2D u_out;
+layout(set = 0, binding = 14) uniform sampler2D u_late_depth;
+layout(set = 0, binding = 15, rgba16f) writeonly uniform image2D u_out;
 
-layout(set = 0, binding = 15, std140) uniform CompUbo {
+layout(set = 0, binding = 16, std140) uniform CompUbo {
     vec4 dims;             // x: w, y: h, z: 1/w, w: 1/h
     vec4 proj_xy;          // x: |p32|/p00, y: |p32|/|p11|, z: jit_x, w: jit_y
     vec4 inv_v_row0;       // xyz: row 0 of inv(view) rotation, w: cam_valid
@@ -1269,12 +1270,13 @@ layout(set = 0, binding = 15, std140) uniform CompUbo {
     vec4 csm_bias;         // x: b0, y: b1, z: b2, w: convention_flags
     vec4 toon_cfg;         // x: ramp mode (0 off, 1 finished rgb, 2 base albedo), y: strength, z: DLC table, w: day-weight override (-1 = auto)
     vec4 eye_cfg2;         // x: environment colour (engine ambient + local GI), y: iris refraction/limbal, z: lid + sclera
+    vec4 late_depth; // rational depth transform, all zero when unavailable
     vec4 eye_cfg3;         // x: sky reflection, y: limbal/pupil layer contrast, z: highlight level
 } ubo;
 
 // The official XC2 toon gradient LUTs, uploaded once by the runtime: 4 tables (day / night / DLC day / DLC night) of
 // 512 columns (lighting u) x 256 rows (toon id) RGBA8, each texel one uint with R in the low byte.
-layout(set = 0, binding = 16, std430) readonly buffer ToonGradBuf {
+layout(set = 0, binding = 17, std430) readonly buffer ToonGradBuf {
     uint toon_grad_words[];
 } tgrad;
 
@@ -1476,6 +1478,17 @@ vec4 sample_froxel(vec2 uv, float dist) {
     return textureLod(u_froxel_acc, vec3(uv, clamp(fz, 0.0, 1.0)), 0.0);
 }
 
+// Apply foreground scattering even where distant materials skip surface relighting.
+// Otherwise a far silhouette cuts a hole in a nearby light shaft.
+vec3 composite_volume(vec3 color, vec2 uv, float depth) {
+    if (ubo.cfg11.w <= 0.5 || ubo.cfg11.z <= 0.001) return color;
+    vec4 fvol = sample_froxel(uv, depth);
+    float strength = ubo.cfg11.z * smoothstep(0.35, 1.5, depth);
+    vec3 scatter = max(fvol.rgb * strength, vec3(0.0));
+    float trans = mix(1.0, fvol.a, clamp(strength * 0.15, 0.0, 0.28));
+    return color * trans + scatter / (vec3(1.0) + scatter * 1.4);
+}
+
 vec3 flags7_palette(uint v) {
     // Eight distinct colours for the low three bits of the material flags byte (debug view 20, middle band).
     if (v == 0u) return vec3(0.22, 0.22, 0.24);
@@ -1536,6 +1549,19 @@ void main() {
         : normalize(ubo.manual_sun_ws.xyz);
 
     int dbg = int(ubo.cfg1.x + 0.5);
+    // The Cloud Sea is drawn after the opaque G-buffer. The scene already
+    // includes it, so only integrate light in front of the visible surface.
+    if (dbg == 0 && ubo.late_depth.x != 0.0 && center_z > 0.01) {
+        float d = textureLod(u_late_depth, uv, 0.0).r;
+        float denom = d * ubo.late_depth.y + ubo.late_depth.z;
+        if (abs(denom) > 1e-7) {
+            float visible_z = ubo.late_depth.x / denom;
+            if (visible_z > 0.01 && visible_z + max(0.01, center_z * 0.001) < center_z) {
+                imageStore(u_out, p, vec4(composite_volume(scene.rgb, uv, visible_z), scene.a));
+                return;
+            }
+        }
+    }
     if (dbg > 0 && dbg <= 10) {
         if (dbg == 9) {
             imageStore(u_out, p, vec4(hdr_debug_map(gi_sample.rgb * ubo.cfg2.x), 1.0));
@@ -1640,15 +1666,7 @@ void main() {
             imageStore(u_out, p, vec4(hdr_debug_map(fvol.rgb * 2.5), 1.0));
             return;
         }
-        vec3 sky_out = scene.rgb;
-        if (dbg == 0 && ubo.cfg11.w > 0.5 && ubo.cfg11.z > 0.001 && uv.x <= ubo.cfg0.w) {
-            vec4 fvol = sample_froxel(uv, 260.0);
-            float vol_str = ubo.cfg11.z;
-            vec3 vol_raw = max(fvol.rgb * vol_str, vec3(0.0));
-            vec3 vol_rgb = vol_raw / (vec3(1.0) + vol_raw * 1.4);
-            float vol_trans = mix(1.0, fvol.a, clamp(vol_str * 0.15, 0.0, 0.28));
-            sky_out = sky_out * vol_trans + vol_rgb;
-        }
+        vec3 sky_out = dbg == 0 ? composite_volume(scene.rgb, uv, 260.0) : scene.rgb;
         imageStore(u_out, p, vec4(max(sky_out, vec3(0.0)), scene.a));
         return;
     }
@@ -1759,7 +1777,9 @@ void main() {
         return;
     }
     if (mat_id == 0u && center_z > 120.0 && dbg != 11 && dbg != 12 && dbg != 19) {
-        imageStore(u_out, p, (dbg == 16) ? vec4(0.0, 0.0, 0.0, 1.0) : scene);
+        vec4 far_color = scene;
+        if (dbg == 0) far_color.rgb = composite_volume(scene.rgb, uv, center_z);
+        imageStore(u_out, p, (dbg == 16) ? vec4(0.0, 0.0, 0.0, 1.0) : far_color);
         return;
     }
     bool is_clay = (dbg == 13);
@@ -2336,7 +2356,10 @@ void main() {
             float head = mix(0.16, 0.30, max(day_b, smoothstep(0.08, 0.35, raw_scene_luma)));
             vec3 over = max(eye_add - vec3(knee), vec3(0.0));
             eye_add = min(eye_add, vec3(knee)) + over / (vec3(1.0) + over / max(head, 0.05));
-            out_rgb += eye_add * eye_str;
+            // The authored iris and sclera layers have no lighting term. Let them
+            // fade with the base shading at night while retaining small highlights.
+            float eye_light = max(day_b, smoothstep(0.0, 0.18, dot(max(out_rgb, vec3(0.0)), luma_w)));
+            out_rgb += eye_add * eye_str * mix(0.08, 1.0, eye_light);
         }
 
         // 4.5e) Anisotropic Hair Specular ("Angel Ring": Mythra=123, Pyra=4)
@@ -2453,14 +2476,7 @@ void main() {
         return;
     }
 
-    if (ubo.cfg11.w > 0.5 && ubo.cfg11.z > 0.001) {
-        vec4 fvol = sample_froxel(uv, center_z);
-        float vol_str = ubo.cfg11.z * smoothstep(0.35, 1.5, center_z);
-        vec3 vol_raw = max(fvol.rgb * vol_str, vec3(0.0));
-        vec3 vol_rgb = vol_raw / (vec3(1.0) + vol_raw * 1.4);
-        float vol_trans = mix(1.0, fvol.a, clamp(vol_str * 0.15, 0.0, 0.28));
-        out_rgb = out_rgb * vol_trans + vol_rgb;
-    }
+    out_rgb = composite_volume(out_rgb, uv, center_z);
 
     if (is_relink && ubo.cfg8.y > 0.0001) {
         float out_luma = dot(max(out_rgb, vec3(0.0)), luma_w);

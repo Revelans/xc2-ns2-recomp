@@ -24,7 +24,7 @@ void pbr_note_diag_skip(const char* reason);
 // Copies G-Buffer color targets (col=albedo, etc=metal/gloss/matid, nom=view normal+ao) and linearizes hardware depth.
 // Must be called outside any active render pass. `col`, `etc`, `nom` must be in VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
 // `depth_view` must be in `depth_layout` (readable by compute shader).
-void pbr_capture_gbuffer(void* gfx_device, VkCommandBuffer cb,
+bool pbr_capture_gbuffer(void* gfx_device, VkCommandBuffer cb,
                          VkImage col, VkFormat col_fmt,
                          VkImage etc, VkFormat etc_fmt,
                          VkImage nom, VkFormat nom_fmt,
@@ -50,7 +50,9 @@ void pbr_capture_csm_cascades(void* gfx_device, VkCommandBuffer cb,
 // Returns an RGBA16F VkImageView in VK_IMAGE_LAYOUT_GENERAL (or VK_NULL_HANDLE on failure / if G-Buffer wasn't captured).
 VkImageView pbr_evaluate(void* gfx_device, VkCommandBuffer cb,
                          VkImageView scene_color, VkImageLayout scene_layout,
+                         VkImageView late_depth, VkImageLayout late_layout,
                          VkExtent2D scene_extent, uint32_t frame_index,
+                         uint64_t serial, uint64_t completed,
                          VkImage* out_image = nullptr);
 
 void pbr_shutdown();

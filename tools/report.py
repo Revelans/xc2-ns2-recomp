@@ -2,9 +2,9 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 r"""Run the game once with every diagnostic on and pack what it said into one zip.
 
-    tools\python\python.exe tools\report.py                  run, window, diagnostics on
-    tools\python\python.exe tools\report.py --headless --seconds 30
-    tools\python\python.exe tools\report.py --from-log work\logs\play-....log
+    app\tools\python\python.exe app\tools\report.py                  run, window, diagnostics on
+    app\tools\python\python.exe app\tools\report.py --headless --seconds 30
+    app\tools\python\python.exe app\tools\report.py --from-log work\logs\play-....log
 
 A bug report about rendering is worth nothing as prose: the facts that decide a diagnosis are the validation
 layer's VUIDs, the capability lines the driver reports, whether the device was lost, and the frame times. This
@@ -21,6 +21,8 @@ import os
 import re
 import subprocess
 import sys
+import tempfile
+from pathlib import Path
 import time
 import zipfile
 
@@ -46,7 +48,7 @@ VUID_RE = re.compile(r"(VUID-[A-Za-z0-9_-]+|Undefined-Value-[A-Za-z]+)")
 def read_env(path):
     env = {}
     if os.path.isfile(path):
-        for line in open(path, encoding="utf-8", errors="ignore"):
+        for line in Path(path).read_text(encoding="utf-8", errors="ignore").splitlines():
             line = line.strip()
             if not line or line.startswith("#") or "=" not in line:
                 continue
@@ -55,56 +57,105 @@ def read_env(path):
     return env
 
 
-def ini_language():
-    """[system] language from nxrt.ini: the game follows the console language, and the launcher hands it to the runtime
-    as an environment value because the config lookup answers AmericanEnglish for it a moment after reading the file."""
+def standalone_inputs():
+    """CLI fallback when the launcher has not supplied resolved Play inputs."""
+    root = Path(ROOT)
+    env = read_env(root / "launch.env")
+    ini = root / "nxrt.ini"
+    values = {}
+    group = ""
+    if ini.is_file():
+        for line in ini.read_text(encoding="utf-8-sig", errors="ignore").splitlines():
+            line = line.strip()
+            if line.startswith("[") and "]" in line:
+                group = line[1:line.index("]")].strip().lower()
+            elif "=" in line and not line.startswith(("#", ";")):
+                key, value = line.split("=", 1)
+                value = value.strip()
+                if value.startswith('"') and '"' in value[1:]:
+                    value = value.split('"', 2)[1]
+                else:
+                    value = re.split(r"\s+[;#]", value, 1)[0]
+                values.setdefault((group, key.strip().lower()), value.strip())
+    lang = values.get(("system", "language"))
+    if lang:
+        env["NXRT_SYSTEM_LANGUAGE"] = lang
+    fps = values.get(("xc2", "fps"), "")
+    if fps in ("0", "30"):
+        rate, hz = "0", "30"
+    else:
+        n = int(fps) if re.fullmatch(r"\+?[0-9]{1,10}", fps) else 60
+        rate = hz = str(n if 31 <= n <= 240 else 60)
+    env.update(NXRT_XC2_FPS=rate, NXRT_NVN_PRESENT_INTERVAL_HZ=hz,
+               NXRT_INI=str(ini), NXRT_LAUNCHER_DIR=str(root),
+               NXRT_FS_ROMFS=str(root / "game/romfs-301"), NXRT_FS_SAVE_DIR=str(root / "save"),
+               NXRT_NVN_SHADER_CACHE=str(root / "shader_cache/spirv"),
+               NXRT_NVN_DUMP_MISSING=str(root / "work/missing"))
+    if (root / "game/dlc-301").is_dir():
+        env["NXRT_AOC_DIR"] = str(root / "game/dlc-301")
+    patched = root / "build/exefs-patched"
+    use_patch = all((patched / name).is_file() for name in ("main", "m3_state.json"))
+    return str(patched if use_patch else root / "exefs"), env
+
+
+def signature(path):
     try:
-        text = open(os.path.join(ROOT, "nxrt.ini"), encoding="utf-8", errors="ignore").read()
+        st = path.stat()
+        return st.st_mtime_ns, st.st_size, st.st_ino
     except OSError:
+        return None
+
+
+def finish_frame_csv(path):
+    """A timed stop can interrupt a buffered write mid-row. Only touch this run's CSV."""
+    if not path.is_file():
         return ""
-    section = ""
-    for line in text.splitlines():
-        line = line.strip()
-        if line.startswith("["):
-            section = line
-            continue
-        if section == "[system]" and line.startswith("language") and "=" in line:
-            return line.split("=", 1)[1].strip()
-    return ""
+    with path.open("r+b") as stream:
+        size = stream.seek(0, os.SEEK_END)
+        if size:
+            stream.seek(max(0, size - 1024))
+            tail = stream.read()
+            if tail.endswith(b"\n"):
+                return ""
+            # The runtime writes five bounded numeric fields followed by a newline.
+            # A complete row is much shorter than this window.
+            end = tail.rfind(b"\n")
+            if end >= 0:
+                stream.truncate(size - len(tail) + end + 1)
+                return "Timing CSV: omitted an unfinished final line after the run stopped."
+    path.unlink()
+    return "Timing CSV: no complete lines recorded."
 
 
-def run_game(args):
+def run_game(args, out_dir):
     exe = args.exe or os.path.join(ROOT, "xc2_boot.exe")
-    exefs = os.path.join(ROOT, "exefs")
     if not os.path.isfile(exe):
         sys.exit("no game executable at %s (run Set up first)" % exe)
-    log_dir = os.path.join(ROOT, "work", "logs")
-    os.makedirs(log_dir, exist_ok=True)
-    log = os.path.join(log_dir, "report-%s.log" % datetime.datetime.now().strftime("%Y%m%d-%H%M%S"))
-    csv = os.path.join(ROOT, "work", "reports", "frame-times.csv")
-    os.makedirs(os.path.dirname(csv), exist_ok=True)
-
+    log_dir = Path(ROOT) / "work/logs"
+    log_dir.mkdir(parents=True, exist_ok=True)
+    log = str(log_dir / (Path(out_dir).name + ".log"))
+    csv = os.path.join(out_dir, "frame-times.csv")
     env = dict(os.environ)
-    env.update(read_env(os.path.join(ROOT, "launch.env")))
+    spec = env.pop("XC2_REPORT_INPUTS", None)
+    exefs, inputs = json.loads(spec) if spec else standalone_inputs()
+    env.update(inputs)
+    env["NXRT_LOG"] = log
     if not args.no_validation:
         env["NXRT_GFX_VALIDATION"] = "1"
     env["NXRT_NVN_DS_DEBUG"] = "1"
     env["NXRT_NVN_FS_DEBUG"] = "1"
     env["NXRT_NVN_FRAME_CSV"] = csv
-    lang = ini_language()
-    if lang:
-        env["NXRT_SYSTEM_LANGUAGE"] = lang
-    ini_log = os.path.join(ROOT, "nxrt.log")
-    os.makedirs(os.path.dirname(ini_log), exist_ok=True)
-    env["NXRT_INI"] = os.path.join(ROOT, "nxrt.ini")
+    dumps = {folder / name: signature(folder / name)
+             for folder in (Path(ROOT), Path(exe).absolute().parent)
+             for name in ("xc2_boot_freeze.txt", "xc2_boot_crash.txt", "xc2_boot_devicelost.txt")}
+    started = time.time_ns()
     t0 = time.time()
-    argv = [exe, "--exefs", exefs, "--gfx", "headless" if args.headless else "window", "--log", log]
+    argv = [exe, "--exefs", exefs, "--link", "host", "--gfx", "headless" if args.headless else "window", "--log", log]
     print("running: %s" % " ".join(argv))
     print("close the game when you have seen enough; this packages the run afterwards.")
     p = subprocess.Popen(argv, cwd=ROOT, env=env)
     # A frozen game never exits, and a report is worth most exactly then: stop when the log has not grown for --stall
     # seconds (a frozen render thread writes nothing), or after --seconds when one is given.
-    # Packaged xc2_boot.exe ignores --log and writes to <install>/nxrt.log, so watch both paths to avoid false 60 s kills.
     stall = max(10, args.stall)
     last_size, last_change = -1, time.time()
     try:
@@ -112,13 +163,10 @@ def run_game(args):
             if args.seconds and time.time() - t0 >= args.seconds:
                 print("stopping after %d s" % args.seconds)
                 break
-            size = -1
-            for cand in (log, ini_log):
-                try:
-                    if os.path.getmtime(cand) >= t0 - 2.0:
-                        size = max(size, os.path.getsize(cand))
-                except OSError:
-                    pass
+            try:
+                size = os.path.getsize(log)
+            except OSError:
+                size = -1
             if size != last_size:
                 last_size, last_change = size, time.time()
             elif time.time() - last_change >= stall:
@@ -133,23 +181,12 @@ def run_game(args):
             p.wait(timeout=10)
         except subprocess.TimeoutExpired:
             p.kill()
-    return log, csv
-
-
-def newest_log(since=0.0):
-    """The newest log this run could have written. A release package's xc2_boot.exe is built from xc2_stub.cpp, which
-    forwards its arguments to the runtime and ignores --log, so the log lands where nxrt.ini says: <install>/nxrt.log.
-    Looking only in work/logs made every report on a package install come out with an empty folder (issue #18)."""
-    cands = []
-    d = os.path.join(ROOT, "work", "logs")
-    if os.path.isdir(d):
-        cands += [os.path.join(d, f) for f in os.listdir(d) if f.endswith(".log")]
-    ini_log = os.path.join(ROOT, "nxrt.log")
-    if os.path.isfile(ini_log):
-        cands.append(ini_log)
-    if since:
-        cands = [c for c in cands if os.path.getmtime(c) >= since]
-    return max(cands, key=os.path.getmtime) if cands else ""
+    ended = time.time_ns()
+    for path, previous in dumps.items():
+        now = signature(path)
+        if now and now != previous and started <= now[0] <= ended:
+            (Path(out_dir) / path.name).write_bytes(path.read_bytes())
+    return log, ["ExeFS      " + exefs, "fps / Hz   %s / %s" % (env["NXRT_XC2_FPS"], env["NXRT_NVN_PRESENT_INTERVAL_HZ"])]
 
 
 def section(out_dir, name, lines):
@@ -204,8 +241,6 @@ def collect_flags(lines):
                       if not d.startswith(".") and os.path.isdir(os.path.join(mods_dir, d)))
         if mods:
             flags.append("FLAG: %d mod folder(s) present: %s" % (len(mods), ", ".join(mods[:8])))
-    if os.path.isdir(os.path.join(ROOT, "build", "exefs-patched")):
-        flags.append("FLAG: build/exefs-patched present (ExeFS code patches applied)")
     # 4. Vulkan validation actually active (impacts performance measurements)
     if any("validation on," in l for l in lines):
         flags.append("FLAG: Vulkan validation layer was ACTIVE in this run (perf numbers are lower than normal)")
@@ -224,22 +259,19 @@ def main():
     args = ap.parse_args()
 
     stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
-    out_dir = os.path.join(ROOT, "work", "reports", "report-%s" % stamp)
-    os.makedirs(out_dir, exist_ok=True)
-
-    started = time.time()
+    reports = Path(ROOT) / "work/reports"
+    reports.mkdir(parents=True, exist_ok=True)
+    out_dir = tempfile.mkdtemp(prefix="report-%s-" % stamp, dir=reports)
     if args.from_log:
-        log, csv = args.from_log, ""
-        print("packaging %s" % log)
+        log = args.from_log
+        env_lines = ["Historical log only. Original settings and environment unknown."]
     else:
-        log, csv = run_game(args)
-
+        log, env_lines = run_game(args, out_dir)
+        note = finish_frame_csv(Path(out_dir) / "frame-times.csv")
+        if note:
+            env_lines.append(note)
     if not os.path.isfile(log):
-        alt = newest_log(started)
-        if not alt:
-            sys.exit("the run wrote no log at all")
-        print("the game wrote its log to %s (a packaged xc2_boot.exe ignores --log): packaging that" % alt)
-        log = alt
+        sys.exit("no log at %s; refusing to substitute another session" % log)
     with open(log, encoding="utf-8", errors="ignore") as f:
         lines = [l.rstrip("\n") for l in f]
     if any("VK_LAYER_KHRONOS_validation is not installed" in l for l in lines):
@@ -266,53 +298,34 @@ def main():
             [l for l in lines if re.search(r"device lost|DEVICE_LOST|svcBreak|HOST EXCEPTION|vkQueueSubmit2 failed|vkWaitForFences", l)])
 
     # 4. what was running
-    env_lines = []
-    flags = collect_flags(lines)
-    if flags:
-        env_lines.append("triage flags:")
-        for fl in flags:
-            env_lines.append("  " + fl)
-    else:
-        env_lines.append("triage flags: none")
-    exe = args.exe or os.path.join(ROOT, "xc2_boot.exe")
-    if os.path.isfile(exe):
-        st = os.stat(exe)
-        env_lines.append("exe        %s  %.1f MB  %s" % (time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(st.st_mtime)),
-                                                        st.st_size / 1048576.0, exe))
-    for ini_name in ("nxrt.ini", "controls.ini"):
-        ini = os.path.join(ROOT, ini_name)
-        if os.path.isfile(ini):
-            env_lines.append("%-10s %s" % (ini_name, ini))
-            for l in open(ini, encoding="utf-8", errors="ignore"):
-                if l.strip():
-                    env_lines.append("  " + l.rstrip())
-    env_lines.append("serial     %s" % os.path.join(ROOT, "shader_cache", "spirv"))
-    if os.path.isdir(os.path.join(ROOT, "shader_cache", "spirv")):
-        env_lines.append("  %d shader(s)" % len([f for f in os.listdir(os.path.join(ROOT, "shader_cache", "spirv")) if f.endswith(".spv")]))
-    env_lines.append("python     %s" % sys.version.replace("\n", " "))
-    env_lines.append("platform   %s" % sys.platform)
+    if not args.from_log:
+        flags = collect_flags(lines)
+        if flags:
+            env_lines.append("triage flags:")
+            for fl in flags:
+                env_lines.append("  " + fl)
+        else:
+            env_lines.append("triage flags: none")
+        exe = args.exe or os.path.join(ROOT, "xc2_boot.exe")
+        if os.path.isfile(exe):
+            st = os.stat(exe)
+            env_lines.append("exe        %s  %.1f MB  %s" % (time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(st.st_mtime)),
+                                                            st.st_size / 1048576.0, exe))
+        for ini_name in ("nxrt.ini", "controls.ini"):
+            ini = os.path.join(ROOT, ini_name)
+            if os.path.isfile(ini):
+                env_lines.append("%-10s %s" % (ini_name, ini))
+                for l in Path(ini).read_text(encoding="utf-8", errors="ignore").splitlines():
+                    if l.strip():
+                        env_lines.append("  " + l.rstrip())
+        env_lines.append("serial     %s" % os.path.join(ROOT, "shader_cache", "spirv"))
+        if os.path.isdir(os.path.join(ROOT, "shader_cache", "spirv")):
+            env_lines.append("  %d shader(s)" % len([f for f in os.listdir(os.path.join(ROOT, "shader_cache", "spirv")) if f.endswith(".spv")]))
+        env_lines.append("python     %s" % sys.version.replace("\n", " "))
+        env_lines.append("platform   %s" % sys.platform)
     section(out_dir, "environment.txt", env_lines)
 
-    for name, src in (("run.log", log), ("frame-times.csv", csv)):
-        if src and os.path.isfile(src):
-            with open(src, "rb") as a, open(os.path.join(out_dir, name), "wb") as b:
-                b.write(a.read())
-
-    # Include recent freeze / crash / device-lost dumps written beside the exe or install root.
-    dump_dirs = [ROOT]
-    exe_dir = os.path.dirname(os.path.abspath(exe))
-    if exe_dir and exe_dir != ROOT:
-        dump_dirs.append(exe_dir)
-    ref_time = os.path.getmtime(log) if os.path.isfile(log) else started
-    for dname in ("xc2_boot_freeze.txt", "xc2_boot_crash.txt", "xc2_boot_devicelost.txt"):
-        for d in dump_dirs:
-            cand = os.path.join(d, dname)
-            if not os.path.isfile(cand):
-                continue
-            if os.path.getmtime(cand) >= min(started, ref_time) - 300.0:
-                with open(cand, "rb") as a, open(os.path.join(out_dir, dname), "wb") as b:
-                    b.write(a.read())
-                break
+    (Path(out_dir) / "run.log").write_bytes(Path(log).read_bytes())
 
     readme = """Rendering report, %s
 
@@ -320,8 +333,8 @@ run.log            the whole log of one run
 vuids.txt          every VUID by count, then the first 20 in full
 features.txt       the capability lines the driver reported
 device-lost.txt    anything that says the device went away (empty is good)
-environment.txt    the exe, the ini, the shader cache, the toolchain
-frame-times.csv    one line per presented frame (only with --headless)
+environment.txt    live settings when available, omitted for historical logs
+frame-times.csv    one line per presented frame (when generated)
 xc2_boot_*.txt     freeze / crash / device-lost dumps from the run (when generated)
 
 Attach the zip to the issue as-is. Nothing here is game data: it is the log, the settings and the timing.
@@ -333,7 +346,7 @@ Attach the zip to the issue as-is. Nothing here is game data: it is the log, the
         print("report folder: %s" % out_dir)
         return
     zip_path = out_dir + ".zip"
-    with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as z:
+    with zipfile.ZipFile(zip_path, "x", zipfile.ZIP_DEFLATED) as z:
         for name in os.listdir(out_dir):
             z.write(os.path.join(out_dir, name), name)
     print("report zip: %s" % zip_path)

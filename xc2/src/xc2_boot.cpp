@@ -1933,7 +1933,8 @@ static void arm_seam_grass_hook_301(uint64_t main_base) {
         return 0;
     });
 
-    // With [pbr] world on: grass instance pool 2.88 -> 48 MB, visible list ([mgr+15632]) 128 KiB -> 2 MiB.
+    // With [pbr] world on: add 48 MiB to the DrMdoCtlMpfAutoMgr grass instance pool and grow the visible list
+    // ([mgr+15632]) 128 KiB -> 2 MiB, without disturbing the auxiliary offsets (+0x2e2000/+0x2e3e00).
     nxrt::hook_add_inline(main_base + 0x832528ull, [](::Ctx* c, uint64_t, void*) {
         g_tl_mpf_alloc_expanded = false;
         if (c && static_cast<uint32_t>(c->x[1]) == kMpfOrigAllocSize && nxrt::extras::world_lod_enabled()) {

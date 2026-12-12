@@ -134,7 +134,10 @@ If a line there says a feature is 0 that you expect to be 1, that is the first t
 4. Wait about 25 s after the game exits before starting it again; a fast relaunch hits
    `MapViewOfFileEx error 487` and the game asserts.
 5. The game is single-instance: linking while it runs fails with `permission denied`.
-6. `snap_d*` files survive across runs — delete them before taking measurements.
+6. `snap_d*` files survive across runs. Use a clean output directory for each measurement.
+   Large NVN snapshot batches can finish over several presents. Keep the game running until the
+   `snapshot export` log shows `0 pending` after the last capture. Check for `(not written)` before
+   using the files. Space large captures apart so the previous batch can finish first.
 7. Do not set `[gfx] present_mode = mailbox`: this HDR surface does not support it and it silently degrades.
 8. A `shot_frames` step of 1 drops the frame rate to about 4 fps; use `trace_frame` for per-frame timing.
 9. Shader patch installation must also drop `spirv.preload.pack`: the pack is read before loose `.spv` files and

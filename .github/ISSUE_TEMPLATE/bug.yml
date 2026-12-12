@@ -80,12 +80,12 @@ body:
         For anything about what the game draws, use the launcher: **Play -> Record a report** (or **About -> Record a report**). It starts the game with diagnostics on, and closing the window writes the zip. From a command prompt the same thing is:
 
         ```
-        tools\python\python.exe tools\report.py
+        app\tools\python\python.exe app\tools\report.py
         ```
 
+        For older flat installs, remove both app directory prefixes.
         Play until the problem shows, then close the game. It writes
-        `work\reports\report-<timestamp>.zip`; attach that file. Add `-Headless` if you also want a
-        frame-time CSV.
+        `work\reports\report-<timestamp>.zip`; attach that file. For a timed run without a window, append `--headless --seconds 30`.
 
         The zip holds the validation layer's messages, the capability lines your driver reports, whether
         the device was lost, your settings and the full log. Nothing in it is game data.
