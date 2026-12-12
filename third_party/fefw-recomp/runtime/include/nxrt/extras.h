@@ -14,6 +14,7 @@
 //   Latency   NVIDIA Reflex (VK_NV_low_latency2) and AMD Anti-Lag 2 (VK_AMD_anti_lag) markers and sleeps around input sampling.
 #pragma once
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -221,14 +222,15 @@ void set_world_override_live(const WorldOverrideLive& s);
 constexpr float kGrassScaleMin = 0.5f, kGrassScaleMax = 4.0f;
 constexpr float kShadowDistMin = 0.5f, kShadowDistMax = 2.5f;
 constexpr float kShadowResMin = 1.0f, kShadowResMax = 4.0f;
-inline float clamp_grass_scale(float v) { return std::clamp(v, kGrassScaleMin, kGrassScaleMax); }
-inline float clamp_shadow_dist(float v) { return std::clamp(v, kShadowDistMin, kShadowDistMax); }
-inline float clamp_shadow_res(float v) { return std::clamp(v, kShadowResMin, kShadowResMax); }
 struct WorldTuning {
     float grass = 1.6f;       // grass_dist_scale
     float shadow = 1.5f;      // csm_dist_scale, mirrored into shadow_dist_scale
     float shadow_res = 2.0f;  // csm_res_scale
 };
+// NaN and infinities (from the ini or a typed value) fall back to the default; std::clamp would let NaN through.
+inline float clamp_grass_scale(float v) { return std::isfinite(v) ? std::clamp(v, kGrassScaleMin, kGrassScaleMax) : WorldTuning{}.grass; }
+inline float clamp_shadow_dist(float v) { return std::isfinite(v) ? std::clamp(v, kShadowDistMin, kShadowDistMax) : WorldTuning{}.shadow; }
+inline float clamp_shadow_res(float v) { return std::isfinite(v) ? std::clamp(v, kShadowResMin, kShadowResMax) : WorldTuning{}.shadow_res; }
 WorldTuning world_tuning();
 // Applies live and saves to nxrt.ini; false (with `err`) when the save failed.
 bool set_world_tuning(const WorldTuning& t, std::string* err = nullptr);

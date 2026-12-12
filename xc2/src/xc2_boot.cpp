@@ -2211,7 +2211,7 @@ static void csm_maybe_resize_char_shadow_rt(::Ctx* c, uint64_t obj, bool enable,
     const float vanilla_sz = kVanillaSizeTbl[sz_enum - 1];
     float target_sz = vanilla_sz;
     if (enable) {
-        uint32_t scaled = static_cast<uint32_t>(std::lround(vanilla_sz * std::clamp(res_scale, 1.0f, 4.0f)));
+        uint32_t scaled = static_cast<uint32_t>(std::lround(vanilla_sz * nxrt::extras::clamp_shadow_res(res_scale)));
         scaled = std::clamp((scaled + 31u) & ~63u, 256u, 4096u);
         target_sz = static_cast<float>(scaled);
     }
