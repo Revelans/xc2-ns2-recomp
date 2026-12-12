@@ -1463,17 +1463,32 @@ void pbr_overlay_draw(bool* open, uint32_t viewport_w, uint32_t viewport_h, floa
         if (world_chg) set_world_override_live(clamped_world(world));
         if (dbg_chg) set_pbr_debug_live(clamped_debug(dbg));
 
-        // The settings F1 also shows are saved once the slider is released.
-        static bool s_tuning_unsaved = false;
+        // The settings F1 also shows are saved once the slider is released. A failed save stays on screen until a retry
+        // or the next change saves them.
+        static bool s_save_due = false;
+        static std::string s_save_err;
         const WorldTuning now = world_tuning();
         if (world_chg && (now.grass != tuning_before.grass ||
                           now.shadow != tuning_before.shadow ||
                           now.shadow_res != tuning_before.shadow_res)) {
-            s_tuning_unsaved = true;
+            s_save_due = true;
         }
-        if (s_tuning_unsaved && !ImGui::IsAnyItemActive()) {
-            s_tuning_unsaved = false;
-            set_world_tuning(now);
+        if (!s_save_err.empty()) {
+            ImGui::PushTextWrapPos(0.0f);
+            ImGui::TextColored(ImVec4(1.0f, 0.45f, 0.40f, 1.0f), "%s%s",
+                               tr("无法保存世界设置：", "Could not save the World settings: "), s_save_err.c_str());
+            ImGui::PopTextWrapPos();
+            if (ImGui::Button(tr("重试保存", "Retry save"))) s_save_due = true;
+        }
+        if (s_save_due && !ImGui::IsAnyItemActive()) {
+            s_save_due = false;
+            std::string err;
+            if (set_world_tuning(now, &err)) {
+                s_save_err.clear();
+            } else {
+                s_save_err = err.empty() ? "unknown error" : err;
+                NXLOG_W(kTag, "World settings not saved: %s", s_save_err.c_str());
+            }
         }
     }
     ImGui::End();

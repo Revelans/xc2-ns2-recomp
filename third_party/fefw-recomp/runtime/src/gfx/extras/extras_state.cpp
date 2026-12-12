@@ -502,17 +502,14 @@ bool set_world_tuning(const WorldTuning& in, std::string* err) {
     const WorldTuning t = clamped_tuning(in);
     seqlock_update(g_world_ovr_mu, g_world_ovr_seq, g_world_override_live,
                    [&t](WorldOverrideLive& w) { apply_tuning(w, t); }, publish_world_fast);
-    const struct { const char* key; float v; } rows[] = {
-        {"grass_distance", t.grass},
-        {"shadow_distance", t.shadow},
-        {"shadow_quality", t.shadow_res},
-    };
-    for (const auto& r : rows) {
+    auto fmt = [](float v) {
         char buf[16];
-        std::snprintf(buf, sizeof buf, "%.2f", r.v);
-        if (!config_write("pbr", r.key, buf, err)) return false;
-    }
-    return true;
+        std::snprintf(buf, sizeof buf, "%.2f", v);
+        return std::string(buf);
+    };
+    return config_write_keys("pbr", {{"grass_distance", fmt(t.grass)},
+                                     {"shadow_distance", fmt(t.shadow)},
+                                     {"shadow_quality", fmt(t.shadow_res)}}, err);
 }
 
 namespace {
