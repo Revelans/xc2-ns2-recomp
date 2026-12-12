@@ -561,3 +561,4 @@ git log --oneline 6f1d964..HEAD -- third_party/fefw-recomp
 - Validate complete local and portable lighting presets before applying them and preserve the previous file on save failure.
 - runtime/include/nxrt/extras.h and runtime/src/gfx/extras/pbr_overlay.cpp use a narrower standard Relink rim and leave the official toon gradient off for Relink styles.
 - `runtime/src/gfx/nvn/nvn_replay.cpp`, `runtime/src/gfx/extras/pbr_lighting.{h,cpp}`, `runtime/scripts/gen_pbr_shaders.py` and generated `runtime/src/gfx/extras/pbr_shaders.inc` compare Cloud Sea depth with opaque depth to prevent relighting hidden surfaces while keeping foreground scattering.
+- `runtime/src/gfx/nvn/nvn_gpu_texture.cpp` copies depth and stencil into separate snapshot regions, preserves packed D24S8 dumps and writes D32S8 stencil alongside float depth.
