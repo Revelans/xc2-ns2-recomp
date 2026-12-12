@@ -1641,6 +1641,17 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<(), String> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn variant_order_preserves_explicit_priority_and_drops_missing_folders() {
+        let variants = vec![String::from("01"), String::from("02")];
+        let prefer_second = vec![String::from("02"), String::from("01")];
+        assert_eq!(resolve_order(&variants[..1], &prefer_second), ["01"]);
+        assert_eq!(resolve_order(&variants[1..], &prefer_second), ["02"]);
+        assert_eq!(resolve_order(&variants, &[]), variants);
+        assert_eq!(resolve_order(&variants, &prefer_second), prefer_second);
+        assert!(resolve_order(&[], &prefer_second).is_empty());
+    }
+
     fn temp_root(tag: &str) -> PathBuf {
         let p = std::env::temp_dir().join(format!("xc2-mods-{tag}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&p);

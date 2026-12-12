@@ -128,6 +128,19 @@ void test_needs_refresh() {
     EXPECT_TRUE(!needs_refresh(true, 2, true, 2));
 }
 
+void test_variant_order() {
+    const Character& c = character(Kind::Blade, 1002);
+    constexpr std::string_view a = "bl/bl150201", b = "bl/bl150202";
+    const std::string_view only_a[]{a}, only_b[]{b}, both[]{a, b}, reversed[]{b, a};
+    const auto first = kPickFirstOutfit + c.outfit_count;
+    EXPECT_EQ(parse_pick(c, a, Mods{only_a}), first);
+    EXPECT_EQ(parse_pick(c, b, Mods{only_b}), first);
+    EXPECT_EQ(parse_pick(c, b, Mods{both}), first + 1);
+    EXPECT_EQ(parse_pick(c, b, Mods{only_a}), kPickGame);
+    EXPECT_EQ(parse_pick(c, b, Mods{reversed}), first);
+    EXPECT_TRUE(decide(c, parse_pick(c, b, Mods{reversed}), Mods{reversed}).model == b);
+}
+
 void test_mod_slots() {
     const Character& mythra = character(Kind::Blade, 1002);
     const std::string_view mods[] = {"bl/bl150201", "bl/bl160201"};
@@ -233,6 +246,7 @@ int main() {
     test_effective_pick();
     test_needs_refresh();
     test_mod_slots();
+    test_variant_order();
     test_morag_alt_model();
     test_aegis_display_blade_id();
 
