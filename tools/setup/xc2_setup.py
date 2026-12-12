@@ -1436,7 +1436,7 @@ def check_package_manifest(repo, install, cpu_var=None, seed_legacy=False, packa
     prev_shaders = manifest.get("shaders")
     prev_prefill = manifest.get("prefill")
     shaders_stale = False
-    if not scanned or not prefilled.is_file():
+    if not scanned or not prefilled.is_file() or not prefill_gate(shader_file_count(spirv), manifest)[0]:
         shaders_stale = True
         reasons.append("shader cache or prefill is incomplete")
     elif prev_shaders is not None and prev_shaders != want_shaders:
@@ -2341,11 +2341,12 @@ def step_shaders_package(r, repo, install, py, jobs):
 
     # Legacy seeding: an existing install without an install-manifest.json must not be forced to re-translate all
     # 12,132 archive shaders on its first manifest-enabled upgrade.
+    complete = scanned and prefill_gate(shader_file_count(spirv), manifest)[0]
     if prev_shaders is None and scanned:
         r.log("  manifest: seeded shaders from existing cache (legacy install)")
         manifest["shaders"] = want_shaders
         prev_shaders = want_shaders
-        if prefilled.is_file() and (not prefill_stamp.is_file() or link_stamp_matches(prefill_stamp, sig)):
+        if complete and prefilled.is_file() and (not prefill_stamp.is_file() or link_stamp_matches(prefill_stamp, sig)):
             manifest["prefill"] = want_prefill
             prev_prefill = want_prefill
         save_install_manifest(install, manifest, dry=r.dry)
@@ -2360,12 +2361,17 @@ def step_shaders_package(r, repo, install, py, jobs):
         r.log("  shader prefill inputs changed; running the headless prefill pass again (the cache is kept)")
         if not r.dry:
             prefilled.unlink(missing_ok=True)
-    if scanned and not need_refresh and prefilled.is_file() and not prefill_stale:
+    if complete and not need_refresh and prefilled.is_file() and not prefill_stale:
         if not r.dry and sig is not None and not link_stamp_matches(prefill_stamp, sig):
             prefill_stamp.parent.mkdir(parents=True, exist_ok=True)
             prefill_stamp.write_text(json.dumps(sig), encoding="utf-8")
         return r.end_step("shaders", started, True, "the shader cache is already there")
-    if not scanned or need_refresh:
+    # A shrunken cache may have lost an archive block. Retry missing entries
+    # without refreshing existing files. Partial first installs still only need prefill.
+    repair = scanned and not complete and (prefilled.is_file() or prev_prefill is not None)
+    if repair and not r.dry:
+        prefilled.unlink(missing_ok=True)
+    if not scanned or need_refresh or repair:
         tool = first_file(repo / "tools" / "shader" / "cache" / "build_cache.py", repo / "tools" / "shader-cache" / "build_cache.py")
         ard = install / "romfs" / "bf2.ard"
         if not tool.is_file():
@@ -2393,6 +2399,8 @@ def step_shaders_package(r, repo, install, py, jobs):
                "--work", str(install / "build" / "shader-cache"), "--jobs", str(n), "--no-val"]
         if need_refresh:
             cmd.append("--refresh")
+        elif repair:
+            cmd.append("--repair-existing")
         rc = r.run(cmd, cwd=repo, on_line=keep)
         if rc != 0:
             r.log("  the shader chain exited with code %d; its last lines:" % rc)
@@ -2420,20 +2428,19 @@ def step_shaders_package(r, repo, install, py, jobs):
             r.log("  extracting paired shader programs list for pipeline prewarming...")
             r.run([str(py), str(ext_tool), "--ard", str(ard), "--tsv", str(tsv),
                    "--programs", str(programs), "--programs-only", "--jobs", str(n)], cwd=repo)
-    cached = len(list(spirv.glob("*.spv")))
+    cached = shader_file_count(spirv)
     skip_prefill, complete_at = prefill_gate(cached, manifest)
     if skip_prefill:
         # Nothing is missing, so a run here would spend the 40 s cap naming no block and be killed (issue #205).
         note = ""
         r.log("  prefill: %d shader(s) in the cache, at or above the complete %d; nothing to collect"
               % (cached, complete_at))
-        if not r.dry:
-            prefilled.write_text("%d in the cache: nothing was missing\n" % cached, encoding="utf-8")
     else:
         note = prefill_package(r, repo, install, py, harness, spirv, jobs=jobs)
-    r.log("  %d shader(s) in the cache" % len(list(spirv.glob("*.spv"))))
-    if not prefilled.is_file():
-        note = note or "the headless prefill named no block; the cache has the archive's share only"
+        cached = shader_file_count(spirv)
+    r.log("  %d shader(s) in the cache" % cached)
+    if note or cached < complete_at:
+        note = note or "shader cache incomplete (%d of %d); retry Set up" % (cached, complete_at)
         mods = code_patch_mods(install)
         if mods:
             note += ("; code patches from %s are compiled into this build - disable the mod and run Set up again "
@@ -2441,8 +2448,12 @@ def step_shaders_package(r, repo, install, py, jobs):
         return r.end_step("shaders", started, False, note)
     manifest["shaders"] = want_shaders
     manifest["prefill"] = want_prefill
-    manifest["shader_count"] = len(list(spirv.glob("*.spv")))   # what "complete" means on this install (issue #205)
+    manifest["shader_count"] = cached
     save_install_manifest(install, manifest, dry=r.dry)
+    if not r.dry:
+        tmp = prefilled.with_suffix(".tmp")
+        tmp.write_text("%d in the cache\n" % cached, encoding="utf-8")
+        os.replace(tmp, prefilled)
     if not r.dry and sig is not None:
         prefill_stamp.parent.mkdir(parents=True, exist_ok=True)
         prefill_stamp.write_text(json.dumps(sig), encoding="utf-8")
@@ -2573,13 +2584,20 @@ def prefill_stderr_reason(path):
 COMPLETE_SHADER_CACHE = 12137   # 3.0.1: 12,132 blocks in bf2.ard + the 5 the game builds at run time (AGENTS.md)
 
 
+def shader_file_count(spirv):
+    if not spirv.is_dir():
+        return 0
+    with os.scandir(spirv) as entries:
+        return sum(entry.is_file() for entry in entries if entry.name.lower().endswith(".spv"))
+
+
 def complete_shader_count(manifest):
     """The cache size this install was last seen complete at, or the documented one for an older install."""
     try:
         seen = int(manifest.get("shader_count") or 0)
     except (TypeError, ValueError):
         seen = 0
-    return seen if seen > 0 else COMPLETE_SHADER_CACHE
+    return max(seen, COMPLETE_SHADER_CACHE)
 
 
 def prefill_gate(cached, manifest):
@@ -2605,9 +2623,8 @@ def prefill_package(r, repo, install, py, harness, spirv, seconds=120, jobs=0):
     exe = install / "xc2_boot.exe"
     if not exe.is_file():
         r.log("  prefill: no xc2_boot.exe yet, skipping")
-        return ""
+        return "no executable for prefill"
     missing = install / "build" / "missing"
-    prefilled = install / "build" / "prefilled"
     if missing.is_dir():
         shutil.rmtree(missing, ignore_errors=True)
     missing.mkdir(parents=True, exist_ok=True)
@@ -2719,17 +2736,15 @@ def prefill_package(r, repo, install, py, harness, spirv, seconds=120, jobs=0):
             ran = max(0.0, time.time() - started_wait)
             return "the headless prefill %s after %.0f s without naming a block: %s" % (how, ran, short or reason[:96] or hint[:96])
         retype_ds_samplers(r, repo, py, spirv, log)
-        prefilled.write_text("0 collected: nothing was missing\n", encoding="utf-8")
         return ""
     n = jobs if jobs > 0 else max(2, (os.cpu_count() or 4) - 1)
     rc = r.run([str(py), str(first_file(repo / "tools" / "shader" / "cache" / "build_cache.py", repo / "tools" / "shader-cache" / "build_cache.py")), "--blocks", str(missing),
                 "--cache", str(spirv), "--harness", str(harness), "--jobs", str(n), "--no-val"], cwd=repo,
                on_line=shader_progress(r))
     if rc != 0:
-        r.log("  prefill: the collected blocks did not translate; the game will still run")
-        return ""
+        r.log("  prefill: the collected blocks did not translate; the cache remains incomplete")
+        return "prefill translation failed"
     retype_ds_samplers(r, repo, py, spirv, log)
-    prefilled.write_text("%d collected and translated\n" % len(blocks), encoding="utf-8")
     return ""
 
 def retype_ds_samplers(r, repo, py, spirv, log):

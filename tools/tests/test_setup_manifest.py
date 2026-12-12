@@ -109,6 +109,7 @@ class FakeRunner:
 class InstallManifestTests(unittest.TestCase):
     def setUp(self):
         self.setup = load_setup()
+        self.setup.COMPLETE_SHADER_CACHE = 1  # one-file synthetic archive
         self.td = tempfile.TemporaryDirectory()
         self.base = pathlib.Path(self.td.name)
         self.repo = self.base / "pkg"
@@ -227,6 +228,33 @@ class InstallManifestTests(unittest.TestCase):
             self.assertEqual(len(r2.cmds), 1, "changed PE export table must trigger Zig relink")
         finally:
             self.setup.cpu_variant = orig_cpu
+
+    def test_shrunken_cache_rejects_old_marker(self):
+        spirv = self.install / "shader_cache/spirv"
+        spirv.mkdir(parents=True)
+        (spirv / "results.tsv").touch()
+        (spirv / "one.spv").touch()
+        (spirv / "directory.spv").mkdir()
+        marker = self.install / "build/prefilled"
+        marker.write_text("old")
+        h = self.setup.shader_inputs_hash(self.repo, self.install)
+        manifest = dict(shaders=h, prefill=self.setup.prefill_inputs_hash(h), shader_count=2)
+        self.setup.save_install_manifest(self.install, manifest)
+        self.setup.prefill_package = lambda *a, **kw: ""
+        def run():
+            return self.setup.step_shaders_package(FakeRunner(), self.repo, self.install, pathlib.Path("python"), jobs=1)
+        for _ in range(2):
+            self.assertFalse(run())
+            self.assertFalse(marker.exists())
+            self.assertEqual(self.setup.load_install_manifest(self.install)["shader_count"], 2)
+        def repair(*args, **kwargs):
+            (spirv / "two.spv").touch()
+            return ""
+        self.setup.prefill_package = repair
+        self.assertTrue(run())
+        self.assertTrue(marker.exists())
+        self.setup.prefill_package = lambda *a, **kw: self.fail("unexpected repeated prefill")
+        self.assertTrue(run())
 
     def test_legacy_shaders_seeding_and_runtime_only_upgrade_skip_retranslate_and_prefill(self):
         spirv = self.install / "shader_cache" / "spirv"
@@ -441,6 +469,10 @@ class InstallManifestTests(unittest.TestCase):
         self.assertFalse(res_abi["ok"])
         self.assertEqual(res_abi["stale_steps"], ["link"])
 
+        # The CLI uses the retail threshold in a fresh interpreter.
+        for n in range(12136):
+            (spirv / f"fixture-{n}.spv").touch()
+
         # 7) CLI --check-manifest outputs valid JSON cleanly.
         proc = subprocess.run(
             [
@@ -556,6 +588,10 @@ class InstallManifestTests(unittest.TestCase):
         (self.install / "build" / "link-stamp.json").write_text(json.dumps(sig), encoding="utf-8")
         inst_sig = self.setup.install_runtime_signature(self.install)
         (self.install / "build" / "prefill-stamp.json").write_text(json.dumps(inst_sig), encoding="utf-8")
+
+        # The CLI uses the retail threshold in a fresh interpreter.
+        for n in range(12136):
+            (spirv / f"fixture-{n}.spv").touch()
 
         # Block build/install-manifest.tmp with a directory so writing fails with OSError on both Windows and Linux.
         (self.install / "build" / "install-manifest.tmp").mkdir(parents=True)

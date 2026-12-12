@@ -33,6 +33,9 @@ class PrefillGateTest(unittest.TestCase):
         self.assertEqual(self.setup.complete_shader_count({"shader_count": None}), self.setup.COMPLETE_SHADER_CACHE)
         self.assertEqual(self.setup.complete_shader_count({"shader_count": "n/a"}), self.setup.COMPLETE_SHADER_CACHE)
 
+    def test_truncated_manifest_cannot_lower_the_retail_floor(self):
+        self.assertEqual(self.setup.prefill_gate(1, {"shader_count": 1}), (False, 12137))
+
     def test_a_complete_cache_is_skipped(self):
         self.assertEqual(self.setup.prefill_gate(12137, {}), (True, 12137))
 

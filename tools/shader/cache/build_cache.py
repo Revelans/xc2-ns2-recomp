@@ -129,6 +129,8 @@ def main(argv):
     ap.add_argument("--harness", required=True, help="spirv_harness executable")
     ap.add_argument("--spirv-val", default="", help="spirv-val executable the harness validates with; unset: next to the "
                                                    "harness in tools/spirv-val, else the harness's own lookup (VULKAN_SDK, PATH)")
+    ap.add_argument("--repair-existing", action="store_true",
+                    help="allow an archive retry with no new translations before Setup checks the final cache count")
     ap.add_argument("--no-val", action="store_true", help="skip spirv-val per-shader subprocess validation")
     ap.add_argument("--refresh", action="store_true",
                     help="re-translate archive blocks and refresh their .spv/results.tsv entries in-place without deleting other cached shaders (append-only)")
@@ -401,7 +403,7 @@ def main(argv):
             rep.say("  " + h)
         if len(rejected) > 10:
             rep.say("  ... and %d more" % (len(rejected) - 10))
-    if copied == 0:
+    if copied == 0 and not (a.repair_existing and a.ard and have and not a.refresh):
         rep.fail(EXIT_STEP, "not one shader came out of the translator")
         return EXIT_STEP
     return EXIT_OK
