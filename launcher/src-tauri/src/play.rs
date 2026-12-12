@@ -233,6 +233,44 @@ fn read_launch_env(dir: &Path) -> Vec<(String, String)> {
         .collect()
 }
 
+// Resolve package inputs without syncing DLLs, deleting packs or creating log files.
+// Both Play and Report use the result. Only the child game receives launch.env.
+fn package_inputs(dir: &Path) -> (PathBuf, std::collections::BTreeMap<String, String>) {
+    let patched_exefs = dir.join("build").join("exefs-patched");
+    let exefs = if patched_exefs.join("m3_state.json").is_file() && patched_exefs.join("main").is_file() {
+        patched_exefs
+    } else {
+        dir.join("exefs")
+    };
+    let mut env: std::collections::BTreeMap<_, _> = read_launch_env(dir).into_iter().collect();
+    if let Some(lang) = ini_value(dir, "system", "language") {
+        env.insert("NXRT_SYSTEM_LANGUAGE".into(), lang);
+    }
+    let (fps, hz) = fps_env_for_dir(dir);
+    env.insert("NXRT_XC2_FPS".into(), fps);
+    env.insert("NXRT_NVN_PRESENT_INTERVAL_HZ".into(), hz);
+    for (key, path) in [
+        ("NXRT_INI", "nxrt.ini"),
+        ("NXRT_FS_ROMFS", "game/romfs-301"),
+        ("NXRT_FS_SAVE_DIR", "save"),
+        ("NXRT_NVN_SHADER_CACHE", "shader_cache/spirv"),
+        ("NXRT_NVN_DUMP_MISSING", "work/missing"),
+    ] {
+        env.insert(key.into(), dir.join(path).to_string_lossy().into_owned());
+    }
+    let dlc = dir.join("game").join("dlc-301");
+    if dlc.is_dir() {
+        env.insert("NXRT_AOC_DIR".into(), dlc.to_string_lossy().into_owned());
+    }
+    (exefs, env)
+}
+
+pub fn report_inputs(dir: &Path, launcher: &Path) -> Result<String, String> {
+    let (exefs, mut env) = package_inputs(dir);
+    env.insert("NXRT_LAUNCHER_DIR".into(), launcher.to_string_lossy().into_owned());
+    serde_json::to_string(&(exefs, env)).map_err(|e| e.to_string())
+}
+
 /// Start the package's own xc2_boot.exe: no script, no file outside the install, every path under it. `app` is the payload
 /// root (<install>/app): the game itself reads nothing from there - its exe, its DLLs and every file it opens stay in `dir`,
 /// the install root - but the runtime DLL it loads is synced out of `app/runtime` first. `NXRT_LAUNCHER_DIR` is set in
@@ -250,12 +288,7 @@ fn package_command(app: &Path, dir: &Path, exe: &Path) -> Command {
     for pack in ["spirv.preload.pack", "spirv.preload.pack.new"] {
         let _ = std::fs::remove_file(dir.join("shader_cache").join(pack));
     }
-    let patched_exefs = dir.join("build").join("exefs-patched");
-    let exefs = if patched_exefs.join("m3_state.json").is_file() && patched_exefs.join("main").is_file() {
-        patched_exefs
-    } else {
-        dir.join("exefs")
-    };
+    let (exefs, env) = package_inputs(dir);
     let mut c = Command::new(exe);
     c.current_dir(dir)
         .arg("--exefs")
@@ -271,31 +304,7 @@ fn package_command(app: &Path, dir: &Path, exe: &Path) -> Command {
     // nxrt.log and work/logs stayed empty (fixed for new installs in 9d1df2b, the ini is never rewritten for old
     // ones). The environment value wins over the file, so the per-session log works on both. --log stays for a
     // runtime that only knows the argument.
-    c.env("NXRT_LOG", &log);
-    for (k, v) in read_launch_env(dir) {
-        c.env(k, v);
-    }
-    // The runtime reads "nxrt.ini" from the working directory, and the working directory is not something the game
-    // controls: without this the file's [system] language and every other setting were silently ignored (measured:
-    // the ini said zh-Hans, the log said en-US from the Windows fallback).
-    c.env("NXRT_INI", dir.join("nxrt.ini"));
-    // The runtime's own lookup ends up answering AmericanEnglish for [system] language a moment after it read the
-    // file correctly (measured 2026-11-18), so the choice is handed over as the environment value, which wins.
-    if let Some(lang) = ini_value(dir, "system", "language") {
-        c.env("NXRT_SYSTEM_LANGUAGE", lang);
-    }
-    // launch.env locks NXRT_XC2_FPS=60 and NXRT_NVN_PRESENT_INTERVAL_HZ=60 by default; let [xc2] fps = 0/30 win here.
-    let (xc2_fps, present_hz) = fps_env_for_dir(dir);
-    c.env("NXRT_XC2_FPS", xc2_fps)
-        .env("NXRT_NVN_PRESENT_INTERVAL_HZ", present_hz);
-    c.env("NXRT_FS_ROMFS", dir.join("game").join("romfs-301"))
-        .env("NXRT_FS_SAVE_DIR", dir.join("save"))
-        .env("NXRT_NVN_SHADER_CACHE", dir.join("shader_cache").join("spirv"))
-        .env("NXRT_NVN_DUMP_MISSING", dir.join("work").join("missing"));
-    let dlc = dir.join("game").join("dlc-301");
-    if dlc.is_dir() {
-        c.env("NXRT_AOC_DIR", dlc);
-    }
+    c.envs(env).env("NXRT_LOG", &log);
     // The runtime writes its own log file; stderr carries what cannot reach it, and a guest nn::diag::Abort prints its
     // reason there. Discarding it turned a start-up abort into a bare "Stopped abnormally, code 4" with nothing to act
     // on (issue #106) - the same shape the setup's prefill had (issue #122).
@@ -723,6 +732,25 @@ mod tests {
         let i = args.iter().position(|a| a == "--log").expect("--log stays for a runtime that only knows the argument");
         assert_eq!(args[i + 1], log, "both name the same file");
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn reports_follow_play_inputs() {
+        let dir = std::env::temp_dir().join(format!("xc2-report-{}", std::process::id()));
+        let patched = dir.join("build/exefs-patched");
+        std::fs::create_dir_all(&patched).unwrap();
+        std::fs::write(patched.join("main"), "").unwrap();
+        assert_eq!(package_inputs(&dir).0, dir.join("exefs"));
+        std::fs::write(patched.join("m3_state.json"), "{}").unwrap();
+        for (fps, rate, hz) in [(0,0,30), (30,0,30), (60,60,60), (90,90,90), (120,120,120), (240,240,240)] {
+            std::fs::write(dir.join("nxrt.ini"), format!("[xc2]\nfps={fps}\n[system]\nlanguage=ja")).unwrap();
+            let spec: serde_json::Value = serde_json::from_str(&report_inputs(&dir, &dir).unwrap()).unwrap();
+            assert_eq!(Path::new(spec[0].as_str().unwrap()), patched);
+            assert_eq!(spec[1]["NXRT_XC2_FPS"], rate.to_string());
+            assert_eq!(spec[1]["NXRT_NVN_PRESENT_INTERVAL_HZ"], hz.to_string());
+            assert_eq!(spec[1]["NXRT_SYSTEM_LANGUAGE"], "ja");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

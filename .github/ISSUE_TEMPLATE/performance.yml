@@ -40,9 +40,10 @@ body:
         Open a command prompt in the folder you unzipped and run:
 
         ```
-        tools\python\python.exe tools\report.py --no-validation
+        app\tools\python\python.exe app\tools\report.py --no-validation
         ```
 
+        For older flat installs, remove both app directory prefixes.
         Play until it goes slow, keep going for a few seconds of the slow part, then close the game. It writes
         `work\reports\report-<stamp>.zip` - attach that file. Nothing in it is game data.
       placeholder: report-20261124-120000.zip
